@@ -3,7 +3,7 @@ cask "trove" do
 
   # Stamped by tools/release_mac_dmg.sh
   version "0.9.0"
-  sha256 "8c7205e5ce30ec915e49ce50b36bbae06f99efbeea3f66f1aeea515bbf8a39d9"
+  sha256 "69a668f3eeb44642400c15edbd7bcf33575423f66aea8387ab805598b4adb0d5"
 
   url "https://github.com/RAINAZE/trove/releases/download/v#{version}/Trove-#{version}-#{arch}.dmg"
   name "Trove"
