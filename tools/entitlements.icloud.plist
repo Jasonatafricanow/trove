@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  TroveNative.app 可选 Tier 2 iCloud Entitlements 模板。
+  重要安全说明：
+  - 本文件仅在同时提供 TROVE_CODESIGN_IDENTITY 与 TROVE_PROVISIONING_PROFILE
+    （Apple Developer Team 签发的 .provisionprofile）时由构建/发布脚本显式启用！
+  - 默认纯 CLT / Ad-hoc / 无描述文件 DMG 构建必须继续使用空的 tools/entitlements.plist，
+    否则 macOS AMFI 会直接以 SIGKILL (137) 拦截启动。
+  - 使用前请确保 provisioning profile 已授权 com.trove.native 的 iCloud Documents、
+    Key-Value Storage 与（可选）CloudKit 容器。
+  - 注意：raw codesign 不会展开 $(TeamIdentifierPrefix)，构建/发布脚本必须在签名前
+    从 embedded.provisionprofile 或 TROVE_TEAM_ID 提取 Team ID 并渲染临时 plist（替换
+    $(TeamIdentifierPrefix) -> <TEAMID>. 且校验零残留 "$("）后再传入 codesign。
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.developer.icloud-container-identifiers</key>
+  <array>
+    <string>iCloud.com.trove.native</string>
+  </array>
+  <key>com.apple.developer.icloud-services</key>
+  <array>
+    <string>CloudDocuments</string>
+    <string>CloudKit</string>
+  </array>
+  <key>com.apple.developer.ubiquity-container-identifiers</key>
+  <array>
+    <string>iCloud.com.trove.native</string>
+  </array>
+  <key>com.apple.developer.ubiquity-kvstore-identifier</key>
+  <string>$(TeamIdentifierPrefix)com.trove.native</string>
+  <key>com.apple.developer.icloud-container-environment</key>
+  <string>Production</string>
+</dict>
+</plist>

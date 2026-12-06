@@ -1,0 +1,108 @@
+/* ============================ 大图预览（固定深色影院表面，六套主题高对比恒定） ============================ */
+#viewer{position:fixed;inset:0;background:var(--viewer-bg);z-index:65;display:none;flex-direction:column}
+#viewer.open{display:flex;animation:veilin var(--dur) var(--ease-out)}
+#viewer .vtop{flex:none;display:flex;align-items:center;gap:var(--s2);height:52px;padding:0 var(--s4);
+  color:var(--viewer-ink-2);font-size:var(--f12);z-index:2;background:var(--viewer-bar);backdrop-filter:blur(10px)}
+#viewer .vtop b{color:var(--viewer-ink);font-weight:600;font-size:var(--f13);max-width:40vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#viewer .vtop .sp{flex:1}
+#viewer .vzoom{color:var(--viewer-ink);font-family:var(--font-mono);font-variant-numeric:tabular-nums;min-width:48px;text-align:right}
+#viewer .vidx{color:var(--viewer-ink-3);font-size:var(--f12);font-variant-numeric:tabular-nums;flex:none}
+#viewer .vbtn{height:30px;min-width:30px;padding:0 var(--s3);border:1px solid var(--viewer-border);border-radius:var(--r-pill);cursor:pointer;
+  background:var(--viewer-btn);color:var(--viewer-ink);font-size:var(--f12);backdrop-filter:blur(10px);
+  display:inline-flex;align-items:center;justify-content:center;
+  transition:background var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease),transform var(--dur-fast) var(--ease)}
+#viewer .vbtn:hover{background:var(--viewer-btn-hover)}
+#viewer .vbtn:active{background:var(--viewer-btn-active);transform:scale(.96)}
+#viewer .vbtn[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+#viewer .stage{flex:1;min-height:0;position:relative;overflow:hidden;cursor:grab;
+  display:flex;align-items:center;justify-content:center}
+#viewer .stage.grabbing{cursor:grabbing}
+#viewer .stage>img{position:absolute;left:0;top:0;max-width:none;max-height:none;border-radius:0;
+  transform-origin:0 0;user-select:none;-webkit-user-drag:none;will-change:transform}
+#viewer .vface{position:absolute;left:0;top:0;display:none;transform-origin:0 0;pointer-events:none;z-index:1}
+#viewer .vface.on{display:block}
+#viewer .vface i[data-person]{pointer-events:auto;cursor:pointer}
+#viewer .vface i[data-person]:hover{background:var(--accent-soft)}
+#viewer .vface i{position:absolute;display:block;border:1px solid var(--accent);
+  border-radius:var(--r0);box-shadow:0 0 0 1px var(--accent-line)}
+#viewer video{max-width:92vw;max-height:78vh;border-radius:var(--r2);display:block}
+#viewer .vtext{max-width:80vw;max-height:78vh;overflow:auto;background:var(--panel);
+  border:1px solid var(--line-2);border-radius:var(--r2);padding:var(--s4);margin:0;
+  font:12px/1.6 var(--font-mono);color:var(--code-text);white-space:pre-wrap;
+  word-break:break-word;text-align:left;user-select:text}
+#viewer .vnav{position:absolute;top:50%;transform:translateY(-50%);width:44px;height:72px;z-index:2;
+  background:var(--viewer-btn);backdrop-filter:blur(10px);border:1px solid var(--viewer-border);border-radius:var(--r4);
+  color:var(--viewer-ink);font-size:var(--f20);
+  cursor:pointer;opacity:.72;transition:opacity var(--dur) var(--ease),background var(--dur) var(--ease)}
+#viewer .vnav:hover{background:var(--viewer-btn-hover);opacity:1}
+#viewer .prev{left:16px}
+#viewer .next{right:16px}
+#viewer .vfoot{flex:none;height:30px;display:flex;align-items:center;justify-content:center;
+  color:var(--viewer-ink-3);font-size:var(--f11)}
+body.slideshow #viewer .vtop,
+body.slideshow #viewer .vfoot,
+body.slideshow #viewer .vnav{opacity:0;pointer-events:none}
+#viewer .vtop,#viewer .vfoot{transition:opacity var(--dur) var(--ease)}
+
+/* ============================ Toast ============================ */
+#toasts{position:fixed;right:var(--s4);bottom:64px;display:flex;flex-direction:column;gap:var(--s2);z-index:70}
+.toast{background:var(--glass-pop);backdrop-filter:blur(20px) saturate(185%);border:1px solid var(--glass-border);
+  border-radius:var(--r3);box-shadow:var(--sh2);padding:var(--s-inset) var(--s3);display:flex;gap:var(--s2);
+  align-items:center;animation:tin var(--dur) var(--ease);font-size:var(--f13)}
+.toast .tico{flex:none;display:inline-flex;align-items:center;color:var(--accent)}
+.toast .tico svg{width:16px;height:16px}
+.toast.err .tico{color:var(--danger)}
+.toast.ok .tico{color:var(--ok)}
+.toast.warn .tico{color:var(--warn)}
+.toast>span{text-wrap:pretty}
+.toast .btn{padding:var(--s0) var(--s2);font-size:var(--f12);border:1px solid var(--line)}
+
+/* 通用图标按钮 & 侧栏行首图标 */
+.icobtn{float:right;border:0;background:none;color:var(--text-3);cursor:pointer;
+  padding:0 var(--s1);line-height:0;display:inline-flex;align-items:center;border-radius:var(--r1);
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease)}
+.icobtn:hover{color:var(--text);background:var(--panel-2)}
+.icobtn:active{background:var(--bg-active)}
+.icobtn svg{width:18px;height:18px}
+ul.list li svg.tico{flex:none;color:var(--text-3);width:16px;height:16px;transition:color var(--dur-fast) var(--ease)}
+ul.list li:hover svg.tico{color:var(--text-2)}
+ul.list li.active svg.tico{color:var(--accent-text)}
+/* 基本信息表：字段行首小图标统一 14px，与正文基线严丝合缝 */
+table.kv td:first-child svg{width:14px;height:14px;vertical-align:-2px;margin-inline-end:var(--s-half);color:var(--text-3)}
+@keyframes tin{from{transform:translateY(8px);opacity:0}}
+.kbd{background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r0);padding:0 var(--s1);
+  font-family:var(--font-mono);font-size:var(--f10);color:var(--text-3);line-height:1.5}
+
+/* ============================ 告警条关闭按钮 ============================ */
+#banner .icobtn{margin-inline-start:auto;flex:none}
+#banner .icobtn svg{width:14px;height:14px}
+
+/* ============================ 检查器帮助入口 ============================ */
+.insphelp{position:fixed;right:24px;bottom:24px;z-index:5;width:30px;height:30px;padding:0;border-radius:var(--r-pill);
+  border:0;background:var(--glass-pill);backdrop-filter:blur(6px) saturate(165%);box-shadow:var(--glass-pill-sh);
+  color:var(--text-2);cursor:pointer;font-size:var(--f12);font-weight:600;line-height:1;
+  display:flex;align-items:center;justify-content:center;
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur-fast) var(--ease)}
+.insphelp:hover{color:var(--text);background:var(--glass-pill-hover)}
+.insphelp:active{transform:scale(.94)}
+#app:not(.with-inspector) .insphelp{display:none}
+
+/* ============================ 快捷键速查对话框 ============================ */
+.dialog .mi .k{margin-inline-start:auto;color:var(--text-3);font-size:var(--f11);font-family:var(--font-mono);flex:none}
+.dialog .mi > span:first-child{flex:1;min-width:0}
+.dsec{color:var(--text-3);font-size:var(--f11);font-weight:600;margin-top:var(--s1);flex:none}
+.dhint{color:var(--text-3);font-size:var(--f11);flex:none;line-height:1.55}
+
+/* ============================ 面板拖拽改宽手柄（居中于 12px Bento 间隙） ============================ */
+#app{position:relative}
+.rsz{position:absolute;top:var(--s3);bottom:var(--s3);width:8px;z-index:6;cursor:col-resize;box-sizing:border-box;
+  display:flex;align-items:center;justify-content:center}
+.rsz::after{content:'';width:3px;height:40px;border-radius:var(--r-pill);background:transparent;
+  transition:background var(--dur) var(--ease),height var(--dur) var(--ease)}
+#sideResize{left:calc(var(--s3) + var(--sidebar) + var(--s0))}
+#inspResize{right:calc(var(--s3) + var(--inspector) + var(--s0))}
+.rsz:hover::after,.rsz.dragging::after{background:var(--accent);height:72px}
+#app.no-sidebar #sideResize,
+#app:not(.with-inspector) #inspResize,
+#app.page-people #inspResize{display:none}
+body.resizing{user-select:none;cursor:col-resize}

@@ -1,0 +1,19 @@
+[package]
+name = "trove-write"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+trove-conditions = { path = "../trove-conditions" }
+trove-core = { path = "../trove-core" }
+trove-store = { path = "../trove-store" }
+trove-types = { path = "../trove-types" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

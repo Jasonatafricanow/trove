@@ -1,0 +1,14 @@
+[package]
+name = "trove-bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde_json = "1"
+trove-core = { path = "../trove-core" }
+trove-store = { path = "../trove-store" }
+trove-types = { path = "../trove-types" }
+trove-write = { path = "../trove-write" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

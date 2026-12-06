@@ -1,0 +1,252 @@
+{
+  "manifest_version": 3,
+  "default_locale": "en",
+  "name": "__MSG_extName__",
+  "version": "0.9.0",
+  "description": "__MSG_extDescription__",
+  "minimum_chrome_version": "114",
+  "permissions": [
+    "storage",
+    "contextMenus",
+    "activeTab",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "*://*.pinimg.com/*",
+    "*://*.xhscdn.com/*",
+    "*://pbs.twimg.com/*",
+    "*://*.pximg.net/*",
+    "*://*.artstation.com/*",
+    "*://cdn.dribbble.com/*",
+    "*://*.behance.net/*",
+    "*://*.huaban.com/*",
+    "*://*.huabanimg.com/*",
+    "*://*.sinaimg.cn/*",
+    "*://*.hdslb.com/*",
+    "*://*.cdninstagram.com/*",
+    "*://cdn.midjourney.com/*",
+    "*://image.civitai.com/*",
+    "*://image.civitai.green/*",
+    "*://images.unsplash.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "__MSG_actionDefaultTitle__",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "commands": {
+    "collect-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+D",
+        "mac": "Alt+Shift+D"
+      },
+      "description": "__MSG_cmdCollectPage__"
+    },
+    "capture-region": {
+      "suggested_key": {
+        "default": "Alt+Shift+A",
+        "mac": "Alt+Shift+A"
+      },
+      "description": "__MSG_cmdCaptureRegion__"
+    },
+    "batch-collect": {
+      "suggested_key": {
+        "default": "Alt+Shift+B",
+        "mac": "Alt+Shift+B"
+      },
+      "description": "__MSG_cmdBatchCollect__"
+    },
+    "capture-visible": {
+      "description": "__MSG_cmdCaptureVisible__"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "exclude_matches": [
+        "http://127.0.0.1/*",
+        "http://localhost/*"
+      ],
+      "js": [
+        "shared.js",
+        "util.js",
+        "drag.js",
+        "batch.js",
+        "select.js",
+        "capture.js",
+        "archive.js",
+        "palette.js",
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.xiaohongshu.com/*",
+        "https://*.rednote.com/*"
+      ],
+      "js": [
+        "sites/xiaohongshu.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.pinterest.com/*",
+        "https://*.pinterest.co.uk/*",
+        "https://*.pinterest.jp/*",
+        "https://*.pinterest.de/*",
+        "https://*.pinterest.fr/*",
+        "https://*.pinterest.ca/*"
+      ],
+      "js": [
+        "sites/pinterest.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://*.x.com/*",
+        "https://twitter.com/*",
+        "https://*.twitter.com/*"
+      ],
+      "js": [
+        "sites/twitter.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.pixiv.net/*"
+      ],
+      "js": [
+        "sites/pixiv.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.artstation.com/*"
+      ],
+      "js": [
+        "sites/artstation.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.dribbble.com/*"
+      ],
+      "js": [
+        "sites/dribbble.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.behance.net/*"
+      ],
+      "js": [
+        "sites/behance.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.huaban.com/*"
+      ],
+      "js": [
+        "sites/huaban.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.weibo.com/*",
+        "https://*.weibo.cn/*"
+      ],
+      "js": [
+        "sites/weibo.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.bilibili.com/*"
+      ],
+      "js": [
+        "sites/bilibili.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.instagram.com/*"
+      ],
+      "js": [
+        "sites/instagram.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.midjourney.com/*"
+      ],
+      "js": [
+        "sites/midjourney.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.civitai.com/*",
+        "https://*.civitai.green/*"
+      ],
+      "js": [
+        "sites/civitai.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.unsplash.com/*"
+      ],
+      "js": [
+        "sites/unsplash.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

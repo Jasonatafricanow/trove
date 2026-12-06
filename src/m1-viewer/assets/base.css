@@ -1,0 +1,51 @@
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;overscroll-behavior:none;background:var(--bg);background-image:var(--backdrop-grad);color:var(--text);
+  font:var(--f13)/1.5 var(--font-ui);   /* 字体角色 token 见 tokens.css（--font-ui / --font-mono / --font-brand） */
+  -webkit-font-smoothing:antialiased;user-select:none}
+button,input,select,textarea{font:inherit;color:inherit}
+input,textarea{user-select:text}
+/* 浏览器原生表面（插入光标）主题化：::selection 在 layout.css、滚动条在上方、焦点环在下方，
+   此前只缺 caret-color（全项目 0 处）。补上后 L3「原生表面全部主题化」闭环。
+   用 --accent 而不是 --text：光标是「可输入」的强调信号，与焦点环同色。
+   【选择器不能省】这里原来写的是裸声明 caret-color:var(--accent)。CSS 解析会把一条没有选择器的
+   声明和下一个选择器（::-webkit-scrollbar）连成同一个 prelude，于是下面那条 11px 宽 +
+   -webkit-appearance:none 的滚动条规则被整条吞掉 —— 滚动条退回 15px 原生样式（带上下箭头），
+   caret-color 自己也没生效（实测 computed caretColor 是文字色而非主色）。补回选择器，两条一起恢复。 */
+html,body{caret-color:var(--accent)}
+/* 滚动条照抄 Eagle base.css：
+   `::-webkit-scrollbar{overflow:scroll;-webkit-appearance:none;width:11px}`、
+   `::-webkit-scrollbar-thumb{background:var(--scrollbar-thumb-background);background-clip:padding-box;
+    border:3px solid rgba(0,0,0,0);min-height:30px;opacity:.6;border-radius:20px;transition:background 100ms ease}`。
+   关键在 3px 透明边框 + background-clip:padding-box —— 条宽 11px、可见部分只有 5px，
+   比原来的 2px 实心 --bg 边框（可见 6px）更细，圆角也从 6px 换成 20px 的胶囊。 */
+::-webkit-scrollbar{width:11px;height:11px;-webkit-appearance:none}
+::-webkit-scrollbar-thumb{background:var(--scroll-thumb);background-clip:padding-box;
+/* design-lint-allow: 滚动条胶囊圆角，照抄 Eagle base.css */
+  border:3px solid transparent;border-radius:20px;min-height:30px;transition:background 100ms ease}
+::-webkit-scrollbar-thumb:hover{background:var(--scroll-thumb-hover)}
+::-webkit-scrollbar-track{background:transparent}
+/* 不加 border-radius：Chromium 画 :focus-visible 的 outline 时本来就贴着元素自身的
+   border-radius，这条声明是多余的；它反而会强制所有聚焦元素变成 var(--r1)(6px) ——
+   input/select 自身是 var(--r2)(8px)，一聚焦圆角就从 8px 跳到 6px，肉眼可见。
+   去掉后焦点环跟随各元素自己的圆角，跳变消失。 */
+/* 双层焦点环（B5）：主色 outline 仍占 2..4px（位置不变），外面再铺一层 6px 的中性环 ——
+   0..2px 与 4..6px 露出来，主色被夹在中间。中性环与画布反向（--focus-halo），
+   保证任意主色下焦点指示器的外边界都有 ≥4:1；只加 box-shadow、不动 outline 几何。 */
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;box-shadow:0 0 0 6px var(--focus-halo)}
+.hidden{display:none!important}
+svg{flex:none}
+/* 尊重系统的「减少动态效果」偏好（Windows：设置 → 辅助功能 → 视觉效果 → 动画效果）。
+   项目里有 70ms 的浮层打开动画与 150–250ms 的通用过渡，对前庭敏感的用户都可能不适。
+   用 .01ms 而不是 0：设为 0 时依赖 transitionend / animationend 的逻辑会收不到事件，
+   而 .01ms 仍会派发事件，只是肉眼看不见。transition-delay 一并清零，
+   否则卡片按钮那种「延迟 250ms 才浮现」的写法在减少动效下反而变成「等 250ms 才出现」。 */
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{
+    animation-duration:.01ms!important;
+    animation-iteration-count:1!important;
+    transition-duration:.01ms!important;
+    transition-delay:0ms!important;
+    scroll-behavior:auto!important;
+  }
+}
+

@@ -1,0 +1,137 @@
+name: Trove CI
+
+on:
+  push:
+    branches: [main, 'v*']
+  pull_request:
+  schedule:
+    # Nightly 500k scale & stress gate (03:00 Asia/Shanghai = 19:00 UTC)
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+    inputs:
+      run_500k_stress:
+        description: 'Run 500k realistic benchmark & stress gate'
+        required: false
+        default: 'true'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-ssot:
+    name: Static Lint, Extension & SSoT
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run fast static & SSoT gate
+        run: ./tools/gate.sh fast
+
+  rust-and-native-mac:
+    name: Rust Tests, Native CLT Build & E2E (macOS 15 arm64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            trove-rs/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('trove-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Rust workspace tests & targeted release build (trove-ffi + trove CLI)
+        run: |
+          cd trove-rs
+          cargo test --workspace
+          cargo build --release -p trove-ffi -p trove-migrate
+
+      - name: Build TroveNative.app & fast TroveVerify (pure CLT / swiftc compatible)
+        run: ./tools/build_native_mac_app.sh --skip-rust --with-verify --fast-verify
+
+      - name: Verify bundle size, 0 verify symbols, pure Apple frameworks & SSoT
+        run: python3 -X utf8 tools/check_ssot.py --strict --require-app
+
+      - name: Run TroveVerify E2E suite
+        run: ./native/TroveMac/.build/release/TroveVerify --e2e-suite --suite all --out /tmp/trove_e2e_report.json
+
+      - name: Validate release DMG & appcast pipeline (--dry-run)
+        run: ./tools/release_mac_dmg.sh --dry-run --skip-build --out /tmp/trove_release_dryrun
+
+      - name: Upload E2E report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trove-e2e-report
+          path: /tmp/trove_e2e_report.json
+          if-no-files-found: ignore
+
+  nightly-scale-500k:
+    name: Nightly 500k Scale & Stress Gate (macOS 15 arm64)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_500k_stress == 'true')
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            trove-rs/target/
+          key: ${{ runner.os }}-nightly-cargo-${{ hashFiles('trove-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nightly-cargo-
+
+      - name: Build release Rust (trove-ffi + trove-bench) & optimized TroveVerify
+        run: |
+          (cd trove-rs && cargo build --release -p trove-ffi -p trove-bench)
+          ./tools/build_native_mac_app.sh --skip-rust --verify-only
+
+      - name: Run 500k TroveLib & 50k In-Place Rust benchmark gate
+        run: |
+          mkdir -p /tmp/trove_500k_reports
+          ./trove-rs/target/release/trove-bench --format trovelib --items 500000 --realistic \
+            | tee /tmp/trove_500k_reports/bench_500k_trovelib.log
+          ./trove-rs/target/release/trove-bench --format inplace --items 50000 \
+            | tee /tmp/trove_500k_reports/bench_50k_inplace.log
+
+      - name: Run Native 500k scale stress probe
+        run: ./native/TroveMac/.build/release/TroveVerify --scale-500k-stress --out /tmp/trove_500k_reports/scale_500k_stress.json
+
+      - name: Upload 500k benchmark & stress artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trove-nightly-500k-reports
+          path: /tmp/trove_500k_reports/
+          if-no-files-found: ignore

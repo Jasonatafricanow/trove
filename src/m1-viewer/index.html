@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trove · Eagle 库浏览器</title>
+<link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+<link rel="alternate icon" type="image/x-icon" href="assets/favicon.ico">
+<link rel="stylesheet" href="assets/tokens.css">
+<link rel="stylesheet" href="assets/base.css">
+<link rel="stylesheet" href="assets/layout.css">
+<link rel="stylesheet" href="assets/cards.css">
+<link rel="stylesheet" href="assets/panels.css">
+<link rel="stylesheet" href="assets/viewer.css">
+<link rel="stylesheet" href="assets/people.css">
+</head>
+<!-- spellcheck 可继承，写在 body 上一次覆盖静态骨架与所有动态创建的输入框（对话框、
+     筛选面板、批量重命名都是运行时 innerHTML 出来的）。文件名、标签名、路径都不是自然语言，
+     浏览器给的拼写红线只是干扰。本项目没有 contenteditable 区域，关掉不会误伤。 -->
+<body spellcheck="false">
+<!-- 动态氛围光底（空闲态为纯白/曜石雕塑底，选中条目时从主色平滑漫反射 ~16% 低饱和空气光晕） -->
+<div id="ambientBg" aria-hidden="true"><i></i><i></i><i></i></div>
+<div id="app" class="with-inspector">
+  <aside aria-label="库导航">
+    <!-- 左上模块：库身份卡（与右侧工具岛同高、同心大圆角液态玻璃） -->
+    <div class="side-id">
+      <div class="brand" aria-hidden="true"><i class="brandmark"></i><span class="brandname">Trove</span></div>
+      <h1><span id="libname">…</span><button class="icobtn" id="sideToggle" title="收起侧栏 (Ctrl+Alt+1)" aria-label="收起侧栏 (Ctrl+Alt+1)"></button><button class="icobtn" id="libSwitch" title="切换库…" aria-label="切换库…"></button></h1>
+    </div>
+    <!-- 左下模块：导航列表 + 底部常驻筛选框 -->
+    <div class="side-nav">
+      <div class="side-scroll">
+        <h2 class="sect">视图 <span class="kbd" id="viewkbd"></span></h2>
+        <ul class="list" id="views"></ul>
+        <h2 class="sect"><span id="sfTitle">智能文件夹</span><button class="icobtn" id="sfNew" title="把当前筛选存为智能文件夹" aria-label="把当前筛选存为智能文件夹"></button></h2>
+        <ul class="list" id="smartfolders"></ul>
+        <h2 class="sect"><span id="foldersTitle">文件夹</span><button class="icobtn" id="folderNew" title="新建文件夹" aria-label="新建文件夹"></button></h2>
+        <ul class="list" id="folders"></ul>
+        <h2 class="sect foldable" id="tagsSect"><span id="tagsTitle">标签</span><span class="kbd">Ctrl+6</span><button class="icobtn" id="tagManage" title="标签管理 (Ctrl+6)" aria-label="标签管理 (Ctrl+6)"></button></h2>
+        <ul class="list" id="tags"></ul>
+        <h2 class="sect foldable" id="peopleSect"><span id="peopleTitle">人物</span><button class="icobtn" id="peopleManage" title="人物管理：扫描 / 命名 / 合并 / 拆分" aria-label="人物管理"></button></h2>
+        <ul class="list" id="people"></ul>
+        <h2 class="sect">工具</h2>
+        <ul class="list" id="tools">
+          <li data-tool="import"><span>导入文件…</span></li>
+          <li data-tool="dup"><span>查找重复文件</span></li>
+          <li data-tool="missing"><span>缺失文件报告</span></li>
+          <li data-tool="cache"><span>缩略图缓存</span></li>
+          <li data-tool="trash"><span>清空回收站</span></li>
+        </ul>
+      </div>
+      <div class="filt"><i class="fico" id="filtIco"></i><input id="folderFilter" placeholder="筛选文件夹" aria-label="筛选文件夹" autocomplete="off"></div>
+    </div>
+    <div id="sideResize" class="rsz" title="拖动调整侧栏宽度（双击复位）"></div>
+  </aside>
+
+  <main>
+    <!-- 侧栏收起后唯一的入口。position:fixed，因为 aside 收起时宽度是 0，里面的东西都看不见了 -->
+    <button id="sideOpen" title="展开侧栏 (Ctrl+Alt+1)" aria-label="展开侧栏 (Ctrl+Alt+1)"></button>
+    <header>
+      <!-- 第一行：前进后退 + 视图标题 + 缩放滑杆 + 布局/筛选/检查器 + 搜索 -->
+      <div class="tb" role="toolbar" aria-label="浏览工具栏">
+        <button class="navbtn" id="navBack" title="后退 (Alt+←)" aria-label="后退 (Alt+←)">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
+        <button class="navbtn" id="navFwd" title="前进 (Alt+→)" aria-label="前进 (Alt+→)">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></button>
+        <span class="viewtitle" id="viewTitle">全部</span>
+        <span class="count" id="countTitle"></span>
+        <div class="zoomwrap" title="缩放 (Ctrl+滚轮 / Ctrl+- / Ctrl+= / Ctrl+0 复位)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6 12h12"/></svg>
+          <span class="zoomtrack">
+            <!-- min/max/step 与 constants.js 的 ZOOM_* 同源（renderStyle 会再写一遍，这里只是首帧前的初始值） -->
+            <input type="range" id="zoom" min="80" max="440" step="5" value="190" aria-label="缩放（Ctrl+滚轮 / Ctrl+- / Ctrl+= / Ctrl+0 复位）">
+            <span class="zoom-lens" id="zoomLens" aria-hidden="true"></span>
+          </span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 6v12M6 12h12"/></svg>
+        </div>
+        <span class="spacer"></span>
+        <button class="btn" id="layoutBtn" title="布局（Alt+1..4）">
+          <span id="layoutIcon"></span><span id="layoutName">瀑布流</span></button>
+        <button class="btn icon" id="filterToggle" title="显示/隐藏筛选栏" aria-label="显示/隐藏筛选栏">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg></button>
+        <button class="btn icon" id="condBtn" title="条件构建器：多条件 AND/OR、嵌套子组、取反" aria-label="条件构建器：多条件 AND/OR、嵌套子组、取反">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
+        <button class="btn icon" id="toggleInsp" title="检查器 (Ctrl+Alt+2)" aria-label="检查器 (Ctrl+Alt+2)">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg></button>
+        <div class="tbwrap">
+        <button class="btn icon" id="sortBtn" title="排序与分组" aria-label="排序与分组">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h10M4 17h6"/></svg></button>
+        <div class="tbpop" id="sortPop">
+        <select id="sort" title="排序字段（方向用右边的按钮切换）" aria-label="排序字段（方向用右边的按钮切换）">
+          <option value="btime">导入时间</option>
+          <option value="mtime">文件时间</option>
+          <option value="name">名称</option>
+          <option value="ext">类型</option>
+          <option value="size">体积</option>
+          <option value="px">像素</option>
+          <option value="star">评分</option>
+          <option value="duration">时长</option>
+        </select>
+        <!-- 内容由 theme.js 的 paintSortDir() 注入并会随方向改 title，初始 aria-label 只作兜底；
+             main.js 里包了一层 paintSortDir，每次重画都把 title 同步到 aria-label -->
+        <button class="btn icon" id="sortDir" title="切换排序方向（升序 / 降序）" aria-label="切换排序方向（升序 / 降序）"></button>
+        <select id="group" title="分组：把结果按属性分段显示（选项来自服务端）" aria-label="分组：把结果按属性分段显示（选项来自服务端）">
+          <option value="">不分组</option>
+        </select>
+        <div class="tbpopfoot"><span>当前结果</span><span class="count" id="count"></span></div>
+        </div></div>
+        <button class="btn" id="peopleBtn" title="人物管理：人脸识别（扫描 / 命名 / 合并 / 拆分 / 按人筛选）" aria-label="人物管理">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="9" cy="8" r="3"/><path d="M3.6 19c0-3.1 2.4-5.2 5.4-5.2s5.4 2.1 5.4 5.2"/><circle cx="17.2" cy="9.2" r="2.2"/><path d="M15.4 14.4c2.7 0 4.4 1.7 4.4 4.2"/></svg>
+          <span id="peopleName">人物</span></button>
+        <div class="tbwrap">
+        <button class="btn icon" id="moreBtn" title="更多：主题与主色" aria-label="更多：主题与主色">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg></button>
+        <div class="tbpop" id="morePop">
+        <button class="btn" id="themeBtn" title="主题：深色 / 浅色">
+          <svg id="themeIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z"/></svg>
+          <span id="themeName">深色主题</span></button>
+        <button class="btn" id="accentBtn" title="主色">
+          <span class="accentdot"></span>
+          <span id="accentName">主色</span></button>
+        <button class="btn" id="settingsBtn" title="设置：外观 / 浏览 / 缓存 / 数据">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/></svg>
+          <span>设置…</span></button>
+        <!-- 人物页的动作放在同一个溢出菜单里（.tbpop 一列 .btn）：人物页不再有第二条工具条，
+             「扫描人脸 / 清理人脸缓存」与主题 / 主色 / 设置同处一列，切页时由 nav.js 的
+             setPage() 显示 / 隐藏这一段（.tbpopsec 的样式在 layout.css，与 #morePop 同处）。 -->
+        <div class="tbpopsec" id="morePeople" hidden>
+          <button class="btn" id="ppScanBtn" title="扫描人脸：把新导入的图片加进人物索引">扫描人脸</button>
+          <button class="btn" id="ppClearBtn" title="清理人脸缓存：删掉本机的人脸缓存，下次扫描重新计算">清理人脸缓存</button>
+        </div>
+        </div></div>
+        <div class="search">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input type="search" id="q" placeholder="搜索" aria-label="搜索" autocomplete="off"
+            title="语法：tag:x · ext:jpg · name:关键词 · w>1000 · h>800 · star>=3 · size<500kb · btime:今天（或 2026-06 / 2026-06-05 / 近 7 天 7d）（空格分隔多条件）">
+          <!-- 搜索范围（Eagle 3.6.13）：贴在搜索框右端，默认「当前视图」= 只在当前文件夹/标签/视图里搜，
+               切到「全库」后忽略导航位置（api.js 的 buildParams 丢导航参数），标题上也会写明「全库范围」 -->
+          <button class="scopebtn" id="scopeBtn" type="button" aria-label="搜索范围">当前视图</button>
+        </div>
+      </div>
+      <!-- 第二行：筛选 chip -->
+      <div class="tb2" id="fbar" aria-label="筛选栏">
+        <div class="fchips" id="fbtns"></div>
+      </div>
+      <!-- 第三行：已生效条件 -->
+      <div class="actives" id="fchips"></div>
+      <!-- 条件树 chip。单独一个容器：renderFilterChips 会整块重写 #fchips -->
+      <div class="actives" id="condbar"></div>
+      <!-- 关闭按钮只关掉「当前这条」告警文本，换一条内容仍会重新显示（见 api.js 的 banner()） -->
+      <div id="banner"><span>⚠</span><span id="bannerText"></span><button class="icobtn" id="bannerClose" title="关闭这条提示" aria-label="关闭这条提示"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    </header>
+    <div id="scroll">
+      <!-- 列表布局的列头（对应 Eagle 的 #list-layout-header）。结构与卡片行同源，但刻意不带
+           .card 类：带上它会继承 .card.row:hover 的底色，鼠标扫过列头就像选中了一行（幽灵选中，
+           P1-2 / P2-12）。三列 grid 与列宽改由 cards.css 里 #listHead 自己的等价规则给出，
+           数字仍取自那一处 --lc-* 单点定义，列头与卡片逐列对齐。内容由 grid.js 的
+           syncListHead() 按布局与当前排序字段/方向更新，只在列表布局出现。 -->
+      <div id="listHead" class="listhead" hidden>
+        <div class="thumb"></div>
+        <div class="meta"><span class="hname" data-col="name">名称<i class="hicon"></i></span></div>
+        <div class="rowend">
+          <div class="sub"><span class="st" data-col="st">评分<i class="hicon"></i></span><span class="dims" data-col="dims">分辨率<i class="hicon"></i></span><span class="sz" data-col="sz">体积<i class="hicon"></i></span></div>
+          <span class="extcell" data-col="dur">时长<i class="hicon"></i></span>
+          <span class="extcell" data-col="ext">类型<i class="hicon"></i></span>
+          <div class="hover"></div>
+        </div>
+      </div>
+      <div id="skel"></div>
+      <div id="grid"></div>
+      <div id="sentinel"></div>
+    </div>
+    <!-- 拖拽导入提示层。用 position:fixed 盖满视口，免得依赖祖先元素是否定位。 -->
+    <div id="dropHint"><div class="dhcard">松手即可把文件导入这个库</div></div>
+    <!-- 人物管理页（2026-10-07）：原来是一个 44px 行 × 52vh 的弹层 —— 太小、改名后整表重建
+         （滚动位置归零，用户抱怨的「改一次名就刷新到主页面」）、没有搜索/筛选/排序。
+         现在升格为一等页面：左侧虚拟滚动的人物列表（两段式：已命名 / 未命名 / 单张脸折叠组），
+         右侧详情与照片网格，顶部搜索 + 状态筛选 + 排序 + 扫描/缓存/返回。
+         显隐由 #app.page-people 类控制（见 people.css），数据与交互在 assets/people-page.js。
+         它不走主网格的数据管线：数据源是 /api/face/people（全量 1418 人实测 68ms / 213KB），
+         搜索、筛选、排序全在前端做，改一次名只打补丁、不重建列表。 -->
+    <div id="peopleView" aria-label="人物管理">
+      <div class="ppbody">
+        <div class="pplistwrap">
+          <!-- 列表面板自己的表头：搜索 + 状态筛选 + 排序。不搬到共享 header 上，
+               是因为共享 header 那一套（#q / #fbtns / #condbar / #zoom / #sortBtn）
+               作用对象是右边的照片墙，这里的三个作用对象是左边的人物列表 —— 语义不同，
+               合并不了；但形态必须同源，所以：
+                 #ppSearch 用 .search   —— 与 #q 同一个搜索词汇（胶囊、左置放大镜、32px 首行内距）
+                 #ppFilter 用 .fchips/.fbtn —— 与 #fbtns 同一个 chip 词汇
+                 #ppSort   不写任何样式，吃 layout.css 的通用 input,select 规则 —— 与别处 select 同源
+               计数不在这里重复：#countTitle 已经是人物页的计数位（ppvPaintStat 写它）。 -->
+          <div class="pplhead">
+            <div class="pplrow">
+              <div class="search pplsearch">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                <input type="search" id="ppSearch" placeholder="搜索人物" aria-label="搜索人物" autocomplete="off">
+              </div>
+              <select id="ppSort" aria-label="人物排序" title="人物排序">
+                <option value="count">按照片数</option>
+                <option value="name">按名字</option>
+                <option value="seq">按编号</option>
+              </select>
+            </div>
+            <div class="fchips" id="ppFilter" role="group" aria-label="人物状态筛选">
+              <button class="fbtn active" data-ppf="all" aria-pressed="true">全部</button>
+              <button class="fbtn" data-ppf="named" aria-pressed="false">已命名</button>
+              <button class="fbtn" data-ppf="unnamed" aria-pressed="false">未命名</button>
+              <button class="fbtn" data-ppf="single" aria-pressed="false">单张脸</button>
+            </div>
+          </div>
+          <div class="ppscroll" id="ppScroll" tabindex="0" role="listbox" aria-label="人物列表">
+            <div class="pprows" id="ppRows"></div>
+          </div>
+          <div class="ppfoot" id="ppFoot"></div>
+        </div>
+        <div class="ppdetail" id="ppDetail"></div>
+      </div>
+      <div class="ppbatch" id="ppBatch" hidden></div>
+      <div class="ppstate" id="ppState" hidden></div>
+    </div>
+  </main>
+
+  <section id="inspector" aria-label="检查器">
+    <!-- 检查器宽度拖拽手柄：居中于中栏与右栏的 Bento 间隙中 -->
+    <div id="inspResize" class="rsz" title="拖动调整检查器宽度（双击复位）"></div>
+    <!-- 右上液态分裂槽：空闲/多选态平滑收起为 0；单选条目时弹簧分裂为独立预览玻璃模块 -->
+    <div class="insp-top" id="inspTop" aria-hidden="true"></div>
+    <!-- 右侧主模块：空闲/多选态撑满全高（一体全库概览）；单选态平滑过渡为下方元信息模块 -->
+    <div class="insp-bot" id="inspBot">
+      <div class="ihead">
+        <strong id="iname">全部</strong>
+        <button class="btn icon" id="closeInsp" title="收起" aria-label="收起">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="ibody" id="ibody"></div>
+    </div>
+  </section>
+</div>
+
+<div id="floatbar"></div>
+
+<div class="menu" id="ctxMenu"></div>
+<div id="fpanel"></div>
+<!-- role="dialog" + aria-modal 让辅助技术知道这是模态；tabindex="-1" 只为了让没有可聚焦元素的
+     对话框也能被编程式聚焦（-1 不进 Tab 序列，不改变现有 Tab 顺序）。
+     可访问名由 dialogs.js 的 openDlg() 按当前对话框的标题动态设置。 -->
+<div class="overlay" id="overlay"><div class="dialog" id="dialog" role="dialog" aria-modal="true" tabindex="-1"></div></div>
+<div id="viewer" role="dialog" aria-modal="true" aria-label="图片查看器" tabindex="-1">
+  <div class="vtop">
+    <b id="vName"></b><span id="vMeta"></span><span class="vidx" id="vIdx"></span><span class="sp"></span>
+    <span class="vzoom" id="vZoom"></span>
+    <button class="vbtn" id="vFit" title="适应窗口 (0)">适应</button>
+    <button class="vbtn" id="vOne" title="实际大小 (1)">1:1</button>
+    <button class="vbtn" id="vRot" title="旋转 (R)">旋转</button>
+    <button class="vbtn" id="vClose" title="关闭 (Esc)" aria-label="关闭 (Esc)">✕</button>
+  </div>
+  <div class="stage" id="vStage"></div>
+  <button class="vnav prev" id="vPrev" title="上一张 (←)" aria-label="上一张 (←)">‹</button>
+  <button class="vnav next" id="vNext" title="下一张 (→)" aria-label="下一张 (→)">›</button>
+  <div class="vfoot" id="vFoot">滚轮缩放 · 拖拽平移 · 双击或 0/1 适应·1:1 · R 旋转 · ← → 切换 · Del 回收站 · Esc 关闭</div>
+</div>
+<!-- 快速搜索浮层（Eagle 3.6.12，Ctrl+J）：输入即搜全库，↑↓ 选择、Enter 打开查看器、
+     Ctrl+Enter 把关键词搬回主搜索框、Esc 关闭。刻意不做模态 —— 不压暗背景、不拦键盘。
+     结果行由 assets/quicksearch.js 渲染，这里只放骨架。 -->
+<div id="qsearch" class="qsearch" role="dialog" aria-label="快速搜索">
+  <input type="search" id="qsInput" placeholder="快速搜索全库…" aria-label="快速搜索" autocomplete="off">
+  <div class="qslist" id="qsList"></div>
+  <div class="qsfoot" id="qsFoot">输入关键词开始搜索全库 · ↑↓ 选择 · Enter 打开 · Esc 关闭</div>
+</div>
+<div id="toasts" role="status" aria-live="polite"></div>
+
+<script src="assets/platform.js"></script>
+<script src="assets/constants.js"></script>
+<script src="assets/state.js"></script>
+<script src="assets/actions.js"></script>
+<script src="assets/api.js"></script>
+<script src="assets/menu.js"></script>
+<script src="assets/nav.js"></script>
+<script src="assets/grid.js"></script>
+<script src="assets/atlas.js"></script>
+<script src="assets/theme.js"></script>
+<script src="assets/filterpanel.js"></script>
+<script src="assets/quicksearch.js"></script>
+<script src="assets/viewer.js"></script>
+<script src="assets/inspector.js"></script>
+<script src="assets/keys.js"></script>
+<script src="assets/dialogs.js"></script>
+<script src="assets/condbuilder.js"></script>
+<script src="assets/people.js"></script>
+<script src="assets/people-page.js"></script>
+<script src="assets/dnd.js"></script>
+<script src="assets/main.js"></script>
+<script src="assets/liquid-glass.js"></script>
+</body>
+</html>

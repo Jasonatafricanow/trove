@@ -1,0 +1,181 @@
+/* ==========================================================================
+   人物管理页（2026-10-07）
+   --------------------------------------------------------------------------
+   原来「人物」是右上角一个弹层：44px 行 × 52vh 的可滚动区，改名后整表重建、
+   滚动位置归零，也没有搜索 / 筛选 / 排序。现在它是一等页面：共享 main>header
+   （标题 / 计数 / 搜索 / 筛选 chip / 条件树 / 缩放 / 布局 / 排序 / 更多）+ 左侧虚拟滚动的
+   人物列表（两段式：已命名 / 未命名多张脸 / 未命名单张脸折叠组），右侧详情与照片墙
+   （与主图库同一套网格引擎）。
+   本文件曾有过一条自己的 .ppbar 工具条（搜索 + 分段控件 + 排序 + 状态 + 扫描/缓存/返回），
+   2026-10-07 整段删除：它在共享 header 下面又拉了一条 50px 的 --panel 横带，
+   里面是第二套搜索框 / 第二套排序 / 第二套筛选视觉（.ppseg 是全仓唯一的分段控件），
+   与主图库并排就是「拼贴」。现在人物页**只有一条工具条**，就是 main>header：
+   三个作用对象是人物列表的控件（搜索 / 状态筛选 / 排序）下到列表面板的表头 .pplhead，
+   两个页面级动作（扫描人脸 / 清理人脸缓存）并进共享的「更多」弹层 #morePop。
+   显隐由 #app 上的 .page-people 类控制，切页逻辑在 assets/nav.js 的 setPage()，
+   数据与交互在 assets/people-page.js。
+   列宽规则要按 .with-inspector / .no-sidebar 的组合各写一条：布局列宽来自
+   layout.css 里 #app.with-inspector 那一档（比 #app.page-people 多一个类名），
+   只覆盖一条会漏掉检查器那一列 —— 人物页不需要检查器，第三列一律归零。
+   ========================================================================== */
+#peopleView{display:none}
+#app.page-people{grid-template-columns:var(--sidebar) 1fr 0}
+#app.page-people.with-inspector{grid-template-columns:var(--sidebar) 1fr 0}
+#app.page-people.no-sidebar{grid-template-columns:0 1fr 0}
+#app.page-people.no-sidebar.with-inspector{grid-template-columns:0 1fr 0}
+/* 人物页上主网格的卡片区与检查器让位，但**工具栏留着**：缩放滑杆、布局面板、筛选 chip、
+   条件树、排序、搜索全在那条 header 上 —— 用户要的是「与主图库同一套控件」（m01210），
+   再写第二套就是重蹈覆辙。只藏掉只在库网格上说得通的那几个：
+   #toggleInsp 管的检查器在人物页本来就不显示；#peopleBtn 是「进入人物页」的按钮本身；
+   #scopeBtn 的搜索范围只影响库网格的分页参数（人物页的墙自己丢掉「在哪看」的参数）；
+   .tbpopfoot 是排序弹层里的「共 N 项」库计数。
+   #viewTitle / #countTitle 现在**留着**：人物页的标题与计数就写在原来的位置上
+   （nav.js 的 setPage() 把标题写成「人物」，people-page.js 的 ppvPaintStat 写计数），
+   空出来的那一格正是原来「控件全挤右侧」的成因。 */
+#app.page-people #scroll,
+#app.page-people #inspector{display:none}
+#app.page-people #toggleInsp,
+#app.page-people #peopleBtn,
+#app.page-people #scopeBtn,
+#app.page-people .tbpopfoot{display:none}
+#app.page-people ~ #floatbar{display:none}
+#app.page-people #peopleView{display:flex;flex-direction:column;flex:1;min-height:0;position:relative;
+  border-radius:var(--r4);background:var(--glass-canvas);box-shadow:var(--glass-rim);overflow:hidden}
+
+/* ---------- 列表面板的表头 ----------
+   背景不写：.pplistwrap 已经是 --panel，这里再铺一层 --panel 只会多出一条看不见的接缝；
+   与列表之间用一条 --line 收边即可（横带的数量就是这么减下来的）。
+   #ppSearch 吃 .search 的规则（layout.css:220/:260）——胶囊圆角、左置放大镜、32px 首行内距，
+   与 #q 逐像素同源；#ppSort 不写任何样式，吃 layout.css:232 的通用 input,select 规则。 */
+.pplhead{flex:none;display:flex;flex-direction:column;gap:var(--s2);padding:var(--s2) var(--s3);border-bottom:1px solid var(--line)}
+.pplrow{display:flex;align-items:center;gap:var(--s1)}
+.pplsearch{flex:1 1 auto;min-width:0}
+
+/* ---------- 主体：左列表 + 右详情 ---------- */
+.ppbody{flex:1;min-height:0;display:flex}
+/* 底色用 --bg 而不是 --panel：侧栏也是 --panel，两者同底时这条边只剩一根 1px 细线，
+   整块读起来像「侧栏变宽了」——而主图库页上同一条边是明确的色调台阶（--panel → --bg）。
+   列表面板属于内容区，就跟着内容区用 --bg；列表与详情之间用收边线区分即可。 */
+.pplistwrap{width:320px;flex:none;display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--line);background:transparent}
+.ppscroll{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;position:relative;scrollbar-gutter:stable both-edges;outline:none}
+.ppscroll:focus-visible{box-shadow:inset 0 0 0 1px var(--accent)}
+.pprows{position:relative;width:100%;contain:layout style}
+.pphead{position:absolute;left:0;right:0;height:34px;display:flex;align-items:center;gap:var(--s1);padding:0 var(--s3);font-size:var(--f12);color:var(--text-3);background:var(--glass-canvas);border-bottom:1px solid var(--line)}
+.pphn{color:var(--text-3)}
+.pphead{cursor:pointer;user-select:none}
+.pphead:hover{color:var(--text-2);background:var(--panel-2)}
+.pphead.folded{background:var(--panel-2)}
+.ppfold{position:absolute;left:0;right:0;height:40px;display:flex;align-items:center;gap:var(--s1);padding:0 var(--s3);font-size:var(--f12);color:var(--text-2);cursor:pointer}
+.ppfold:hover{background:var(--bg-hover);color:var(--text)}
+.ppchev{color:var(--text-3);font-size:var(--f10)}
+.pphint{margin-inline-start:auto;color:var(--text-3);font-size:var(--f11)}
+.pprow{position:absolute;left:0;right:0;height:56px;display:flex;align-items:center;gap:var(--s2);padding:0 var(--s3);cursor:pointer;outline:none;contain:layout style paint}
+.pprow:hover{background:var(--bg-hover)}
+.pprow.sel{background:var(--bg-active)}
+.pprow.sel::before{content:'';position:absolute;left:0;top:8px;bottom:8px;width:2px;border-radius:var(--r-pill);background:var(--accent)}
+.pprow.mark{background:var(--accent-10)}
+.ppcover{width:36px;height:36px;flex:none;border-radius:var(--r-pill);overflow:hidden;background:var(--panel-3);display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:var(--f11)}
+.ppcover img{width:100%;height:100%;object-fit:cover;display:block}
+.ppph{color:var(--text-3);font-size:var(--f11)}
+.ppimgfail{display:none}
+.ppname{flex:1;min-width:0;font-size:var(--f13);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ppunnamed{color:var(--text-2)}
+.ppmeta{flex:none;font-size:var(--f11);color:var(--text-3);white-space:nowrap}
+.ppmini{flex:none;border:1px solid var(--line);background:var(--panel-2);color:var(--text-2);font-size:var(--f11);font-family:var(--font-ui);border-radius:var(--r0);padding:2px 8px;cursor:pointer;opacity:0}
+.pprow:hover .ppmini,.pprow.sel .ppmini,.ppmini:focus-visible{opacity:1}
+.ppmini:hover{background:var(--bg-hover);color:var(--text)}
+/* 一行到底：脚注一换行就是两行 42px 的横带，还会贴到窗口下沿。完整快捷键写进 title。 */
+.ppfoot{flex:none;border-top:1px solid var(--line);padding:var(--s1) var(--s3);font-size:var(--f11);color:var(--text-3);min-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ppempty{padding:var(--s4);color:var(--text-3);font-size:var(--f12);line-height:1.6}
+
+/* 骨架行：数据到位前先占住版式，避免列表区从 0 高度跳一下 */
+.ppskel{position:absolute;left:0;right:0;height:56px;display:flex;align-items:center;gap:var(--s2);padding:0 var(--s3)}
+/* 骨架屏全应用只有一种画法：cards.css:341 的 .skel 是 --skel-a/--skel-b 渐变 + sh 动画。
+   这里原来只平涂 --skel-a，静止的灰块与网格那边一闪一闪的骨架并排就是两套加载语言。
+   @keyframes sh 定义在 cards.css:344，本文件在其后加载，直接复用。 */
+.ppskel i{display:block;height:12px;border-radius:var(--r1);
+  background:linear-gradient(90deg,var(--skel-a),var(--skel-b),var(--skel-a));
+  background-size:200% 100%;animation:sh 1.2s linear infinite}
+.ppskel i:first-child{width:36px;height:36px;border-radius:var(--r-pill)}
+.ppskel i:nth-child(2){flex:1}
+.ppskel i:last-child{width:48px}
+
+/* ---------- 右侧详情 ---------- */
+/* 满幅三段：详情头 / 照片墙操作条 / 照片墙。滚动条在墙里（.ppdwallscroll），
+   外层不给内距也不给滚动，否则墙的宽度会被内距吃掉、出现横向抖动。 */
+.ppdetail{flex:1;min-width:0;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.ppdhead{padding:var(--s4) var(--s4) 0}
+/* 详情空态：外层只负责在 .ppdetail 这个 flex 列里居中，内容用全应用同一套
+   .empty 词汇（cards.css:332 的 .eico + <b> + .esub），不再另写一套灰字。 */
+.ppdempty{margin:auto;width:100%}
+.ppdhead{display:flex;gap:var(--s4);align-items:flex-start}
+.ppdcover{width:112px;height:112px;flex:none;border-radius:var(--r2);overflow:hidden;background:var(--panel-2);display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:var(--f12)}
+.ppdcover img{width:100%;height:100%;object-fit:cover;display:block}
+.ppdinfo{flex:1;min-width:0;display:flex;flex-direction:column;gap:var(--s2)}
+.ppdname{display:flex;gap:var(--s1);align-items:center}
+.ppdname input{flex:1;min-width:0;height:32px;background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r1);color:var(--text);font-size:var(--f16);font-family:var(--font-ui);padding:0 var(--s2)}
+.ppdmeta{font-size:var(--f12);color:var(--text-3)}
+.ppdacts{display:flex;flex-wrap:wrap;gap:var(--s1)}
+.ppdsub{display:flex;flex-direction:column;gap:var(--s2);border:1px solid var(--line);border-radius:var(--r2);background:var(--panel);padding:var(--s3)}
+.ppdsubtitle{font-size:var(--f13);color:var(--text)}
+.ppdsubnote{font-size:var(--f11);color:var(--text-3);line-height:1.6}
+.ppdsubrow{display:flex;gap:var(--s1);align-items:center}
+.ppdsubrow input{flex:1;min-width:0;height:28px;background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r1);color:var(--text);font-size:var(--f12);font-family:var(--font-ui);padding:0 var(--s2)}
+.ppcands{max-height:260px;overflow:auto;display:flex;flex-direction:column;border:1px solid var(--line-2);border-radius:var(--r1)}
+.ppcand{display:flex;align-items:center;gap:var(--s2);padding:var(--s1) var(--s2);cursor:pointer;border-bottom:1px solid var(--line-2)}
+.ppcand:last-child{border-bottom:0}
+.ppcand:hover{background:var(--bg-hover)}
+.ppcand .ppname{font-size:var(--f12)}
+/* ---------- 照片墙（与主图库同一份引擎：grid.js 的 wall*） ----------
+   用户 2026-10-07 的架构要求：这里不是第二套图片墙，是库视图那一套挂到了人物页。
+   卡片、瀑布流摆位、虚拟滚动窗口、悬停放大预览全在 grid.js 里，本文件只给容器：
+   操作条（.ppwbar）+ 滚动宿主（.ppdwallscroll）+ 定位宿主（.ppdwall）。
+   宿主必须 position:relative —— 卡片是绝对定位的，缺了它整墙会叠到页面左上角。
+   旧的正方形裁切网格（.ppdgrid / .ppcell，96px 固定格、object-fit:cover、zoom-in 光标）
+   已按用户要求整段删掉：那既不是主图库的样子，也把图片裁得看不出内容。 */
+/* 照片墙的说明行（"读取中…" / "N 张" + 操作提示）。刻意不铺 --panel 底色、
+   也不写上边框：详情面板里再拉一条横带就是「拼贴」的来源之一，这里只留一条收边线，
+   让它读成一行说明文字而不是第二条工具条。 */
+.ppwbar{flex:none;display:flex;align-items:center;gap:var(--s2);padding:var(--s2) var(--s4);border-bottom:1px solid var(--line);font-size:var(--f12);color:var(--text-3);flex-wrap:wrap}
+.ppwnote{flex:none;color:var(--text-2);white-space:nowrap}
+/* 说明位可收缩 + 省略号收口：它一换行，这条 34px 的说明行就变成 89px 的第二条工具条，
+   而它右边那四个动作按钮（打标签 / 拆成新人物 / 移到其他人物… / 取消选择）是刚性内容。 */
+.ppwsel{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-3)}
+.ppsp{flex:1}
+.ppdwallwrap{flex:1;min-height:0;position:relative}
+.ppdwallscroll{position:absolute;inset:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;outline:none}
+.ppdwallscroll:focus-visible{box-shadow:inset 0 0 0 1px var(--accent)}
+.ppdwall{position:relative;width:100%;contain:layout style}
+
+/* ---------- 批量条 ----------
+   主图库的批量操作是浮在底部的 #floatbar（panels.css:82：--panel-2 底 + --line-2 边 +
+   --r3 + --sh2，居中 fixed）。人物页原来是一条贴底的 --panel 横带，等于同一件事两种形态。
+   现在逐值对齐 #floatbar，人物页与库页的「已选 N 项 + 一串动作」长得完全一样。
+   #app.page-people ~ #floatbar 在显隐块里被藏掉，两者不会同时出现。 */
+.ppbatch{position:fixed;left:50%;bottom:var(--s4);transform:translateX(-50%);z-index:30;
+  display:flex;align-items:center;gap:var(--s1);padding:var(--s1) var(--s2);
+  background:var(--glass-pop);backdrop-filter:blur(20px) saturate(185%);border:1px solid var(--glass-border);
+  border-radius:var(--r-pill);box-shadow:var(--sh2);font-size:var(--f12);color:var(--text-2);
+  transition:left var(--dur-panel) var(--ease-spring)}
+#app.page-people:not(.no-sidebar) .ppbatch{left:calc(50% + (var(--sidebar) + var(--s3)) / 2)}
+.ppbatch[hidden]{display:none}
+.ppbatch>span{color:var(--text);font-weight:600;padding:0 var(--s2);font-variant-numeric:tabular-nums}
+
+/* ---------- 占位态（未就绪 / 安装引导 / 空 / 错误） ---------- */
+/* 实底不透明面板 + 居中栈排，彻底隔绝底层列表/空态穿透重影 */
+.ppstate{position:absolute;inset:0;z-index:5;background:var(--panel);overflow:auto;padding:var(--s5);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--s3)}
+.ppstate .empty{padding:var(--s2) 0 var(--s1);width:100%;max-width:560px}
+.ppstate .empty .ppactions{justify-content:center;margin-top:var(--s2)}
+.ppstate[hidden]{display:none}
+.ppssub{font-size:var(--f13);color:var(--text-2);line-height:1.7;width:100%;max-width:560px;text-align:center}
+.pprow2{display:flex;align-items:center;gap:var(--s3);padding:var(--s3) var(--s4);border:1px solid var(--line);
+  border-radius:var(--r2);background:var(--panel-2);width:100%;max-width:560px}
+.pprow2 .ppr2main{flex:1;min-width:0}
+.pprow2 .ppr2t{font-size:var(--f13);font-weight:600;color:var(--text)}
+.pprow2 .ppr2s{font-size:var(--f11);color:var(--text-3);margin-top:var(--s0);font-family:var(--font-mono)}
+.ppbar2{height:4px;border-radius:var(--r-pill);background:var(--panel-3);overflow:hidden;margin-top:var(--s1);width:100%;max-width:560px}
+.ppbar2 i{display:block;height:100%;background:var(--accent)}
+.ppactions{display:flex;gap:var(--s2);flex-wrap:wrap;justify-content:center}
+.ppstate .ppactions .btn:not(.primary){border:1px solid var(--line-2);background:var(--panel-2);color:var(--text-2)}
+.ppstate .ppactions .btn:not(.primary):hover{background:var(--bg-hover);color:var(--text)}

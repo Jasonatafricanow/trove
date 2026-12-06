@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  TroveNative.app 最小化 Hardened Runtime Entitlements。
+  设计说明：
+  - TroveNative.app 100% 零第三方动态库、零 JIT、零 Python 运行时，仅链接 Apple 系统框架与 /usr/lib/*，
+    因此不需要 com.apple.security.cs.allow-jit、allow-unsigned-executable-memory 或 disable-library-validation。
+  - 未启用 App Sandbox（原生 DAM 需要读写用户指定的 .trovelib / In-Place 原位目录 / 外置卷 / Watch Folder，
+    并监听 127.0.0.1 loopback 采集端口）。
+-->
+<plist version="1.0">
+<dict>
+</dict>
+</plist>

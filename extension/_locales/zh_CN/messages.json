@@ -1,0 +1,918 @@
+{
+  "extName": {
+    "message": "Trove 采集",
+    "description": "Extension name"
+  },
+  "extDescription": {
+    "message": "把网页图片、视频、截图、书签、离线网页归档、色板与文本/代码/Prompt 摘录收入本地 Trove 库（14 创作站原图适配 + 离线队列）",
+    "description": "Extension description"
+  },
+  "actionDefaultTitle": {
+    "message": "Trove 采集（点按图标开关）",
+    "description": "Toolbar icon default title"
+  },
+  "cmdCollectPage": {
+    "message": "收藏当前页书签至 Trove",
+    "description": "Bookmark command description"
+  },
+  "cmdCaptureRegion": {
+    "message": "区域选框截图入库 Trove",
+    "description": "Region capture command description"
+  },
+  "cmdBatchCollect": {
+    "message": "批量采集当前页图片",
+    "description": "Batch collect command description"
+  },
+  "cmdCaptureVisible": {
+    "message": "可见区域截图入库 Trove",
+    "description": "Visible area capture command description"
+  },
+  "menuCollect": {
+    "message": "加入 Trove",
+    "description": "Context menu: save element to Trove"
+  },
+  "menuSelect": {
+    "message": "框选批量下载…",
+    "description": "Context menu: box select batch download"
+  },
+  "menuCaptureRegion": {
+    "message": "区域截图入库…",
+    "description": "Context menu: capture region screenshot"
+  },
+  "menuCaptureVisible": {
+    "message": "可见区域截图入库",
+    "description": "Context menu: capture visible area"
+  },
+  "menuBookmark": {
+    "message": "收藏当前页书签",
+    "description": "Context menu: save page bookmark"
+  },
+  "menuWebArchive": {
+    "message": "网页离线归档",
+    "description": "Context menu: save offline web archive"
+  },
+  "menuExtractPalette": {
+    "message": "提取页面色板（6 色 + CSS 变量）",
+    "description": "Context menu: extract page palette"
+  },
+  "menuClipSelection": {
+    "message": "摘录选中内容至 Trove（自动识别文本/代码/Prompt）",
+    "description": "Context menu: clip selected text"
+  },
+  "menuClipCode": {
+    "message": "作为代码片段摘录至 Trove",
+    "description": "Context menu: clip selection as code"
+  },
+  "menuClipPrompt": {
+    "message": "作为 Prompt 模板摘录至 Trove",
+    "description": "Context menu: clip selection as prompt"
+  },
+  "stateEnabled": {
+    "message": "已开启",
+    "description": "Collector enabled state"
+  },
+  "stateDisabled": {
+    "message": "已关闭",
+    "description": "Collector disabled state"
+  },
+  "toggleOnTitle": {
+    "message": "点按关闭采集",
+    "description": "Toggle button title when enabled"
+  },
+  "toggleOffTitle": {
+    "message": "点按开启采集",
+    "description": "Toggle button title when disabled"
+  },
+  "connDetecting": {
+    "message": "检测本机 Trove（8770–8779）…",
+    "description": "Probing local Trove server"
+  },
+  "connConnected": {
+    "message": "已连接",
+    "description": "Connected to local Trove server"
+  },
+  "connAuthRequired": {
+    "message": "需要配对码（X-Trove-Token）",
+    "description": "Token authentication required"
+  },
+  "connNotRunning": {
+    "message": "本机 Trove 未运行（已扫描 8770–8779）",
+    "description": "Local Trove not running"
+  },
+  "btnBatch": {
+    "message": "批量下载此页图片",
+    "description": "Popup button: batch collect"
+  },
+  "btnSelect": {
+    "message": "框选批量下载",
+    "description": "Popup button: box select"
+  },
+  "btnCapRegion": {
+    "message": "区域截图",
+    "description": "Popup button: region screenshot"
+  },
+  "btnCapVisible": {
+    "message": "可见截图",
+    "description": "Popup button: visible screenshot"
+  },
+  "btnBookmark": {
+    "message": "收藏书签",
+    "description": "Popup button: save bookmark"
+  },
+  "btnArchivePage": {
+    "message": "离线归档",
+    "description": "Popup button: offline web archive"
+  },
+  "btnExtractPalette": {
+    "message": "提取色板",
+    "description": "Popup button: extract color palette"
+  },
+  "popupTargetFolder": {
+    "message": "目标文件夹",
+    "description": "Popup label: target folder"
+  },
+  "folderUncategorized": {
+    "message": "未分类（库根）",
+    "description": "Default uncategorized root folder"
+  },
+  "popupDefaultTags": {
+    "message": "默认标签",
+    "description": "Popup label: default tags"
+  },
+  "popupTagsPlaceholder": {
+    "message": "逗号分隔，输入自动补全库内标签",
+    "description": "Popup tag input placeholder"
+  },
+  "siteDisableDrag": {
+    "message": "在此网站停用拖拽采集",
+    "description": "Per-site drag toggle label"
+  },
+  "siteDragDisabledTitle": {
+    "message": "点按在此网站恢复拖拽采集",
+    "description": "Per-site toggle title when disabled"
+  },
+  "siteDragEnabledTitle": {
+    "message": "点按在此网站停用拖拽采集",
+    "description": "Per-site toggle title when enabled"
+  },
+  "siteDragDisabledSuffix": {
+    "message": "（已停用拖拽）",
+    "description": "Host suffix when drag disabled"
+  },
+  "siteCanvasExemptSuffix": {
+    "message": "（画布应用已自动豁免拖拽）",
+    "description": "Host suffix for built-in canvas apps"
+  },
+  "queueFlush": {
+    "message": "立即补发",
+    "description": "Flush offline queue button"
+  },
+  "queueRetryFailed": {
+    "message": "重试失败项",
+    "description": "Retry failed queue items button"
+  },
+  "queueClear": {
+    "message": "清空",
+    "description": "Clear queue button"
+  },
+  "cfgSummary": {
+    "message": "连接与配对设置（自动扫描 8770–8779 / 配对码）",
+    "description": "Connection settings summary"
+  },
+  "cfgPort": {
+    "message": "首选端口",
+    "description": "Preferred port label"
+  },
+  "cfgToken": {
+    "message": "配对码",
+    "description": "Pairing token label"
+  },
+  "cfgReset": {
+    "message": "恢复默认",
+    "description": "Reset settings button"
+  },
+  "cfgSave": {
+    "message": "保存并重测",
+    "description": "Save settings button"
+  },
+  "dragTitle": {
+    "message": "加入 Trove",
+    "description": "Drag panel header"
+  },
+  "dragDropHere": {
+    "message": "拖到这里松手",
+    "description": "Drag drop target prompt"
+  },
+  "dragPickFolder": {
+    "message": "选好文件夹后点「加入」",
+    "description": "Interactive folder pick prompt"
+  },
+  "dragPickSingle": {
+    "message": "点按下方文件夹直接入库，或点「加入」",
+    "description": "Single item expanded folder pick prompt"
+  },
+  "dragAdd": {
+    "message": "加入",
+    "description": "Drag panel submit button"
+  },
+  "dragAllFolders": {
+    "message": "全部文件夹…",
+    "description": "Show all folders row"
+  },
+  "dragInLibrary": {
+    "message": "已在库中",
+    "description": "Duplicate badge label"
+  },
+  "dragTagsPlaceholder": {
+    "message": "标签（逗号分隔，支持库标签补全）",
+    "description": "Drag panel tag input placeholder"
+  },
+  "batchTitle": {
+    "message": "批量下载",
+    "description": "Batch modal title"
+  },
+  "batchSelectAll": {
+    "message": "全选",
+    "description": "Batch select all button"
+  },
+  "batchInvert": {
+    "message": "反选",
+    "description": "Batch invert selection button"
+  },
+  "batchSelectNone": {
+    "message": "全不选",
+    "description": "Batch unselect all button"
+  },
+  "batchUnselectDup": {
+    "message": "取消已入库",
+    "description": "Batch unselect duplicates button"
+  },
+  "batchFilterPlaceholder": {
+    "message": "按标题或链接筛选…",
+    "description": "Batch keyword filter placeholder"
+  },
+  "batchMinSizeAny": {
+    "message": "不限尺寸",
+    "description": "Batch min dimension filter: any"
+  },
+  "batchDownload": {
+    "message": "下载",
+    "description": "Batch download button"
+  },
+  "batchFolder": {
+    "message": "文件夹",
+    "description": "Batch folder label"
+  },
+  "batchTags": {
+    "message": "标签",
+    "description": "Batch tags label"
+  },
+  "errCollectorDisabled": {
+    "message": "采集已关闭",
+    "description": "Error when collector toggle is off"
+  },
+  "errCollectorDisabledHint": {
+    "message": "Trove 采集已关闭（点工具条图标开启）",
+    "description": "Toast when collector is disabled"
+  },
+  "errNoActiveTab": {
+    "message": "找不到当前标签页",
+    "description": "Error when no active tab is found"
+  },
+  "errSubmitFailed": {
+    "message": "提交失败",
+    "description": "Generic submission error"
+  },
+  "errUploadFailed": {
+    "message": "上传失败",
+    "description": "Generic upload error"
+  },
+  "errPageRestricted": {
+    "message": "当前页面无法操作（chrome:// 或应用商店页面）",
+    "description": "Restricted browser page error"
+  },
+  "tipTurnOnFirst": {
+    "message": "采集已关闭：先打开上面的开关",
+    "description": "Popup tip when collector is off"
+  },
+  "tipCollectedOk": {
+    "message": "已成功采集入库 Trove",
+    "description": "Popup tip on collect success"
+  },
+  "tipQueuedOffline": {
+    "message": "Trove 未运行，已加入离线队列",
+    "description": "Popup tip when queued offline"
+  },
+  "tipPortRange": {
+    "message": "端口号必须在 1–65535 之间",
+    "description": "Invalid port range error"
+  },
+  "tipTokenHint": {
+    "message": "请在下方填入 Trove 设置 → 采集与监控 中的本地配对码",
+    "description": "Token setup hint in popup"
+  },
+  "togDefaultTitle": {
+    "message": "开启/关闭",
+    "description": "Main switch default title"
+  },
+  "btnCapRegionTitle": {
+    "message": "快捷键 Alt+Shift+A",
+    "description": "Region screenshot button tooltip"
+  },
+  "btnCapVisibleTitle": {
+    "message": "截取当前可视区域",
+    "description": "Visible screenshot button tooltip"
+  },
+  "btnBookmarkTitle": {
+    "message": "快捷键 Alt+Shift+D",
+    "description": "Bookmark button tooltip"
+  },
+  "btnArchivePageTitle": {
+    "message": "网页离线归档（剥离脚本，上限 12 MiB）",
+    "description": "Web archive button tooltip"
+  },
+  "btnExtractPaletteTitle": {
+    "message": "可见区 6 色聚类 + :root CSS 变量",
+    "description": "Palette button tooltip"
+  },
+  "siteDragTogTitle": {
+    "message": "在此网站停用或恢复拖拽采集",
+    "description": "Per-site drag switch default title"
+  },
+  "cfgPortPlaceholder": {
+    "message": "8770（自动回落 8770–8779）",
+    "description": "Port input placeholder"
+  },
+  "cfgTokenPlaceholder": {
+    "message": "可选，仅开启强认证时填写",
+    "description": "Token input placeholder"
+  },
+  "footShortcutsLabel": {
+    "message": "快捷键",
+    "description": "Popup footer shortcuts label"
+  },
+  "footShortcutsBody": {
+    "message": "：⌥⇧B 批量采集 · ⌥⇧A 区域截图 · ⌥⇧D 网页书签（可在扩展快捷键页自定义）。",
+    "description": "Popup footer shortcuts description"
+  },
+  "footDragLabel": {
+    "message": "全网拖拽",
+    "description": "Popup footer drag label"
+  },
+  "footDragBody": {
+    "message": "：按住图片/视频/SVG 拖动即入库（画布应用自动豁免，支持单站停用），已内置 14 创作站原图适配与离线队列。",
+    "description": "Popup footer drag description"
+  },
+  "queueLabel": {
+    "message": "离线队列：$1",
+    "description": "Offline queue summary header"
+  },
+  "queuePendingCount": {
+    "message": "$1 项待同步",
+    "description": "Pending queue item count"
+  },
+  "queueFailedCount": {
+    "message": "$1 项补发失败",
+    "description": "Failed queue item count"
+  },
+  "queueSpaceNotice": {
+    "message": "队列空间提醒",
+    "description": "Queue storage space notice"
+  },
+  "queueLatestFailure": {
+    "message": "最近失败：$1$2",
+    "description": "Latest failed queue item detail"
+  },
+  "queueRetryingFailed": {
+    "message": "正在重试失败项…",
+    "description": "Popup status retrying failed queue items"
+  },
+  "queueFlushing": {
+    "message": "正在补发离线队列…",
+    "description": "Popup status flushing offline queue"
+  },
+  "queueBusy": {
+    "message": "离线队列正在补发中，请稍候…",
+    "description": "Popup status queue flush busy"
+  },
+  "queueSentCount": {
+    "message": "已补发 $1 项",
+    "description": "Queue flush sent count"
+  },
+  "queueRemainingCount": {
+    "message": "剩余 $1 项待重试",
+    "description": "Queue flush remaining count"
+  },
+  "queueFlushFailedCount": {
+    "message": "失败 $1 项$2",
+    "description": "Queue flush failed count"
+  },
+  "queueFlushError": {
+    "message": "补发失败，请确认本机 Trove 已打开",
+    "description": "Queue flush error"
+  },
+  "queueCleared": {
+    "message": "已清空离线队列与失败记录",
+    "description": "Queue cleared confirmation"
+  },
+  "siteDragDisabledToast": {
+    "message": "已在此网站停用拖拽采集：$1",
+    "description": "Site drag disabled confirmation"
+  },
+  "siteDragEnabledToast": {
+    "message": "已在此网站恢复拖拽采集：$1",
+    "description": "Site drag re-enabled confirmation"
+  },
+  "compatLegacy": {
+    "message": "当前为 Legacy 服务：常规 URL 采集与标签补全可用；截图直传/预查重需 TroveNative v0.8.0+",
+    "description": "Compatibility notice for legacy server"
+  },
+  "compatOldServer": {
+    "message": "服务端为 v$1：常规 URL 采集正常；截图直传/预查重/标签补全升级 Trove v0.8.0+ 后自动开启",
+    "description": "Compatibility notice for older native server"
+  },
+  "compatNewerServer": {
+    "message": "服务端版本（v$1）高于扩展（v$2），建议更新扩展获得完整特性",
+    "description": "Compatibility notice when server is newer"
+  },
+  "errTroveNotRunning": {
+    "message": "Trove 未运行",
+    "description": "Error when Trove is not running"
+  },
+  "errTroveNotRunningScanned": {
+    "message": "Trove 未运行（已扫描 8770–8779）",
+    "description": "Error when Trove is not running after port scan"
+  },
+  "errTokenNeedValid": {
+    "message": "需要有效的 X-Trove-Token 配对码（请在扩展弹窗的连接设置中填写）",
+    "description": "Missing token API error"
+  },
+  "errTokenInvalid": {
+    "message": "配对码无效或未填写（请在扩展弹窗的连接设置中填写 X-Trove-Token）",
+    "description": "Invalid token 401 error"
+  },
+  "queueDefaultUploadTitle": {
+    "message": "本地图像/归档",
+    "description": "Default queue entry title for upload"
+  },
+  "queueDefaultAssetTitle": {
+    "message": "轻资产采集",
+    "description": "Default queue entry title for lightweight asset"
+  },
+  "queueDefaultWebTitle": {
+    "message": "网页采集",
+    "description": "Default queue entry title for web capture"
+  },
+  "queueTooLarge": {
+    "message": "文件过大无法暂存离线队列（请先启动 Trove 再采集）",
+    "description": "Error when item exceeds queue storage limit"
+  },
+  "queueEvictedWarning": {
+    "message": "离线队列空间已满，已自动淘汰最早的 $1 项$2",
+    "description": "Queue eviction warning banner"
+  },
+  "queueEvictedIncluding": {
+    "message": "（含 $1）",
+    "description": "Evicted item title suffix"
+  },
+  "queueAddedWithEviction": {
+    "message": "本机 Trove 暂未运行，已加入离线队列（队列已满，已淘汰最早的 $1 项；待同步 $2 项）",
+    "description": "Queued notice with eviction"
+  },
+  "queueAddedNotice": {
+    "message": "本机 Trove 暂未运行，已加入离线队列（待同步 $1 项）",
+    "description": "Queued notice without eviction"
+  },
+  "collectImagesTitle": {
+    "message": "$1 张图片",
+    "description": "Fallback title for multi-image collect"
+  },
+  "errUploadEmpty": {
+    "message": "上传内容为空",
+    "description": "Empty upload payload error"
+  },
+  "errUploadTooLarge": {
+    "message": "图像超过 16 MiB 直传上限",
+    "description": "Upload exceeds 16 MiB error"
+  },
+  "errUploadUnsupported": {
+    "message": "当前本机 Trove 不支持 Blob/截图直传（请升级至 Trove v0.8.0+）",
+    "description": "Upload endpoint unsupported error"
+  },
+  "assetDefaultTitle": {
+    "message": "网页轻资产",
+    "description": "Default title for lightweight asset"
+  },
+  "errAssetUnsupported": {
+    "message": "当前本机 Trove 尚未启用 /api/collect/asset 轻资产接口",
+    "description": "Asset endpoint unsupported error"
+  },
+  "errCapturePageFailed": {
+    "message": "无法截取当前页面",
+    "description": "Visible tab capture returned empty"
+  },
+  "errInternalPageCapture": {
+    "message": "浏览器内置页面不支持截图采集",
+    "description": "Capture blocked on internal page"
+  },
+  "errCaptureFailed": {
+    "message": "截图失败：$1",
+    "description": "Screenshot capture error"
+  },
+  "screenshotTitlePrefix": {
+    "message": "截图_",
+    "description": "Default screenshot filename prefix"
+  },
+  "defaultPageName": {
+    "message": "页面",
+    "description": "Fallback page name"
+  },
+  "tagScreenshot": {
+    "message": "截图",
+    "description": "Auto tag for screenshots"
+  },
+  "toastVisibleCaptured": {
+    "message": "已将可见区域截图加入 Trove",
+    "description": "Toast after visible screenshot saved"
+  },
+  "toastScreenshotSaveFailed": {
+    "message": "截图入库失败：$1",
+    "description": "Toast when saving screenshot fails"
+  },
+  "errBookmarkHttpOnly": {
+    "message": "仅支持收藏 http/https 网页书签",
+    "description": "Non-HTTP bookmark error"
+  },
+  "tagBookmark": {
+    "message": "书签",
+    "description": "Auto tag for bookmarks"
+  },
+  "toastBookmarkSaved": {
+    "message": "已收藏网页书签：$1",
+    "description": "Toast after bookmark saved"
+  },
+  "toastBookmarkCompatSaved": {
+    "message": "已兼容收藏网页书签：$1",
+    "description": "Toast after bookmark saved via upload fallback"
+  },
+  "toastBookmarkCoverSaved": {
+    "message": "已通过封面图兼容收藏书签：$1",
+    "description": "Toast after bookmark saved via og:image"
+  },
+  "toastBookmarkFailed": {
+    "message": "书签收藏失败：$1",
+    "description": "Toast when bookmark save fails"
+  },
+  "errBookmarkFailed": {
+    "message": "书签收藏失败",
+    "description": "Fallback bookmark error"
+  },
+  "clipDefaultTitle": {
+    "message": "文本摘录",
+    "description": "Fallback title for text clip"
+  },
+  "errNoSelection": {
+    "message": "未选中任何文本",
+    "description": "Error when selection is empty"
+  },
+  "tagCode": {
+    "message": "代码",
+    "description": "Auto tag for code clip"
+  },
+  "tagClip": {
+    "message": "摘录",
+    "description": "Auto tag for text clip"
+  },
+  "toastClipSaved": {
+    "message": "已摘录为 $1：$2",
+    "description": "Toast after selection clipped"
+  },
+  "toastClipCompatSaved": {
+    "message": "已兼容保存文本摘录：$1",
+    "description": "Toast after selection clipped via fallback"
+  },
+  "toastClipFailed": {
+    "message": "摘录失败：$1",
+    "description": "Toast when selection clip fails"
+  },
+  "errFetchHttpOnly": {
+    "message": "仅支持 http/https 图像 URL",
+    "description": "Non-HTTP fetch error"
+  },
+  "errFetchSwFailed": {
+    "message": "Service Worker 抓取图像失败",
+    "description": "SW image fetch network error"
+  },
+  "errFetchTooLarge": {
+    "message": "图像超过 15 MiB 抓取上限",
+    "description": "SW image fetch size limit error"
+  },
+  "errFetchNotImage": {
+    "message": "返回内容非图像（$1）",
+    "description": "SW fetch non-image MIME error"
+  },
+  "errFetchEmpty": {
+    "message": "图像响应为空",
+    "description": "SW fetch empty body error"
+  },
+  "tagPalette": {
+    "message": "色板",
+    "description": "Auto tag for extracted palette"
+  },
+  "tagWebArchive": {
+    "message": "网页归档",
+    "description": "Auto tag for web archive"
+  },
+  "errArchiveHttpOnly": {
+    "message": "仅支持对 http/https 网页执行离线归档",
+    "description": "Archive non-HTTP page error"
+  },
+  "errArchiveCannotRun": {
+    "message": "当前页面无法执行离线归档（请刷新页面后重试）",
+    "description": "Archive script unreachable error"
+  },
+  "errArchiveNoResponse": {
+    "message": "离线归档无响应",
+    "description": "Archive no response error"
+  },
+  "errPaletteInternal": {
+    "message": "浏览器内置页面不支持提取色板",
+    "description": "Palette blocked on internal page"
+  },
+  "errPaletteCannotRun": {
+    "message": "当前页面无法提取色板（请刷新页面后重试）",
+    "description": "Palette script unreachable error"
+  },
+  "errPaletteNoResponse": {
+    "message": "色板提取无响应",
+    "description": "Palette no response error"
+  },
+  "errBatchCannotRun": {
+    "message": "当前页面无法检测（chrome:// 或应用商店页面）",
+    "description": "Batch scan unreachable error"
+  },
+  "errBatchNoneDetected": {
+    "message": "这一页没检测到可下载的图片，试试「框选批量下载」",
+    "description": "Batch scan found zero images"
+  },
+  "errSelectCannotRun": {
+    "message": "当前页面无法框选（chrome:// 或应用商店页面）",
+    "description": "Box select unreachable error"
+  },
+  "errRegionCannotRun": {
+    "message": "当前页面无法区域截图（chrome:// 或应用商店页面）",
+    "description": "Region capture unreachable error"
+  },
+  "badgeOffText": {
+    "message": "关",
+    "description": "Toolbar badge text when disabled"
+  },
+  "badgeOffTitle": {
+    "message": "Trove 采集：已关闭（点按图标开启）",
+    "description": "Toolbar title when disabled"
+  },
+  "badgeQueueTitle": {
+    "message": "Trove 采集：离线队列有 $1 项待同步",
+    "description": "Toolbar title with pending queue"
+  },
+  "badgeQueueWithFailedTitle": {
+    "message": "Trove 采集：离线队列有 $1 项待同步，另有 $2 项补发失败",
+    "description": "Toolbar title with pending and failed queue"
+  },
+  "badgeFailedOnlyTitle": {
+    "message": "Trove 采集：离线队列有 $1 项补发失败（点按图标查看）",
+    "description": "Toolbar title with failed queue items"
+  },
+  "errArchiveModuleMissing": {
+    "message": "归档模块未加载",
+    "description": "Archive module missing error"
+  },
+  "errPaletteModuleMissing": {
+    "message": "色板模块未加载",
+    "description": "Palette module missing error"
+  },
+  "errArchiveSerialize": {
+    "message": "离线归档序列化失败",
+    "description": "Archive serialization error"
+  },
+  "toastArchiveSaved": {
+    "message": "已离线归档网页（$1 KB，已清除脚本）",
+    "description": "Toast after archive saved"
+  },
+  "toastArchiveFailed": {
+    "message": "网页归档失败：$1",
+    "description": "Toast when web archive fails"
+  },
+  "errArchiveSendFailed": {
+    "message": "归档发送失败",
+    "description": "Fallback web archive send error"
+  },
+  "errDecodeScreenshot": {
+    "message": "无法解码页面截图",
+    "description": "Canvas screenshot decode error"
+  },
+  "errCaptureNotAllowed": {
+    "message": "未授权或页面受限",
+    "description": "Capture permission fallback error"
+  },
+  "errCropScreenshot": {
+    "message": "裁剪截图失败：$1",
+    "description": "Region screenshot crop error"
+  },
+  "regionTitlePrefix": {
+    "message": "区域截图_",
+    "description": "Region screenshot filename prefix"
+  },
+  "toastUploadingRegion": {
+    "message": "正在上传区域截图至 Trove…",
+    "description": "Toast while uploading region screenshot"
+  },
+  "toastRegionSaved": {
+    "message": "已将区域截图加入 Trove",
+    "description": "Toast after region screenshot saved"
+  },
+  "toastQueuedAutoImport": {
+    "message": "已加入离线队列，Trove 启动后自动入库",
+    "description": "Toast when queued for auto-import"
+  },
+  "toastRegionSaveFailed": {
+    "message": "区域截图入库失败：$1",
+    "description": "Toast when region screenshot save fails"
+  },
+  "errConfirmTroveV08": {
+    "message": "请确认 Trove v0.8.0+ 已运行",
+    "description": "Fallback hint to confirm Trove v0.8.0+"
+  },
+  "toastDragRegionHint": {
+    "message": "拖动框选要截图的区域（Esc 取消）",
+    "description": "Toast prompt for region capture"
+  },
+  "toastRegionTooSmall": {
+    "message": "截图区域过小，已取消",
+    "description": "Toast when region capture rect too small"
+  },
+  "errPaletteNone": {
+    "message": "未能从当前页面提取到有效色彩",
+    "description": "Error when no colors extracted"
+  },
+  "paletteTitlePrefix": {
+    "message": "色板 · ",
+    "description": "Title prefix for extracted palette"
+  },
+  "toastPaletteSaved": {
+    "message": "已提取页面色板（$1 色）",
+    "description": "Toast after palette extracted without CSS vars"
+  },
+  "toastPaletteSavedWithVars": {
+    "message": "已提取页面色板（$1 色 + $2 CSS 变量）",
+    "description": "Toast after palette extracted with CSS vars"
+  },
+  "toastPaletteSaveFailed": {
+    "message": "色板入库失败：$1",
+    "description": "Toast when saving palette fails"
+  },
+  "errPaletteSubmitFailed": {
+    "message": "色板提交失败",
+    "description": "Fallback palette submit error"
+  },
+  "toastPaletteExtractFailed": {
+    "message": "色板提取失败：$1",
+    "description": "Toast when palette extraction throws"
+  },
+  "toastSelectHint": {
+    "message": "拖一个矩形框住要下载的图片（Esc 取消）",
+    "description": "Toast prompt for box-select"
+  },
+  "toastSelectNone": {
+    "message": "选区内没有可采集的图片",
+    "description": "Toast when box-select matches nothing"
+  },
+  "errBlobRead": {
+    "message": "读取图像 Blob 失败",
+    "description": "FileReader blob error"
+  },
+  "errInvalidMedia": {
+    "message": "无效的媒体源",
+    "description": "Null media source error"
+  },
+  "errCanvasCrossOrigin": {
+    "message": "画布跨域受限，请改用「区域截图」采集",
+    "description": "Tainted canvas error"
+  },
+  "errParseDataImage": {
+    "message": "无法解析 data: 图像",
+    "description": "Invalid data URI error"
+  },
+  "errExtractImage": {
+    "message": "无法从页面提取图像数据（跨域或已过期），可改用区域截图",
+    "description": "Fallback image extraction error"
+  },
+  "dragDisconnected": {
+    "message": "未连接",
+    "description": "Drag panel initial connection status"
+  },
+  "dragConnecting": {
+    "message": "连接中…",
+    "description": "Drag panel connecting status"
+  },
+  "dragAuthRequired": {
+    "message": "需要配对码 —— 请在扩展弹窗填写 Token",
+    "description": "Drag panel auth required status"
+  },
+  "dragOfflineHint": {
+    "message": "Trove 未运行 —— 松手将暂存离线队列，启动后自动入库",
+    "description": "Drag panel offline queue status"
+  },
+  "dragLibStatus": {
+    "message": "库：$1（$2 条）",
+    "description": "Drag panel connected library status"
+  },
+  "dragDupPartial": {
+    "message": "已入库 $1/$2",
+    "description": "Drag panel partial duplicate badge"
+  },
+  "dragTitleCount": {
+    "message": "$1 · $2 张",
+    "description": "Drag panel title with item count"
+  },
+  "dragNoItems": {
+    "message": "没有可加入的图片",
+    "description": "Drag panel empty submission error"
+  },
+  "dragSubmitting": {
+    "message": "正在提交 $1 项…",
+    "description": "Drag panel submitting status"
+  },
+  "dragQueuedStatus": {
+    "message": "Trove 未运行，已加入离线队列，恢复后自动入库",
+    "description": "Drag/batch queued status"
+  },
+  "dragQueuedToast": {
+    "message": "已加入离线重试队列",
+    "description": "Drag/batch queued toast"
+  },
+  "dragFailed": {
+    "message": "失败：$1",
+    "description": "Drag panel failure status"
+  },
+  "statusImported": {
+    "message": "已加入 $1 项",
+    "description": "Imported items status"
+  },
+  "statusImportedWithSkipped": {
+    "message": "已加入 $1 项，跳过 $2",
+    "description": "Imported items with skipped count"
+  },
+  "statusNotImported": {
+    "message": "没导入",
+    "description": "Nothing imported status"
+  },
+  "statusNotImportedReason": {
+    "message": "没导入（$1）",
+    "description": "Nothing imported with reason"
+  },
+  "toastNoImageHere": {
+    "message": "这里没有可采集的图片",
+    "description": "Context menu collect found no image"
+  },
+  "batchCloseTitle": {
+    "message": "关闭（Esc）",
+    "description": "Batch modal close button tooltip"
+  },
+  "batchClickThumbTip": {
+    "message": "点缩略图切换选中",
+    "description": "Batch modal selection tip"
+  },
+  "batchDupFoundTip": {
+    "message": "发现 $1 张已在库中（金色角标）",
+    "description": "Batch modal duplicate found tip"
+  },
+  "batchCountTotal": {
+    "message": "共 $1 张",
+    "description": "Batch modal total image count"
+  },
+  "batchCountFiltered": {
+    "message": "显示 $1 / 共 $2 张",
+    "description": "Batch modal filtered image count"
+  },
+  "batchDownloadCount": {
+    "message": "下载 $1 张",
+    "description": "Batch download button with count"
+  },
+  "batchProgress": {
+    "message": "已完成 $1 / $2",
+    "description": "Batch download progress"
+  },
+  "batchProgressWithSkipped": {
+    "message": "已完成 $1 / $2，跳过 $3",
+    "description": "Batch download progress with skipped count"
+  },
+  "batchDownloadFailed": {
+    "message": "下载失败：$1",
+    "description": "Batch download failed status"
+  },
+  "toastNoDownloadableImages": {
+    "message": "没有可下载的图片",
+    "description": "Batch modal opened with zero items"
+  }
+}

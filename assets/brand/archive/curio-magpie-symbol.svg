@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"
+     role="img" aria-labelledby="title">
+  <title id="title">Trove — Curio Magpie Symbol v5</title>
+  <g id="symbol">
+    <path fill="#111111" fill-rule="evenodd" d="M 103.8 76.0 A 36.0 36.0 0 0 1 167.7 79.0 L 183.0 79.0 L 158.1 103.9 A 64.0 64.0 0 0 1 71.7 198.3 L 29.0 155.5 C 67.0 157.5 84.8 108.9 103.8 76.0 Z M 130.5 87.0 A 11.5 11.5 0 1 0 153.5 87.0 A 11.5 11.5 0 1 0 130.5 87.0 Z M 160.0 143.9 A 44.0 44.0 0 0 1 84.3 182.4 A 84.0 84.0 0 0 0 160.0 143.9 Z M 189.5 40.0 H 214.5 L 227.0 52.5 L 202.0 77.5 L 177.0 52.5 Z"/>
+  </g>
+</svg>

@@ -1,0 +1,52 @@
+# Trove .gitignore（2026-10-14 重写：规则精确化，只保留手写产物）
+
+# ── work/ 是探针与侦察产物目录（约 69 万文件 / 80 GB）──
+# 进库的只有手写报告与脚本；新子目录默认不进库，要进库就显式加白名单。
+work/*
+_work_build/
+!work/*.md
+!work/*.py
+
+# 归档（W1-H8 一次性探针与补丁脚本）
+work/_archive/
+!work/_archive/*.md
+!work/_archive/*.py
+!work/_archive/bugreports-*/
+!work/_archive/bugreports-*/*.md
+
+# 手写参考报告
+!work/reports/
+!work/reports/*.md
+
+# ── 测试用 Eagle 库（数百 MB 用户数据；本机 fixture，不入库）──
+tests/probe-lib/
+tests/demo/
+# tests/runtime-fixtures/ 不进忽略名单：约 1 MB 合成图片 fixture，被 tests/runtime_probe*.py 引用，故意入库。
+
+# ── Electron 依赖与日志 ──
+src/electron-shell/node_modules/
+src/electron-shell/logs/
+
+# 本机配置（含真实库路径）；样本见 library.txt.example
+src/electron-shell/library.txt
+
+# 本机快捷方式与调试脚手架（Windows 绝对路径，无移植价值）
+tools/eagle-debug.lnk
+
+# ── Python 缓存 ──
+__pycache__/
+*.pyc
+Python/_cache/
+
+# ── Eagle 资源库 ──
+*.library/
+*.library.trash/
+
+# ── 运行时临时文件 ──
+.tmp-*
+tools/ui_write_latency.txt.tmp
+
+# ── 构建产物（安装包留在磁盘，不进库）──
+dist/
+trove-rs/target/
+native/TroveMac/.build/

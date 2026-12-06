@@ -1,0 +1,21 @@
+[package]
+name = "trove-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+bincode = "1"
+libc = "0.2"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+trove-core = { path = "../trove-core" }
+trove-ingest = { path = "../trove-ingest" }
+trove-mcp = { path = "../trove-mcp" }
+trove-migrate = { path = "../trove-migrate" }
+trove-store = { path = "../trove-store" }
+trove-types = { path = "../trove-types" }
+trove-write = { path = "../trove-write" }

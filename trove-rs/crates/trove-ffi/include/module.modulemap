@@ -1,0 +1,4 @@
+module CTroveFFI [system] {
+    header "trove_ffi.h"
+    export *
+}

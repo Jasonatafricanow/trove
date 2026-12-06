@@ -1,0 +1,20 @@
+[package]
+name = "trove-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rand = "0.8"
+rayon = "1"
+rusqlite = { version = "0.43", default-features = false, features = ["cache"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+trove-types = { path = "../trove-types" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+default = []
+bundled-sqlite = ["rusqlite/bundled"]

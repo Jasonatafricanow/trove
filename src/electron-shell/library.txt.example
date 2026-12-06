@@ -1,0 +1,6 @@
+D:\path\to\your.library
+# 上面一行 = Eagle 库路径（UTF-8 编码，一行一个，取第一个非空行）。
+# 本文件是配置样本：把它复制成同目录下的 library.txt 并改成你自己的 .library 路径。
+# library.txt 属于本机配置（.gitignore 已忽略），不要提交真实路径。
+# 不带参数启动 run.cmd 时 Electron 外壳读 library.txt 第一行；切库成功后服务端会自动改写这一行。
+# 也可以不用本文件：run.cmd "D:\path\xxx.library" 或设置环境变量 EAGLE_M1_LIBRARY。

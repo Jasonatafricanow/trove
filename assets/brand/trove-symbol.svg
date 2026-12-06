@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Trove — Phase Lens Symbol (Black)</title>
+  <g id="symbol" fill="#111111">
+    <path fill-rule="evenodd" d="M 46 24 H 92 A 22 22 0 0 1 114 46 V 148 A 22 22 0 0 1 92 170 H 46 A 22 22 0 0 1 24 148 V 46 A 22 22 0 0 1 46 24 Z M 164 86 H 210 A 22 22 0 0 1 232 108 V 210 A 22 22 0 0 1 210 232 H 164 A 22 22 0 0 1 142 210 V 108 A 22 22 0 0 1 164 86 Z M 128 52 A 76 76 0 1 1 128 204 A 76 76 0 1 1 128 52 Z"/>
+  </g>
+</svg>

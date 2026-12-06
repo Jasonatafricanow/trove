@@ -1,0 +1,23 @@
+# Trove .gitattributes —— 规范化比较与归档
+# 只声明语义，不做自动转换；行尾统一为 LF（写入 .gitattributes 时以声明为准）。
+* text=auto eol=lf
+*.py    text eol=lf
+*.js    text eol=lf
+*.css   text eol=lf
+*.html  text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.cmd   text eol=crlf
+*.bat   text eol=crlf
+*.sh    text eol=lf
+
+# 二进制：不diff、不合并
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.zip binary
+*.exe binary
+*.dll binary
+*.library binary

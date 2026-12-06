@@ -1,0 +1,23 @@
+[package]
+name = "trove-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bincode = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crc32fast = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+rand = "0.8"
+rayon = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf-inline", "unicode-case", "unicode-perl"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+trove-conditions = { path = "../trove-conditions" }
+trove-store = { path = "../trove-store" }
+trove-types = { path = "../trove-types" }
+unicode-normalization = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

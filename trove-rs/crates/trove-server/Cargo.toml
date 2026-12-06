@@ -1,0 +1,20 @@
+[package]
+name = "trove-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum = "0.8"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-core = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+trove-conditions = { path = "../trove-conditions" }
+trove-core = { path = "../trove-core" }
+trove-ingest = { path = "../trove-ingest" }
+trove-store = { path = "../trove-store" }
+trove-types = { path = "../trove-types" }
+trove-write = { path = "../trove-write" }

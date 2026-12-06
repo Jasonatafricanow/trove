@@ -1,0 +1,514 @@
+/* ============================ 动态氛围光底 ============================ */
+/* 空闲态透明，露出纯白/曜石雕塑光底；选中条目时 inspector.js 写入 --aura-r/g/b 并挂 body.has-aura
+   用多段羽化径向渐变替代 filter:blur(96px) + 常驻 will-change，同等柔和氛围而零 GPU 巨型高斯模糊开销 */
+#ambientBg{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden;contain:strict;
+  opacity:0;transition:opacity 600ms var(--ease-out)}
+body.has-aura #ambientBg{opacity:1}
+/* design-lint-allow: 动态主色氛围光晕，RGB 通道由选中条目实时注入 */
+#ambientBg i{position:absolute;border-radius:50%;transition:background 650ms var(--ease-out)}
+/* design-lint-allow: 动态主色氛围光晕，RGB 通道由选中条目实时注入 */
+#ambientBg i:nth-child(1){width:64vw;height:64vw;top:-22vw;right:-14vw;
+  background:radial-gradient(circle,rgba(var(--aura-r),var(--aura-g),var(--aura-b),var(--aura-alpha)) 0%,rgba(var(--aura-r),var(--aura-g),var(--aura-b),calc(var(--aura-alpha) * .42)) 38%,rgba(var(--aura-r),var(--aura-g),var(--aura-b),calc(var(--aura-alpha) * .10)) 64%,transparent 76%)}
+/* design-lint-allow: 动态主色氛围光晕，RGB 通道由选中条目实时注入 */
+#ambientBg i:nth-child(2){width:56vw;height:56vw;bottom:-22vw;left:14vw;
+  background:radial-gradient(circle,rgba(var(--aura-r),var(--aura-g),var(--aura-b),calc(var(--aura-alpha) * .72)) 0%,rgba(var(--aura-r),var(--aura-g),var(--aura-b),calc(var(--aura-alpha) * .28)) 40%,rgba(var(--aura-r),var(--aura-g),var(--aura-b),calc(var(--aura-alpha) * .07)) 65%,transparent 76%)}
+/* design-lint-allow: 动态主色氛围光晕，RGB 通道由选中条目实时注入 */
+#ambientBg i:nth-child(3){width:44vw;height:44vw;top:20vh;left:-14vw;
+  background:radial-gradient(circle,rgba(var(--aura-r),var(--aura-g),var(--aura-b),calc(var(--aura-alpha) * .50)) 0%,rgba(var(--aura-r),var(--aura-g),var(--aura-b),calc(var(--aura-alpha) * .18)) 42%,transparent 74%)}
+
+/* ============================ 同心圆角 Bento 骨架 ============================ */
+#app{position:relative;z-index:1;display:grid;grid-template-columns:var(--sidebar) 1fr 0;
+  grid-template-rows:minmax(0,1fr);height:100vh;padding:var(--s3);overflow:hidden;
+  transition:grid-template-columns var(--dur-panel) var(--ease-spring)}
+#app.with-inspector{grid-template-columns:var(--sidebar) 1fr var(--inspector)}
+#app.no-sidebar{grid-template-columns:0 1fr 0}
+#app.no-sidebar.with-inspector{grid-template-columns:0 1fr var(--inspector)}
+#app>*{min-height:0;min-width:0}
+
+/* 列间 12px Bento 间隙挂在 main 外边距上，面板收起归零时不残留双倍外距 */
+main{display:flex;flex-direction:column;gap:var(--s3);min-width:0;background:transparent;
+  margin-inline-start:var(--s3);
+  transition:margin-inline-start var(--dur-panel) var(--ease-spring),margin-inline-end var(--dur-panel) var(--ease-spring)}
+#app.no-sidebar main{margin-inline-start:0}
+#app.with-inspector:not(.page-people) main{margin-inline-end:var(--s3)}
+
+/* 侧栏收起后左上角液态玻璃展开圆钮（垂直居中对齐 56px 顶栏） */
+#sideOpen{display:none;position:fixed;left:var(--s3);top:24px;z-index:50;width:32px;height:32px;
+  border-radius:var(--r-pill);border:0;background:var(--glass-pill);color:var(--text-2);
+  backdrop-filter:blur(6px) saturate(165%);box-shadow:var(--glass-pill-sh);
+  cursor:pointer;font-size:var(--f14);line-height:1;align-items:center;justify-content:center;
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur-fast) var(--ease)}
+#sideOpen:hover{background:var(--glass-pill-hover);color:var(--text)}
+#sideOpen:active{transform:scale(.95)}
+
+/* 拖拽导入提示层 */
+#dropHint{position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;
+  background:var(--overlay-bg);backdrop-filter:blur(6px);border:2px dashed var(--accent);pointer-events:none}
+#dropHint .dhcard{background:var(--glass-pop);backdrop-filter:blur(16px) saturate(180%);
+  box-shadow:var(--sh2),var(--glass-rim);border-radius:var(--r4);padding:var(--s4) var(--s5);
+  font-size:var(--f14);font-weight:600;color:var(--text)}
+
+/* 14px 圆点 + 左右各 2px = 18px，与 #morePop 里的 18px 图标列逐像素对齐 */
+.accentdot{width:14px;height:14px;margin-inline-start:var(--s0);margin-inline-end:var(--s0);
+  border-radius:50%;background:var(--accent);display:inline-block;flex:none;
+  box-shadow:inset 0 0 0 1px var(--card-border)}
+
+/* ============================ 侧栏（左上身份卡 + 左下导航卡） ============================ */
+aside{display:flex;flex-direction:column;gap:var(--s3);background:transparent;border:0;overflow:hidden;
+  transition:opacity var(--dur) var(--ease)}
+#app.no-sidebar aside{opacity:0;pointer-events:none}
+
+/* 左上：库身份 Bento 玻璃卡（与右侧 .tb 同为 56px 高，光学横轴对齐） */
+.side-id{position:relative;flex:0 0 auto;height:56px;padding:var(--s1) var(--s3);border-radius:var(--r4);
+  background:var(--glass-bg);box-shadow:var(--glass-rim);
+  display:flex;flex-direction:column;justify-content:center;gap:0;overflow:hidden}
+.side-id>*{position:relative;z-index:1}
+/* L10 签名层：品牌字（Bahnschrift 显示族）+ 6px 主色方块 */
+.brand{display:flex;align-items:center;gap:var(--s-half);height:15px;padding:0 var(--s1)}
+.brandmark{width:6px;height:6px;flex:none;border-radius:var(--r0);background:var(--accent)}
+.brandname{font-family:var(--font-brand);font-size:var(--f10);font-weight:600;letter-spacing:.16em;
+  text-transform:uppercase;color:var(--text-3)}
+aside h1{font-size:var(--f14);font-weight:600;margin:0;padding:0 var(--s1);display:flex;align-items:center;gap:var(--s-half);min-height:28px}
+#libname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;letter-spacing:-.01em}
+
+/* 身份卡右侧两个精炼液态玻璃圆钮（收起 + 青绿切换库） */
+.side-id .icobtn{float:none;width:28px;height:28px;padding:0;justify-content:center;border-radius:var(--r-pill);
+  background:var(--glass-pill);backdrop-filter:blur(8px) saturate(175%);box-shadow:var(--glass-pill-sh);color:var(--text-2);
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur-fast) var(--ease)}
+.side-id .icobtn:hover{background:var(--glass-pill-hover);color:var(--text)}
+.side-id .icobtn:active{transform:scale(.93)}
+.side-id .icobtn svg{width:15px;height:15px}
+.side-id #libSwitch{background:var(--glass-green-bg);color:var(--glass-green-ink)}
+.side-id #libSwitch:hover{background:var(--glass-green-hover);color:var(--glass-green-ink)}
+
+/* 左下：导航 Bento 玻璃卡（同级 ::before 承载面板折射，不阻断内部激活胶囊） */
+.side-nav{position:relative;flex:1 1 auto;min-height:0;display:flex;flex-direction:column;border-radius:var(--r4);
+  background:var(--glass-bg);box-shadow:var(--glass-rim);overflow:hidden}
+.side-nav>*{position:relative;z-index:1}
+.side-scroll{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:var(--s3) var(--s2) var(--s2)}
+
+/* 段标题：克制微字标 + 静默小圆钮（hover 才浮显，避免满屏按钮气泡） */
+.sect{margin:var(--s3) var(--s1) var(--s1);color:var(--text-3);font-size:var(--f11);font-weight:600;
+  letter-spacing:.03em;height:24px;line-height:24px;padding:0 var(--s2);border-radius:var(--r1);
+  display:flex;justify-content:space-between;align-items:center;gap:var(--s1)}
+.side-scroll>.sect:first-child{margin-top:0}
+.side-nav .sect .icobtn{float:none;width:22px;height:22px;padding:0;justify-content:center;border-radius:var(--r-pill);
+  background:transparent;box-shadow:none;color:var(--text-3);
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur-fast) var(--ease)}
+.side-nav .sect .icobtn:hover{background:var(--bg-hover);color:var(--text)}
+.side-nav .sect .icobtn:active{transform:scale(.92)}
+.side-nav .sect .icobtn svg{width:13px;height:13px}
+.sect.foldable{cursor:pointer;user-select:none;
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease)}
+.sect.foldable:hover{color:var(--text-2);background:var(--bg-hover)}
+.sect.foldable>span:first-of-type{flex:1}
+.sect.foldable::before{content:'';display:inline-block;width:0;height:0;margin-inline-end:var(--s1);
+  border-left:4px solid currentColor;border-top:4px solid transparent;border-bottom:4px solid transparent;
+  transform:rotate(90deg);transition:transform var(--dur) var(--ease)}
+.sect.foldable.folded::before{transform:none}
+
+/* 导航列表项：静默平铺，仅 hover 轻提亮、仅 active 呈现精致液态玻璃高亮胶囊，确立清晰图底层次 */
+ul.list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--s0)}
+ul.list li{height:30px;line-height:30px;padding:0 var(--s3);border-radius:var(--r1);cursor:pointer;display:flex;
+  align-items:center;gap:var(--s2);color:var(--text-2);font-size:var(--f13);
+  transition:background var(--dur-fast) var(--ease),color var(--dur-fast) var(--ease),box-shadow var(--dur) var(--ease),transform var(--dur-fast) var(--ease)}
+ul.list li:hover{background:var(--bg-hover);color:var(--text)}
+ul.list li:active{transform:scale(.988)}
+ul.list li.active{background:var(--glass-active-pill);backdrop-filter:blur(8px) saturate(180%);
+  color:var(--accent-text);font-weight:600;border-radius:var(--r2);box-shadow:var(--glass-pill-sh)}
+ul.list li span:first-of-type{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ul.list li .n{flex:none;padding:0 var(--s0);color:var(--text-3);font-size:var(--f11);
+  font-variant-numeric:tabular-nums}
+ul.list li.active .n{color:var(--accent-text);font-weight:600}
+/* 空列表占位行（（无）/ 无匹配 / 未扫描）：静态弱化，绝不响应 hover 或按压 */
+ul.list li.side-empty{color:var(--text-3);font-size:var(--f12);cursor:default;pointer-events:none;opacity:.72;height:26px;line-height:26px}
+ul.list li.side-empty:hover,ul.list li.side-empty:active{background:transparent;box-shadow:none;transform:none;color:var(--text-3)}
+
+/* 左侧「工具」区：主动作「导入文件…」采用克制主色微光胶囊（hover 再加深实底，浏览时不抢主画布与激活视图风头） */
+ul.list#tools{gap:var(--s0);padding:var(--s1) 0 var(--s2)}
+ul.list#tools li[data-tool="import"]{height:32px;line-height:32px;border-radius:var(--r2);padding:0 var(--s3);
+  background:var(--accent-soft);border:1px solid var(--accent-line);color:var(--accent-text);font-weight:600;
+  margin:0 var(--s0) var(--s2);
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease),border-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease),transform var(--dur-fast) var(--ease)}
+ul.list#tools li[data-tool="import"] svg.tico{color:var(--accent-text)}
+ul.list#tools li[data-tool="import"]:hover{background:var(--accent);border-color:var(--accent);color:var(--on-accent);box-shadow:var(--sh1)}
+ul.list#tools li[data-tool="import"]:hover svg.tico{color:var(--on-accent)}
+ul.list#tools li[data-tool="trash"]:hover{background:var(--danger-bg);color:var(--danger-text)}
+ul.list#tools li[data-tool="trash"]:hover svg.tico{color:var(--danger-text)}
+
+ul.list li.intg{padding-inline-start:var(--s5)}
+ul.list li.person .pface{flex:none;width:20px;height:20px;margin-inline-end:var(--s1);border-radius:var(--r-pill);object-fit:cover;background:var(--bg-hover)}
+ul.list#people{max-height:38vh;overflow-y:auto}
+ul.list.drop-root{background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent-line);border-radius:var(--r1)}
+ul.list li.tgg .tgdot{flex:none;width:10px;height:10px;margin-inline-end:var(--s1);border-radius:var(--r-pill);background:var(--tgc,transparent);box-shadow:inset 0 0 0 1px var(--line-2)}
+ul.list li .farr{flex:none;display:inline-flex;width:14px;height:28px;margin-inline-start:-4px;align-items:center;justify-content:center;color:var(--text-3);cursor:pointer}
+ul.list li .farr svg{width:11px;height:11px;transition:transform var(--dur) var(--ease)}
+ul.list li .farr:not(.folded) svg{transform:rotate(90deg)}
+ul.list li .farr:hover{color:var(--text)}
+ul.list li[draggable="true"]{cursor:grab}
+ul.list li.drop-before{box-shadow:inset 0 2px 0 var(--accent)}
+ul.list li.drop-after{box-shadow:inset 0 -2px 0 var(--accent)}
+ul.list li.drop-inside{background:var(--accent-soft);outline:1px solid var(--accent-line)}
+ul.list li.dragging{opacity:.4}
+
+/* 侧栏底部常驻胶囊筛选框 */
+.filt{position:relative;flex:0 0 auto;background:transparent;padding:var(--s2) var(--s3);border-top:1px solid var(--line)}
+.filt .fico{position:absolute;left:22px;top:50%;transform:translateY(-50%);
+  display:inline-flex;color:var(--text-3);pointer-events:none}
+.filt .fico svg{width:14px;height:14px}
+/* design-lint-allow: 32px 是给左侧 14px 图标 + 间隙留的位 */
+.filt input{width:100%;height:30px;font-size:var(--f12);border-radius:var(--r-pill);
+  background:var(--glass-input-bg);padding:var(--s1) var(--s3) var(--s1) 32px}
+
+/* ============================ 顶部液态玻璃工具岛 ============================ */
+/* 玻璃折射放同级 ::before，避免 header 成为 Backdrop Root 阻断工具栏按钮与 #zoomLens 的真实折射 */
+header{display:flex;flex-direction:column;border:0;border-radius:var(--r4);
+  background:var(--glass-bg);box-shadow:var(--glass-rim);
+  flex:none;position:relative;z-index:20}
+header>*{position:relative;z-index:1}
+header>.tb{z-index:5}
+.tb{display:flex;gap:var(--s-half);align-items:center;height:56px;padding:0 var(--s3);overflow:visible;container-type:inline-size}
+#layoutIcon{display:inline-flex;align-items:center;flex:none}
+
+/* 分组 1px 细竖线：保持 --line-3 (0.24 alpha) 供 ui_smoke.txt 校验 */
+.tb .spacer{position:relative;min-width:var(--s1)}
+.tb .spacer::before,.tb .btn.icon + .tbwrap::before,.tb .tbwrap + .search::before{
+  content:'';position:absolute;top:50%;transform:translateY(-50%);width:1px;height:16px;background:var(--line-3)}
+.tb .spacer::before{right:-2px}
+.tb .btn.icon + .tbwrap::before,.tb .tbwrap + .search::before{left:-3px}
+.tb2{display:flex;gap:var(--s1);align-items:center;flex-wrap:wrap;min-height:36px;padding:var(--s-half) var(--s3);
+  border-top:1px solid var(--line)}
+.spacer{flex:1}
+
+/* 工具岛圆形液态玻璃按钮（统一 32px 高，紧凑利落） */
+.navbtn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;padding:0;
+  background:var(--glass-pill);border:0;border-radius:var(--r-pill);color:var(--text-2);cursor:pointer;flex:none;
+  backdrop-filter:blur(6px) saturate(165%);box-shadow:var(--glass-pill-sh);
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur-fast) var(--ease)}
+.navbtn:hover:not([disabled]){background:var(--glass-pill-hover);color:var(--text)}
+.navbtn:active:not([disabled]){transform:scale(.94)}
+.navbtn[disabled]{opacity:.34;cursor:default;box-shadow:none}
+.viewtitle{font-size:var(--f14);font-weight:600;margin-inline-start:var(--s1);white-space:nowrap;flex:0 1 auto;
+  overflow:hidden;text-overflow:ellipsis;max-width:180px;letter-spacing:-.01em}
+
+/* 标志性液态玻璃胶囊缩放滑杆（仅作用于 .zoomtrack，不污染布局/随机面板的常规滑杆） */
+.zoomwrap{display:flex;align-items:center;gap:var(--s-half);color:var(--text-3);margin-inline-start:var(--s1);flex:0 1 152px;min-width:86px}
+.zoomwrap svg{flex:none;opacity:.75}
+.zoomtrack{position:relative;flex:1 1 112px;min-width:52px;height:26px;display:flex;align-items:center}
+.zoomtrack input[type=range]{position:relative;z-index:1;width:100%;height:26px}
+.zoom-lens{position:absolute;left:0;top:50%;z-index:2;width:40px;height:22px;border-radius:var(--r-pill);
+  pointer-events:none;transform:translate3d(0,-50%,0);
+  background:var(--lg-tint-lens);
+  backdrop-filter:var(--lg-filter);box-shadow:var(--glass-pill-drop);
+  transition:box-shadow var(--dur) var(--ease)}
+.zoomtrack:hover .zoom-lens{box-shadow:0 0 0 1px var(--accent-soft),var(--glass-pill-drop)}
+/* 仅键盘焦点时在胶囊自身显示同心圆角聚焦环，绝不给 range 外围套硬直角方框 */
+.zoomtrack input[type=range]:focus-visible + .zoom-lens{outline:2px solid var(--accent);outline-offset:2px}
+.zoomtrack input[type=range]::-webkit-slider-runnable-track{height:5px;border-radius:var(--r-pill);
+  background:linear-gradient(90deg,var(--accent) 0%,var(--accent) var(--zoom-pct,32%),var(--line-2) var(--zoom-pct,32%),var(--line-2) 100%)}
+/* #zoom 原生拇指透明化，把视觉交给真实 DOM 透镜 #zoomLens，从而启用完整 SVG 折射+色散滤镜 */
+.zoomtrack input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:40px;height:22px;margin-top:-8.5px;
+  border-radius:var(--r-pill);background:transparent;border:0;box-shadow:none}
+
+/* 通用精密滑杆（布局面板 / 随机面板等）：14px 立体圆柄 + 动态 --range-pct 实色进度轨 */
+input[type=range]{-webkit-appearance:none;appearance:none;width:124px;min-width:0;height:22px;
+  background:transparent;border:0;padding:0;border-radius:0;cursor:pointer}
+input[type=range]:hover,input[type=range]:focus,input[type=range]:focus-visible{background:transparent;border:0;box-shadow:none;outline:none}
+input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:var(--r-pill);
+  background:linear-gradient(90deg,var(--accent) 0%,var(--accent) var(--range-pct,0%),var(--line-2) var(--range-pct,0%),var(--line-2) 100%)}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;margin-top:-5px;
+  border-radius:50%;background:var(--panel);border:2px solid var(--accent);box-shadow:var(--sh1);
+  transition:transform var(--dur-fast) var(--ease),box-shadow var(--dur-fast) var(--ease)}
+input[type=range]:hover::-webkit-slider-thumb{transform:scale(1.12)}
+input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 3px var(--accent-soft),var(--sh1)}
+
+/* 一体化胶囊搜索框（#scopeBtn 内嵌于右侧，兼顾空间效率与 #ppSearch 样式同源断言） */
+.search{position:relative;display:flex;align-items:center;flex:0 1 250px;min-width:140px}
+.search svg{position:absolute;left:var(--s3);color:var(--text-3);pointer-events:none;z-index:1}
+input,select,textarea,.inp{background:var(--glass-input-bg);border:1px solid var(--line);border-radius:var(--r1);
+  padding:var(--s-half) var(--s-inset);outline:none;
+  transition:border-color var(--dur-panel) var(--ease),background var(--dur) var(--ease),box-shadow var(--dur) var(--ease)}
+input[type=checkbox],input[type=radio]{accent-color:var(--accent);flex:none;margin:0}
+input[type=search]::-webkit-search-cancel-button{cursor:pointer;filter:grayscale(1);opacity:.55;transition:opacity var(--dur-fast) var(--ease)}
+input[type=search]::-webkit-search-cancel-button:hover{opacity:.9}
+::placeholder{color:var(--text-3);opacity:1}
+select option{background:var(--panel-2);color:var(--text)}
+textarea{resize:vertical}
+::selection{background:var(--accent);color:var(--on-accent)}
+input:not([type=range]):hover,select:hover,textarea:hover{border-color:var(--line-2)}
+input:not([type=range]):focus,select:focus,textarea:focus{border-color:var(--accent);background:var(--panel);
+  box-shadow:0 0 0 2px var(--accent-soft)}
+input:not([type=range]):focus-visible,select:focus-visible,textarea:focus-visible{outline:none;
+  box-shadow:0 0 0 2px var(--accent-line)}
+/* design-lint-allow: 34px 是给 .search svg(left:12px, 16px 宽) 留的位 */
+.search input{height:32px;padding-inline-start:34px;padding-inline-end:var(--s3);width:100%;border-radius:var(--r-pill);min-width:0;font-size:var(--f12)}
+/* design-lint-allow: 74px 给内嵌在搜索框右端的 #scopeBtn 胶囊留位，不改左内距/圆角/底色，保持与 #ppSearch 同源 */
+.tb .search input{padding-inline-end:74px}
+#app.page-people .tb .search input{padding-inline-end:var(--s3)}
+.scopebtn{position:absolute;right:var(--s1);top:50%;transform:translateY(-50%);z-index:1;
+  height:24px;padding:0 var(--s2);border-radius:var(--r-pill);
+  background:var(--glass-pill);border:1px solid var(--line);color:var(--text-3);font-size:var(--f11);
+  white-space:nowrap;cursor:pointer;
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease),border-color var(--dur) var(--ease)}
+.scopebtn:hover{background:var(--glass-pill-hover);color:var(--text);border-color:var(--line-2)}
+.scopebtn.on{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-text);font-weight:500}
+
+/* 快速搜索浮层（Spotlight 级液态玻璃浮窗） */
+.qsearch{position:fixed;left:50%;top:11%;transform:translateX(-50%);z-index:60;display:none;
+  width:min(580px,92vw);background:var(--glass-pop);backdrop-filter:blur(22px) saturate(185%);
+  border:1px solid var(--glass-border);border-radius:var(--r4);box-shadow:var(--sh2),var(--glass-rim);padding:var(--s3)}
+.qsearch.open{display:block;animation:popin var(--dur-pop) var(--ease-in)}
+.qsearch input{width:100%;margin-bottom:var(--s2);border-radius:var(--r-pill);height:38px;padding:0 var(--s4);font-size:var(--f13)}
+.qslist{max-height:46vh;overflow:auto;display:flex;flex-direction:column;gap:var(--s0)}
+.qsrow{display:flex;align-items:center;gap:var(--s2);padding:var(--s-half) var(--s2);border-radius:var(--r2);
+  cursor:pointer;font-size:var(--f12);color:var(--text-2);
+  transition:background var(--dur-fast) var(--ease),color var(--dur-fast) var(--ease)}
+.qsrow:hover{background:var(--bg-hover);color:var(--text)}
+.qsrow.on{background:var(--accent-soft);color:var(--accent-text);font-weight:500}
+.qsthumb{width:36px;height:36px;object-fit:cover;border-radius:var(--r1);background:var(--panel-3);flex:0 0 auto;
+  box-shadow:inset 0 0 0 1px var(--card-border)}
+.qsrow .qsn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qsrow .qsd{margin-inline-start:auto;color:var(--text-3);font-size:var(--f11);white-space:nowrap;font-variant-numeric:tabular-nums}
+.qsrow.on .qsd{color:var(--accent-text);opacity:.85}
+.qsfoot{margin-top:var(--s2);padding-top:var(--s2);border-top:1px solid var(--line);color:var(--text-3);font-size:var(--f11)}
+
+/* 通用按钮 & 工具岛同高液态玻璃胶囊按钮 */
+.btn{display:inline-flex;align-items:center;gap:var(--s-half);background:transparent;border:1px solid transparent;
+  border-radius:var(--r-pill);padding:var(--s-half) var(--s3);cursor:pointer;white-space:nowrap;
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease),border-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease),transform var(--dur-fast) var(--ease);color:var(--text-2)}
+.btn:hover{background:var(--bg-hover);color:var(--text)}
+.btn:not(.primary):active{background:var(--bg-active);transform:scale(.97)}
+.btn.primary{background:var(--accent);color:var(--on-accent);box-shadow:var(--sh1)}
+.btn.primary:hover{background:var(--accent-hover)}
+.btn.danger:hover{color:var(--danger-text);background:var(--danger-bg)}
+.btn[disabled]{opacity:.38;cursor:not-allowed;pointer-events:none}
+.btn.icon{padding:0;width:32px;height:32px;justify-content:center}
+
+/* 工具栏内的按钮统一 32px 高 + 液态玻璃圆囊材质（保证 #layoutBtn 与同形态按钮等高） */
+.tb>.btn,.tb>.tbwrap>.btn{height:32px;background:var(--glass-pill);border:0;flex:none;
+  backdrop-filter:blur(6px) saturate(165%);box-shadow:var(--glass-pill-sh);color:var(--text-2)}
+.tb>.btn:hover,.tb>.tbwrap>.btn:hover{background:var(--glass-pill-hover);color:var(--text)}
+.tb>.btn:active,.tb>.tbwrap>.btn:active{transform:scale(.95)}
+.tb>.btn.primary{background:var(--accent);color:var(--on-accent);box-shadow:var(--sh1)}
+/* 工具栏激活/开启状态：筛选栏开、检查器开、条件树生效、弹层打开时一目了然 */
+.tb>.btn.on,.tb>.tbwrap>.btn.on{background:var(--accent-soft);color:var(--accent-text);
+  box-shadow:inset 0 0 0 1px var(--accent-line),var(--glass-pill-drop)}
+.tb>.btn.on:hover,.tb>.tbwrap>.btn.on:hover{background:var(--accent-soft);color:var(--accent-text)}
+
+.count{color:var(--text-3);font-size:var(--f12);white-space:nowrap;
+  font-variant-numeric:tabular-nums;flex:0 0 auto}
+#sortPop select,#sortPop .btn{width:100%}
+#sortPop select{max-width:none}
+.tbwrap{position:relative;display:inline-flex;flex:none}
+.tbpop{display:none;position:absolute;top:calc(100% + var(--s2));right:0;z-index:40;flex-direction:column;
+  gap:var(--s2);min-width:196px;padding:var(--s2);background:var(--glass-pop);
+  backdrop-filter:blur(20px) saturate(185%);border:1px solid var(--glass-border);border-radius:var(--r3);
+  box-shadow:var(--sh2)}
+.tbpop.open{display:flex;animation:popin var(--dur-pop) var(--ease-in)}
+#morePop{min-width:168px;gap:var(--s0);padding:var(--s-half)}
+#morePop .btn{width:100%;justify-content:flex-start;border-radius:var(--r1);padding:var(--s-half) var(--s2)}
+.tbpopsec{display:flex;flex-direction:column;gap:var(--s0);border-top:1px solid var(--line);padding-top:var(--s1);margin-top:var(--s0)}
+.tbpopsec[hidden]{display:none}
+.tbpop label{display:flex;align-items:center;justify-content:space-between;gap:var(--s2);
+  color:var(--text-3);font-size:var(--f11)}
+.tbpop select{background:var(--glass-input-bg);border:1px solid var(--line);color:var(--text);padding:var(--s1) var(--s2);max-width:120px}
+.tbpop .tbpopfoot{display:flex;align-items:center;justify-content:space-between;gap:var(--s2);
+  color:var(--text-3);font-size:var(--f11);padding:var(--s1) var(--s1) 0;border-top:1px solid var(--line)}
+#layoutBtn{min-width:32px;overflow:hidden}
+#layoutName,#peopleName{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ================= 工具岛多级容器查询（绝不截断成单字，绝不溢出进入检查器） ================= */
+@container (max-width: 960px){
+  #peopleName{display:none}
+  #peopleBtn{width:32px;padding:0;justify-content:center}
+}
+@container (max-width: 880px){
+  #layoutName{display:none}
+  #layoutBtn{width:32px;padding:0;justify-content:center}
+  .viewtitle{max-width:130px}
+  .search{flex:0 1 210px;min-width:132px}
+}
+@container (max-width: 720px){
+  .zoomwrap{display:none}
+  .search{flex:0 1 190px;min-width:120px}
+}
+@container (max-width: 620px){
+  #countTitle{display:none}
+  .viewtitle{max-width:84px}
+  .tb{gap:var(--s1)}
+}
+@container (max-width: 540px){
+  .viewtitle{display:none}
+  .scopebtn{display:none}
+  .tb .search input{padding-inline-end:var(--s2)}
+  .search{flex:1 1 110px;min-width:76px}
+}
+@container (max-width: 470px){
+  .tb{padding:0 var(--s2);gap:var(--s0)}
+  .tb .navbtn,.tb>.btn,.tb>.tbwrap>.btn,.tb>.btn.icon,#layoutBtn,#peopleBtn{width:28px;height:28px;min-width:28px}
+  .tb .btn.icon + .tbwrap::before,.tb .tbwrap + .search::before{display:none}
+  .search{flex:1 1 80px;min-width:60px}
+}
+
+/* 筛选 chip 行：克制轻量，仅选中态呈精炼玻璃高光 */
+.fchips{display:flex;gap:var(--s1);align-items:center;flex-wrap:wrap}
+.fbtn{display:inline-flex;align-items:center;gap:var(--s-half);background:transparent;border:1px solid transparent;
+  border-radius:var(--r-pill);padding:var(--s1) var(--s-inset);color:var(--text-2);cursor:pointer;font-size:var(--f12);
+  transition:background var(--dur-fast) var(--ease),color var(--dur-fast) var(--ease),border-color var(--dur-fast) var(--ease)}
+.fbtn svg{width:15px;height:15px}
+.fbtn:hover{background:var(--bg-hover);color:var(--text)}
+.fbtn:active{background:var(--bg-active)}
+.fbtn.active{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-text);font-weight:500}
+.fbtn .dot{width:6px;height:6px;border-radius:50%;background:var(--accent)}
+
+/* 已生效条件 */
+.actives{display:flex;gap:var(--s1);align-items:center;flex-wrap:wrap;padding:var(--s1) var(--s3) var(--s2)}
+.fchip{display:inline-flex;align-items:center;gap:var(--s-half);background:var(--accent-soft);
+  border:1px solid var(--accent-line);color:var(--accent-text);border-radius:var(--r-pill);
+  padding:var(--s0) var(--s-half) var(--s0) var(--s-inset);font-size:var(--f11)}
+.fchip button{background:none;border:0;color:inherit;cursor:pointer;padding:0 var(--s0);opacity:.75;
+  display:inline-flex;align-items:center}
+.fchip button:hover{opacity:1}
+#resetAll{padding:var(--s0) var(--s2);font-size:var(--f11);border:1px solid var(--line)}
+
+#condbar:empty{display:none}
+#fchips:empty{display:none}
+.condchip{display:inline-flex;align-items:center;gap:var(--s-half);background:var(--bg-active);
+  border:1px solid var(--accent-line);color:var(--text);border-radius:var(--r-pill);
+  padding:var(--s0) var(--s-half) var(--s0) var(--s-inset);font-size:var(--f11);cursor:pointer}
+.condchip b{font-weight:600;color:inherit}
+.condchip button{background:none;border:0;color:inherit;cursor:pointer;padding:0 var(--s0);opacity:.75;
+  display:inline-flex;align-items:center}
+.condchip button:hover{opacity:1}
+.cbwrap{max-height:60vh;overflow:auto;padding:var(--s0)}
+.cbgrp{background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r2);padding:var(--s2);margin-bottom:var(--s2)}
+.cbgrp.neg{border-color:var(--warn-line);background:var(--warn-bg)}
+.cbhead{display:flex;align-items:center;gap:var(--s-half);flex-wrap:wrap;margin-bottom:var(--s2)}
+.cbhead .cbidx{font-size:var(--f11);color:var(--text-3);min-width:30px}
+.cbmini{background:transparent;border:1px solid var(--line-2);color:var(--text-2);border-radius:var(--r1);
+  padding:var(--s0) var(--s2);font-size:var(--f11);cursor:pointer;
+  transition:background var(--dur) var(--ease),color var(--dur) var(--ease),border-color var(--dur) var(--ease)}
+.cbmini:hover{background:var(--bg-hover);color:var(--text)}
+.cbmini:active{background:var(--bg-active)}
+.cbmini.on{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-text)}
+.cbmini.neg.on{background:var(--warn-bg);border-color:var(--warn-line);color:var(--warn-text)}
+.cbmini.danger:hover{background:var(--danger-bg);border-color:var(--danger);color:var(--danger-text)}
+.cbrule{display:flex;align-items:center;gap:var(--s-half);flex-wrap:wrap;margin:var(--s1) 0}
+.cbrule select,.cbrule input{background:var(--panel);border:1px solid var(--line-2);color:var(--text);
+  border-radius:var(--r1);padding:var(--s0) var(--s-half);font-size:var(--f12);min-width:0}
+.cbrule select:focus,.cbrule input:focus{outline:none;border-color:var(--accent)}
+.cbrule .cbp{min-width:96px}
+.cbrule .cbm{min-width:80px}
+.cbrule .cbv{width:92px}
+.cbrule .cbunit{min-width:58px}
+.cbrule .cbdrop{background:none;border:0;color:var(--text-3);cursor:pointer;padding:0 var(--s0);
+  font-size:var(--f13);line-height:1}
+.cbrule .cbdrop:hover{color:var(--danger-text)}
+.cbtag{font-size:var(--f11);color:var(--text-3)}
+
+/* 灰度模式 */
+body.gray img,
+body.gray .thumb,
+body.gray video{filter:grayscale(1)}
+
+/* 告警提示条：柔和圆角胶囊 */
+#banner{display:none;gap:var(--s2);align-items:center;background:var(--warn-bg);border:1px solid var(--warn-line);
+  color:var(--warn-text);border-radius:var(--r-pill);padding:var(--s1) var(--s3);font-size:var(--f12);
+  margin:0 var(--s3) var(--s2)}
+#banner>span:first-child{color:var(--warn)}
+#banner.show{display:flex}
+
+/* ============================ 物理液态玻璃激活层（克制精密折边） ============================ */
+/* 容器类面板：::before 承载 Snell 折射 + 通透底色（不建 Backdrop Root 阻断子按钮），
+   ::after 用纯 CSS mask-composite:exclude 画出与真实边界 0.00px 贴合的 1px 精炼折边 */
+.side-id[data-lg],
+.side-nav[data-lg],
+#app main > header[data-lg],
+#inspTop[data-lg],
+#inspBot[data-lg]{
+  background:transparent;
+  backdrop-filter:none;
+  box-shadow:var(--glass-drop);
+}
+.side-id[data-lg]::before,
+.side-nav[data-lg]::before,
+#app main > header[data-lg]::before,
+#inspTop[data-lg]::before,
+#inspBot[data-lg]::before{
+  content:'';position:absolute;inset:0;z-index:0;border-radius:inherit;pointer-events:none;
+  background:var(--glass-bg);
+  backdrop-filter:var(--lg-filter);
+}
+/* 独立浮层（#floatbar）：Snell 折射 + RGB 三通道色散 + 高可读半透明底 */
+#floatbar[data-lg]{
+  background:var(--lg-tint-bar);
+  backdrop-filter:var(--lg-filter);
+  box-shadow:var(--sh2);
+}
+/* 仅主交互胶囊与统计卡挂真实物理折射（避免次级按钮满屏闪光） */
+.side-id .icobtn[data-lg],
+ul.list li.active[data-lg],
+.tb .navbtn[data-lg],
+.tb > .btn[data-lg],
+.tb > .tbwrap > .btn[data-lg],
+#ibody .stat-card[data-lg]{
+  position:relative;
+  background:var(--glass-pill);
+  backdrop-filter:var(--lg-filter);
+  box-shadow:var(--glass-pill-drop);
+}
+ul.list li.active[data-lg]{
+  background:var(--glass-active-pill);
+}
+.tb > .btn.on[data-lg],
+.tb > .tbwrap > .btn.on[data-lg]{
+  background:var(--accent-soft);
+  box-shadow:inset 0 0 0 1px var(--accent-line),var(--glass-pill-drop);
+}
+#sideOpen[data-lg],
+.insphelp[data-lg]{
+  background:var(--glass-pill);
+  backdrop-filter:var(--lg-filter);
+  box-shadow:var(--glass-pill-drop);
+}
+.side-id #libSwitch[data-lg]{
+  background:var(--glass-green-bg);
+}
+.side-id .icobtn[data-lg]:hover,
+.tb .navbtn[data-lg]:hover:not([disabled]),
+.tb > .btn[data-lg]:hover,
+.tb > .tbwrap > .btn[data-lg]:hover,
+#sideOpen[data-lg]:hover,
+.insphelp[data-lg]:hover{
+  background:var(--glass-pill-hover);
+}
+.tb > .btn.on[data-lg]:hover,
+.tb > .tbwrap > .btn.on[data-lg]:hover{
+  background:var(--accent-soft);
+}
+.side-id #libSwitch[data-lg]:hover{
+  background:var(--glass-green-hover);
+}
+/* 全站统一 1px 精密折边（克制细腻，任意尺寸/动画绝不脱离） */
+.side-id[data-lg]::after,
+.side-nav[data-lg]::after,
+#app main > header[data-lg]::after,
+#inspTop[data-lg]::after,
+#inspBot[data-lg]::after,
+#floatbar[data-lg]::after,
+#zoomLens[data-lg]::after,
+#sideOpen[data-lg]::after,
+.side-id .icobtn[data-lg]::after,
+ul.list li.active[data-lg]::after,
+.tb .navbtn[data-lg]::after,
+.tb > .btn[data-lg]::after,
+.tb > .tbwrap > .btn[data-lg]::after,
+#ibody .stat-card[data-lg]::after,
+.insphelp[data-lg]::after{
+  /* design-lint-allow: 1px 是精密光学折边厚度，非布局间距 */
+  content:'';position:absolute;inset:0;z-index:2;border-radius:inherit;padding:1px;pointer-events:none;
+  background:var(--lg-rim-bg);
+  -webkit-mask:var(--lg-rim-mask);
+  -webkit-mask-composite:xor;
+  mask-composite:exclude;
+}

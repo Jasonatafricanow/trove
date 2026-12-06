@@ -1,0 +1,1346 @@
+import AppKit
+import Foundation
+import Security
+import ServiceManagement
+
+// MARK: - 1. Launch at Login (`SMAppService.mainApp`)
+
+/// Manages macOS Launch at Login via Apple's native `SMAppService.mainApp` (macOS 15+, zero third-party deps).
+/// Safely tolerates unbundled CLI/verify execution and ad-hoc signing errors without crashing.
+@MainActor
+final class TroveLaunchAtLoginManager: ObservableObject {
+    static let shared = TroveLaunchAtLoginManager()
+
+    @Published private(set) var status: SMAppService.Status = .notRegistered
+    @Published private(set) var lastErrorMessage: String? = nil
+
+    var isBundleSupported: Bool {
+        #if TROVE_VERIFY
+        return false
+        #else
+        return Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+        #endif
+    }
+
+    var isEnabled: Bool {
+        status == .enabled
+    }
+
+    var requiresApproval: Bool {
+        status == .requiresApproval
+    }
+
+    var statusDescription: String {
+        guard isBundleSupported else {
+            return TroveL10n.t(
+                "login.status.unbundled",
+                fallback: "仅在作为 macOS 应用程序包（.app）运行时支持系统登录项管理"
+            )
+        }
+        switch status {
+        case .enabled:
+            return TroveL10n.t(
+                "login.status.enabled",
+                fallback: "已开启，登录 macOS 时将自动启动 Trove"
+            )
+        case .requiresApproval:
+            return TroveL10n.t(
+                "login.status.requires_approval",
+                fallback: "需要在「系统设置 → 通用 → 登录项与扩展」中允许 Trove"
+            )
+        case .notRegistered:
+            return TroveL10n.t(
+                "login.status.disabled",
+                fallback: "登录 macOS 时不自动启动"
+            )
+        case .notFound:
+            return TroveL10n.t(
+                "login.status.not_found",
+                fallback: "未找到应用登录项，建议将 Trove 移入「应用程序」文件夹后重试"
+            )
+        @unknown default:
+            return TroveL10n.t(
+                "login.status.disabled",
+                fallback: "登录 macOS 时不自动启动"
+            )
+        }
+    }
+
+    private init() {
+        refreshStatus()
+    }
+
+    func refreshStatus() {
+        guard isBundleSupported else {
+            status = .notFound
+            return
+        }
+        let current = SMAppService.mainApp.status
+        status = current
+        if current == .enabled || current == .notRegistered {
+            lastErrorMessage = nil
+        }
+    }
+
+    @discardableResult
+    func setEnabled(_ enabled: Bool) -> Bool {
+        guard isBundleSupported else {
+            status = .notFound
+            lastErrorMessage = TroveL10n.t(
+                "login.error.unbundled",
+                fallback: "当前为非应用包运行环境，无法修改系统登录项"
+            )
+            return false
+        }
+
+        lastErrorMessage = nil
+        do {
+            if enabled {
+                if SMAppService.mainApp.status != .enabled {
+                    try SMAppService.mainApp.register()
+                }
+            } else {
+                let current = SMAppService.mainApp.status
+                if current == .enabled || current == .requiresApproval {
+                    try SMAppService.mainApp.unregister()
+                }
+            }
+            let updated = SMAppService.mainApp.status
+            status = updated
+            if enabled {
+                return updated == .enabled || updated == .requiresApproval
+            }
+            return updated != .enabled
+        } catch {
+            status = SMAppService.mainApp.status
+            let detail = error.localizedDescription
+            lastErrorMessage = enabled
+                ? TroveL10n.f(
+                    "login.error.enable_failed",
+                    fallback: "开启登录启动失败：%@（请将 Trove 移入「应用程序」目录，或在系统登录项中手动允许）",
+                    detail
+                )
+                : TroveL10n.f(
+                    "login.error.disable_failed",
+                    fallback: "关闭登录启动失败：%@",
+                    detail
+                )
+            TroveDiagnostics.shared.log(
+                "SMAppService.mainApp setEnabled(\(enabled)) failed: \(detail)",
+                level: .warning,
+                category: .app
+            )
+            return false
+        }
+    }
+
+    func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+}
+
+// MARK: - 2. Zero-Dependency `appcast.json` Software Update Checker
+
+struct TroveAppcastRelease: Equatable, Sendable {
+    let version: String
+    let url: URL?
+    let releaseNotesUrl: URL?
+    let pubDate: String?
+    let sha256: String?
+    let minimumSystemVersion: String?
+    let arch: String?
+    let signature: String?
+    let signatureAlgorithm: String?
+}
+
+enum TroveUpdateState: Equatable, Sendable {
+    case idle
+    case checking
+    case upToDate(currentVersion: String)
+    case updateAvailable(TroveAppcastRelease)
+    case failed(String)
+}
+
+/// Pure `URLSession` + Foundation software update checker consuming Trove's `appcast.json`
+/// generated by `tools/release_mac_dmg.sh` (zero third-party Sparkle dependency).
+@MainActor
+final class TroveUpdateChecker: ObservableObject {
+    static let shared = TroveUpdateChecker()
+
+    private static let lastCheckedDefaultsKey = "trove.v08.lastUpdateCheckAt"
+
+    @Published private(set) var state: TroveUpdateState = .idle
+    @Published private(set) var lastCheckedAt: Date? = nil
+
+    private struct AppcastDocument: Decodable {
+        struct Latest: Decodable {
+            let version: String
+            let url: String?
+            let releaseNotesUrl: String?
+            let pubDate: String?
+            let sha256: String?
+            let minimumSystemVersion: String?
+            let arch: String?
+            let signature: String?
+            let signatureAlgorithm: String?
+            let dryRun: Bool?
+        }
+        let latest: Latest
+    }
+
+    private init() {
+        let ts = UserDefaults.standard.double(forKey: Self.lastCheckedDefaultsKey)
+        if ts > 0 {
+            lastCheckedAt = Date(timeIntervalSince1970: ts)
+        }
+    }
+
+    /// Returns a validated HTTPS (or local loopback test) appcast feed URL ONLY when explicitly
+    /// configured via `TROVE_APPCAST_URL`, `Info.plist` (`TroveAppcastURL`), or UserDefaults.
+    /// Never points to a non-existent placeholder repository URL.
+    nonisolated static var configuredAppcastURL: URL? {
+        let infoPlistURL = Bundle.main.object(forInfoDictionaryKey: "TroveAppcastURL") as? String
+        let candidates: [String?] = [
+            ProcessInfo.processInfo.environment["TROVE_APPCAST_URL"],
+            infoPlistURL,
+            UserDefaults.standard.string(forKey: "trove.appcastURL"),
+            UserDefaults.standard.string(forKey: "TROVE_APPCAST_URL"),
+        ]
+        for raw in candidates {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  let url = URL(string: trimmed),
+                  Self.isAllowedAppcastURL(url)
+            else { continue }
+            return url
+        }
+        return nil
+    }
+
+    nonisolated static var configuredPublicKeyPEM: String? {
+        let infoPlistKey = Bundle.main.object(forInfoDictionaryKey: "TroveUpdatePublicKey") as? String
+        let candidates: [String?] = [
+            ProcessInfo.processInfo.environment["TROVE_UPDATE_PUBKEY"],
+            infoPlistKey,
+            UserDefaults.standard.string(forKey: "trove.updatePublicKey"),
+        ]
+        for raw in candidates {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                continue
+            }
+            // Allow either inline PEM or a local path to a PEM file.
+            if trimmed.contains("BEGIN PUBLIC KEY") || trimmed.contains("BEGIN RSA PUBLIC KEY") {
+                return trimmed
+            }
+            if FileManager.default.fileExists(atPath: trimmed),
+               let text = try? String(contentsOfFile: trimmed, encoding: .utf8),
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return nil
+    }
+
+    nonisolated static var isUpdateFeedConfigured: Bool {
+        configuredAppcastURL != nil
+    }
+
+    var currentVersion: String {
+        if let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return v.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return "0.8.5"
+    }
+
+    var isChecking: Bool {
+        if case .checking = state { return true }
+        return false
+    }
+
+    var availableRelease: TroveAppcastRelease? {
+        if case .updateAvailable(let rel) = state { return rel }
+        return nil
+    }
+
+    var effectiveAppcastURL: URL? {
+        Self.configuredAppcastURL
+    }
+
+    var statusSummaryText: String {
+        switch state {
+        case .idle:
+            if let lastCheckedAt {
+                return TroveL10n.f(
+                    "update.status.last_checked",
+                    fallback: "当前版本 v%@ · 上次检查：%@",
+                    currentVersion,
+                    Self.formatTimestamp(lastCheckedAt)
+                )
+            }
+            return TroveL10n.f(
+                "update.status.current_version",
+                fallback: "当前版本 v%@",
+                currentVersion
+            )
+        case .checking:
+            return TroveL10n.t("update.status.checking", fallback: "正在检查更新…")
+        case .upToDate(let ver):
+            if let lastCheckedAt {
+                return TroveL10n.f(
+                    "update.status.up_to_date_time",
+                    fallback: "已是最新版本（v%@ · 检查于 %@）",
+                    ver,
+                    Self.formatTimestamp(lastCheckedAt)
+                )
+            }
+            return TroveL10n.f("update.status.up_to_date", fallback: "已是最新版本（v%@）", ver)
+        case .updateAvailable(let rel):
+            return TroveL10n.f(
+                "update.status.available",
+                fallback: "发现新版本 v%@（当前 v%@）",
+                rel.version,
+                currentVersion
+            )
+        case .failed(let msg):
+            return TroveL10n.f("update.status.failed", fallback: "检查失败：%@", msg)
+        }
+    }
+
+    func triggerInteractiveCheck() {
+        Task { @MainActor in
+            await self.checkForUpdates(presentAlertIfInteractive: true)
+        }
+    }
+
+    func checkForUpdates(presentAlertIfInteractive: Bool = false) async {
+        guard !isChecking else { return }
+        guard let appcastURL = effectiveAppcastURL else {
+            let msg = TroveL10n.t("update.error.invalid_url", fallback: "无效的更新清单地址")
+            state = .failed(msg)
+            if presentAlertIfInteractive {
+                presentInteractiveResultAlert()
+            }
+            return
+        }
+
+        state = .checking
+        let curVer = currentVersion
+        let fetchResult: Result<TroveAppcastRelease, Error> = await Self.fetchAppcast(
+            from: appcastURL,
+            userAgentVersion: curVer
+        )
+
+        let checkedDate = Date()
+        lastCheckedAt = checkedDate
+        UserDefaults.standard.set(checkedDate.timeIntervalSince1970, forKey: Self.lastCheckedDefaultsKey)
+
+        switch fetchResult {
+        case .success(let release):
+            if Self.compareVersions(release.version, curVer) == .orderedDescending {
+                state = .updateAvailable(release)
+            } else {
+                state = .upToDate(currentVersion: curVer)
+            }
+        case .failure(let error):
+            let msg = error.localizedDescription
+            state = .failed(msg)
+            TroveDiagnostics.shared.log(
+                "Appcast update check failed (\(appcastURL.absoluteString)): \(msg)",
+                level: .warning,
+                category: .app
+            )
+        }
+
+        if presentAlertIfInteractive {
+            presentInteractiveResultAlert()
+        }
+    }
+
+    func openDownloadPage() {
+        if let rel = availableRelease,
+           let url = rel.url,
+           Self.isAllowedExternalBrowserURL(url)
+        {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        openReleaseNotes()
+    }
+
+    func openReleaseNotes() {
+        if let rel = availableRelease,
+           let url = rel.releaseNotesUrl,
+           Self.isAllowedExternalBrowserURL(url)
+        {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        if let feedURL = effectiveAppcastURL {
+            let fallbackURL: URL
+            let pathLower = feedURL.path.lowercased()
+            if let range = pathLower.range(of: "/releases/") {
+                let prefixPath = String(feedURL.path[..<range.lowerBound]) + "/releases"
+                var comps = URLComponents(url: feedURL, resolvingAgainstBaseURL: false)
+                comps?.path = prefixPath
+                comps?.query = nil
+                comps?.fragment = nil
+                fallbackURL = comps?.url ?? feedURL.deletingLastPathComponent()
+            } else {
+                fallbackURL = feedURL.deletingLastPathComponent()
+            }
+            if Self.isAllowedExternalBrowserURL(fallbackURL) {
+                NSWorkspace.shared.open(fallbackURL)
+                return
+            }
+        }
+        triggerInteractiveCheck()
+    }
+
+    private func presentInteractiveResultAlert() {
+        NSApp.activate()
+        let alert = NSAlert()
+        switch state {
+        case .updateAvailable(let rel):
+            alert.alertStyle = .informational
+            alert.messageText = TroveL10n.f(
+                "update.alert.available_title",
+                fallback: "发现 Trove 新版本 v%@",
+                rel.version
+            )
+            var detailLines: [String] = [
+                TroveL10n.f(
+                    "update.alert.available_body",
+                    fallback: "当前已安装 v%@，建议下载最新版本以获取功能更新与稳定性修复。",
+                    currentVersion
+                )
+            ]
+            if let pubDate = rel.pubDate, !pubDate.isEmpty {
+                detailLines.append(
+                    TroveL10n.f("update.alert.pub_date", fallback: "发布时间：%@", pubDate)
+                )
+            }
+            if let minOS = rel.minimumSystemVersion, !minOS.isEmpty {
+                detailLines.append(
+                    TroveL10n.f("update.alert.min_os", fallback: "系统要求：macOS %@ 或更高版本", minOS)
+                )
+            }
+            if let sha = rel.sha256, !sha.isEmpty {
+                let shortSha = String(sha.prefix(16))
+                detailLines.append("SHA-256: \(shortSha)…")
+            }
+            alert.informativeText = detailLines.joined(separator: "\n")
+            alert.addButton(withTitle: TroveL10n.t("update.action.download", fallback: "打开下载页"))
+            alert.addButton(withTitle: TroveL10n.t("update.action.release_notes", fallback: "查看更新日志"))
+            alert.addButton(withTitle: TroveL10n.t("update.action.later", fallback: "稍后"))
+            let resp = alert.runModal()
+            if resp == .alertFirstButtonReturn {
+                openDownloadPage()
+            } else if resp == .alertSecondButtonReturn {
+                openReleaseNotes()
+            }
+
+        case .upToDate(let ver):
+            alert.alertStyle = .informational
+            alert.messageText = TroveL10n.t("update.alert.up_to_date_title", fallback: "当前已是最新版本")
+            alert.informativeText = TroveL10n.f(
+                "update.alert.up_to_date_body",
+                fallback: "Trove v%@ 已是当前可用的最新版本。",
+                ver
+            )
+            alert.addButton(withTitle: TroveL10n.t("update.action.ok", fallback: "好"))
+            _ = alert.runModal()
+
+        case .failed(let msg):
+            alert.alertStyle = .warning
+            alert.messageText = TroveL10n.t("update.alert.failed_title", fallback: "检查更新失败")
+            alert.informativeText = TroveL10n.f(
+                "update.alert.failed_body",
+                fallback: "无法从更新服务器获取版本清单：%@",
+                msg
+            )
+            alert.addButton(withTitle: TroveL10n.t("update.action.ok", fallback: "好"))
+            _ = alert.runModal()
+
+        case .idle, .checking:
+            break
+        }
+    }
+
+    private nonisolated static func fetchAppcast(
+        from url: URL,
+        userAgentVersion: String
+    ) async -> Result<TroveAppcastRelease, Error> {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 10.0
+        cfg.timeoutIntervalForResource = 15.0
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("Trove/\(userAgentVersion) (macOS)", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await session.data(for: req)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let err = NSError(
+                    domain: "TroveUpdateChecker",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+                )
+                return .failure(err)
+            }
+            let doc = try JSONDecoder().decode(AppcastDocument.self, from: data)
+            if doc.latest.dryRun == true {
+                let err = NSError(
+                    domain: "TroveUpdateChecker",
+                    code: -3,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: TroveL10n.t("lifecycle.s2.update.err.dry_run", fallback: "忽略 dryRun 演练清单，未作为正式更新发布")
+                    ]
+                )
+                return .failure(err)
+            }
+            let ver = doc.latest.version.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ver.isEmpty else {
+                let err = NSError(
+                    domain: "TroveUpdateChecker",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "appcast.json missing latest.version"]
+                )
+                return .failure(err)
+            }
+
+            let trimmedArch = doc.latest.arch?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let arch = trimmedArch, !arch.isEmpty, !Self.isCompatibleArch(arch) {
+                let err = NSError(
+                    domain: "TroveUpdateChecker",
+                    code: -4,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: TroveL10n.f("lifecycle.s2.update.err.incompatible_arch", fallback: "更新包架构不兼容（目标架构：%@）", arch)
+                    ]
+                )
+                return .failure(err)
+            }
+
+            let trimmedMinOS = doc.latest.minimumSystemVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let minOS = trimmedMinOS, !minOS.isEmpty {
+                let os = ProcessInfo.processInfo.operatingSystemVersion
+                let curOS = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+                if Self.compareVersions(curOS, minOS) == .orderedAscending {
+                    let err = NSError(
+                        domain: "TroveUpdateChecker",
+                        code: -5,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: TroveL10n.f("lifecycle.s2.update.err.min_os", fallback: "该更新要求 macOS %@ 或更高版本（当前 %@）", minOS, curOS)
+                        ]
+                    )
+                    return .failure(err)
+                }
+            }
+
+            let trimmedSHA = doc.latest.sha256?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let sha = trimmedSHA, !sha.isEmpty, !Self.isValidSHA256Hex(sha) {
+                let err = NSError(
+                    domain: "TroveUpdateChecker",
+                    code: -6,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: TroveL10n.t("lifecycle.s2.update.err.invalid_sha256", fallback: "更新清单包含无效的 SHA-256 摘要格式")
+                    ]
+                )
+                return .failure(err)
+            }
+
+            let trimmedSig = doc.latest.signature?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedSigAlg = doc.latest.signatureAlgorithm?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Cryptographic signature verification (fail-closed whenever a pinned public key is configured
+            // OR whenever signature/signatureAlgorithm fields are present in appcast.json).
+            if let verifyErr = Self.verifyAppcastSignature(
+                sha256: trimmedSHA,
+                signatureBase64: trimmedSig,
+                signatureAlgorithm: trimmedSigAlg,
+                publicKeyPEM: Self.configuredPublicKeyPEM
+            ) {
+                return .failure(verifyErr)
+            }
+
+            let downloadURL = doc.latest.url
+                .flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .flatMap { isAllowedExternalBrowserURL($0) ? $0 : nil }
+            let notesURL = doc.latest.releaseNotesUrl
+                .flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .flatMap { isAllowedExternalBrowserURL($0) ? $0 : nil }
+            return .success(TroveAppcastRelease(
+                version: ver,
+                url: downloadURL,
+                releaseNotesUrl: notesURL,
+                pubDate: doc.latest.pubDate,
+                sha256: (trimmedSHA?.isEmpty == false) ? trimmedSHA : nil,
+                minimumSystemVersion: (trimmedMinOS?.isEmpty == false) ? trimmedMinOS : nil,
+                arch: (trimmedArch?.isEmpty == false) ? trimmedArch : nil,
+                signature: (trimmedSig?.isEmpty == false) ? trimmedSig : nil,
+                signatureAlgorithm: (trimmedSigAlg?.isEmpty == false) ? trimmedSigAlg : nil
+            ))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Verifies `signature` over `sha256` UTF-8 bytes using Security.framework `SecKeyVerifySignature`.
+    /// Matches `tools/release_mac_dmg.sh` (`printf '%s' "$ARTIFACT_SHA256" | openssl dgst -sha256 -sign ... | openssl base64 -A`).
+    /// Fail-closed when `publicKeyPEM` is configured (rejecting missing/malformed/invalid signatures).
+    nonisolated static func verifyAppcastSignature(
+        sha256: String?,
+        signatureBase64: String?,
+        signatureAlgorithm: String?,
+        publicKeyPEM: String?
+    ) -> NSError? {
+        let supportedAlgorithms: Set<String> = ["sha256-pem-base64", "rsa-sha256", "ecdsa-sha256"]
+        if let alg = signatureAlgorithm, !alg.isEmpty, !supportedAlgorithms.contains(alg.lowercased()) {
+            return NSError(
+                domain: "TroveUpdateChecker",
+                code: -7,
+                userInfo: [
+                    NSLocalizedDescriptionKey: TroveL10n.f("lifecycle.s2.update.err.unsupported_sig_alg", fallback: "不支持的更新清单签名算法：%@", alg)
+                ]
+            )
+        }
+
+        let hasSig = (signatureBase64?.isEmpty == false)
+        let hasPubKey = (publicKeyPEM?.isEmpty == false)
+        guard hasPubKey || hasSig else {
+            return nil
+        }
+
+        if hasPubKey && !hasSig {
+            return NSError(
+                domain: "TroveUpdateChecker",
+                code: -8,
+                userInfo: [
+                    NSLocalizedDescriptionKey: TroveL10n.t("lifecycle.s2.update.err.missing_sig", fallback: "更新清单缺少必需的数字签名，已拒绝安装校验")
+                ]
+            )
+        }
+
+        guard let sigB64 = signatureBase64,
+              let sigData = Data(base64Encoded: sigB64, options: .ignoreUnknownCharacters),
+              !sigData.isEmpty
+        else {
+            return NSError(
+                domain: "TroveUpdateChecker",
+                code: -9,
+                userInfo: [
+                    NSLocalizedDescriptionKey: TroveL10n.t("lifecycle.s2.update.err.invalid_sig_base64", fallback: "更新清单签名 Base64 格式无效")
+                ]
+            )
+        }
+
+        guard let sha = sha256, !sha.isEmpty, isValidSHA256Hex(sha) else {
+            return NSError(
+                domain: "TroveUpdateChecker",
+                code: -10,
+                userInfo: [
+                    NSLocalizedDescriptionKey: TroveL10n.t("lifecycle.s2.update.err.signed_missing_sha256", fallback: "更新清单已签名但缺少有效的 SHA-256 摘要")
+                ]
+            )
+        }
+
+        guard let pem = publicKeyPEM, !pem.isEmpty else {
+            // Signature syntax validated; no pinned public key embedded in this build.
+            return nil
+        }
+
+        guard let pemData = pem.data(using: .utf8) else {
+            return NSError(
+                domain: "TroveUpdateChecker",
+                code: -11,
+                userInfo: [
+                    NSLocalizedDescriptionKey: TroveL10n.t("lifecycle.s2.update.err.invalid_pubkey_encoding", fallback: "内置更新公钥编码无效")
+                ]
+            )
+        }
+
+        var inputFormat = SecExternalFormat.formatPEMSequence
+        var itemType = SecExternalItemType.itemTypePublicKey
+        var outItems: CFArray?
+        let status = SecItemImport(
+            pemData as CFData,
+            nil,
+            &inputFormat,
+            &itemType,
+            [],
+            nil,
+            nil,
+            &outItems
+        )
+        guard status == errSecSuccess,
+              let items = outItems as? [Any],
+              let first = items.first,
+              CFGetTypeID(first as CFTypeRef) == SecKeyGetTypeID()
+        else {
+            return NSError(
+                domain: "TroveUpdateChecker",
+                code: -12,
+                userInfo: [
+                    NSLocalizedDescriptionKey: TroveL10n.f("lifecycle.s2.update.err.parse_pubkey_failed", fallback: "无法解析内置更新公钥（SecItemImport: %lld）", Int(status))
+                ]
+            )
+        }
+        let secKey = unsafeDowncast(first as AnyObject, to: SecKey.self)
+
+        let attrs = SecKeyCopyAttributes(secKey) as? [CFString: Any]
+        let keyType = attrs?[kSecAttrKeyType] as? String
+        let secAlgorithm: SecKeyAlgorithm
+        if keyType == (kSecAttrKeyTypeECSECPrimeRandom as String) || signatureAlgorithm?.lowercased() == "ecdsa-sha256" {
+            secAlgorithm = .ecdsaSignatureMessageX962SHA256
+        } else {
+            secAlgorithm = .rsaSignatureMessagePKCS1v15SHA256
+        }
+
+        guard SecKeyIsAlgorithmSupported(secKey, .verify, secAlgorithm) else {
+            return NSError(
+                domain: "TroveUpdateChecker",
+                code: -13,
+                userInfo: [
+                    NSLocalizedDescriptionKey: TroveL10n.t("lifecycle.s2.update.err.unsupported_pubkey_alg", fallback: "更新公钥不支持 SHA-256 验签算法")
+                ]
+            )
+        }
+
+        let messageData = Data(sha.utf8)
+        var verifyError: Unmanaged<CFError>?
+        let verified = SecKeyVerifySignature(
+            secKey,
+            secAlgorithm,
+            messageData as CFData,
+            sigData as CFData,
+            &verifyError
+        )
+        guard verified else {
+            let reason = verifyError?.takeRetainedValue().localizedDescription
+                ?? TroveL10n.t("lifecycle.s2.update.err.sig_mismatch", fallback: "签名不匹配")
+            return NSError(
+                domain: "TroveUpdateChecker",
+                code: -14,
+                userInfo: [
+                    NSLocalizedDescriptionKey: TroveL10n.f("lifecycle.s2.update.err.sig_verify_failed", fallback: "更新清单数字签名校验失败（%@）", reason)
+                ]
+            )
+        }
+        return nil
+    }
+
+    private nonisolated static func isCompatibleArch(_ arch: String) -> Bool {
+        if arch == "universal" || arch == "universal2" { return true }
+        #if arch(arm64)
+        return arch == "arm64" || arch == "aarch64"
+        #elseif arch(x86_64)
+        return arch == "x86_64"
+        #else
+        return true
+        #endif
+    }
+
+    private nonisolated static func isValidSHA256Hex(_ hex: String) -> Bool {
+        guard hex.count == 64 else { return false }
+        return hex.utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)
+        }
+    }
+
+    private nonisolated static func isLoopbackHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        return lower == "127.0.0.1" || lower == "localhost" || lower == "::1"
+    }
+
+    private nonisolated static func isAllowedAppcastURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty else { return false }
+        if host.lowercased() == "github.com", url.path.lowercased().hasPrefix("/trove-app/trove/") {
+            return false
+        }
+        if scheme == "https" { return true }
+        if scheme == "http" { return isLoopbackHost(host) }
+        return false
+    }
+
+    private nonisolated static func isAllowedExternalBrowserURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty else { return false }
+        if scheme == "https" { return true }
+        if scheme == "http" { return isLoopbackHost(host) }
+        return false
+    }
+
+    /// Semantic version comparator supporting optional leading `v`, arbitrary dot-separated numeric
+    /// segments, and pre-release suffixes (`0.9.0` > `0.9.0-rc.1` > `0.8.5`).
+    nonisolated static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        func parse(_ raw: String) -> (nums: [Int], prerelease: String?) {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasPrefix("v") || s.hasPrefix("V") {
+                s.removeFirst()
+            }
+            if let plus = s.firstIndex(of: "+") {
+                s = String(s[..<plus])
+            }
+            let corePart: String
+            let prePart: String?
+            if let dash = s.firstIndex(of: "-") {
+                corePart = String(s[..<dash])
+                let tail = String(s[s.index(after: dash)...])
+                prePart = tail.isEmpty ? nil : tail
+            } else {
+                corePart = s
+                prePart = nil
+            }
+            let nums = corePart.split(separator: ".").map { Int($0) ?? 0 }
+            return (nums, prePart)
+        }
+
+        let a = parse(lhs)
+        let b = parse(rhs)
+        let count = max(a.nums.count, b.nums.count)
+        for i in 0..<count {
+            let av = i < a.nums.count ? a.nums[i] : 0
+            let bv = i < b.nums.count ? b.nums[i] : 0
+            if av < bv { return .orderedAscending }
+            if av > bv { return .orderedDescending }
+        }
+        switch (a.prerelease, b.prerelease) {
+        case (nil, nil):
+            return .orderedSame
+        case (nil, .some):
+            return .orderedDescending
+        case (.some, nil):
+            return .orderedAscending
+        case (.some(let ap), .some(let bp)):
+            return ap.compare(bp, options: [.numeric, .caseInsensitive])
+        }
+    }
+
+    private static func formatTimestamp(_ date: Date) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: TroveL10n.activeLanguageCode)
+        df.dateStyle = .short
+        df.timeStyle = .short
+        return df.string(from: date)
+    }
+}
+
+// MARK: - 3. `trove://` Deep-Link Router
+
+/// Routes incoming `trove://` URLs:
+/// - `trove://item/<id>` (or `trove://item?id=<id>`): reveals, selects, and opens Lightbox
+/// - `trove://scope/<all|inbox|unfiled|untagged|missing|cloudonly|trash|pick|reject|stacks|people|moodboards>`
+///   (plus `trove://scope/folder/<id>`, `trove://scope/tag/<name>`, `trove://scope/smart/<id>`, `trove://scope/person/<id>`)
+/// - `trove://open?path=<encodedPath>`: validates & opens a `.trovelib`, Eagle `.library`, or registered In-Place directory
+/// - `trove://settings[/<general|browsing|intelligence|ingest|mcp|sync>]`: opens Settings window
+@MainActor
+enum TroveURLSchemeRouter {
+    static func isTroveURL(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "trove"
+    }
+
+    static func handle(_ url: URL) {
+        guard isTroveURL(url) else { return }
+        TroveDiagnostics.shared.log("Handling deep link: \(url.scheme ?? "")://\(url.host ?? "")", level: .info, category: .app)
+
+        Task { @MainActor in
+            await route(url)
+        }
+    }
+
+    private static func route(_ url: URL) async {
+        let host = (url.host ?? "").lowercased()
+        let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+
+        func queryValue(_ name: String) -> String? {
+            queryItems.first(where: { $0.name.lowercased() == name.lowercased() })?.value?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        switch host {
+        case "open":
+            guard let rawPath = queryValue("path"), !rawPath.isEmpty else {
+                WorkspaceWindowManager.shared.activeAppState.showToast(
+                    TroveL10n.t("deeplink.error.missing_path", fallback: "链接缺少资源库路径参数"),
+                    severity: .warning
+                )
+                return
+            }
+            handleOpenLibrary(rawPath: rawPath)
+
+        case "item":
+            let rawId = parts.first ?? queryValue("id") ?? ""
+            let itemId = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !itemId.isEmpty else {
+                WorkspaceWindowManager.shared.activeAppState.showToast(
+                    TroveL10n.t("deeplink.error.missing_item", fallback: "链接缺少素材 ID"),
+                    severity: .warning
+                )
+                return
+            }
+            await handleOpenItem(itemId: itemId)
+
+        case "scope":
+            let scopeName = (parts.first ?? queryValue("name") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let scopeArg = parts.count > 1 ? parts[1] : (queryValue("id") ?? queryValue("value"))
+            guard !scopeName.isEmpty else {
+                WorkspaceWindowManager.shared.activeAppState.showToast(
+                    TroveL10n.t("deeplink.error.missing_scope", fallback: "链接缺少视图范围参数"),
+                    severity: .warning
+                )
+                return
+            }
+            await handleSwitchScope(name: scopeName, argument: scopeArg)
+
+        case "settings":
+            let tabName = (parts.first ?? queryValue("tab") ?? "").lowercased()
+            let tab = parseSettingsTab(tabName) ?? .general
+            WorkspaceWindowManager.shared.activeAppState.openSettings(tab: tab)
+
+        default:
+            WorkspaceWindowManager.shared.activeAppState.showToast(
+                TroveL10n.f("deeplink.error.unsupported_route", fallback: "不支持的 Trove 链接路径：%@", host.isEmpty ? url.absoluteString : host),
+                severity: .warning
+            )
+        }
+    }
+
+    private static func waitForActiveLibraryIfLoading(_ appState: AppState) async {
+        // On cold launch via `trove://`, `openLibrary` may still be completing asynchronously.
+        var attempts = 0
+        while appState.isLoadingLibrary && attempts < 60 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            attempts += 1
+        }
+    }
+
+    private static func focusMainWindow(for session: AppState? = nil) {
+        let mgr = WorkspaceWindowManager.shared
+        let targetId = session?.windowSessionId ?? mgr.activeSessionId
+        if let win = mgr.window(for: targetId) {
+            if win.isMiniaturized { win.deminiaturize(nil) }
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+        if let mainWin = mgr.existingMainLibraryWindow(includeMiniaturized: true) {
+            if mainWin.isMiniaturized { mainWin.deminiaturize(nil) }
+            mainWin.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+        mgr.openWindowInvoker?(targetId)
+        NSApp.activate()
+    }
+
+    private static func handleOpenLibrary(rawPath: String) {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let stdURL = URL(fileURLWithPath: expanded).standardizedFileURL
+        let resolvedPath = stdURL.path
+        guard AppState.detectLibraryKind(resolvedPath) != nil else {
+            focusMainWindow()
+            WorkspaceWindowManager.shared.activeAppState.showToast(
+                TroveL10n.f("deeplink.error.invalid_library", fallback: "路径不是有效的 Trove 资源库：%@", stdURL.lastPathComponent),
+                severity: .warning
+            )
+            return
+        }
+
+        let targetCanon = ImportPipelineController.canonicalNormalizedPath(stdURL)
+        let mgr = WorkspaceWindowManager.shared
+        if let existing = mgr.sessions.values.first(where: { session in
+            !session.libraryPath.isEmpty
+                && ImportPipelineController.canonicalNormalizedPath(URL(fileURLWithPath: session.libraryPath)) == targetCanon
+        }) {
+            focusMainWindow(for: existing)
+            return
+        }
+
+        let active = mgr.activeAppState
+        if active.libHandle != nil && !active.libraryPath.isEmpty {
+            _ = mgr.openNewWindow(libraryPath: resolvedPath)
+            NSApp.activate()
+        } else {
+            focusMainWindow(for: active)
+            active.openLibrary(path: resolvedPath)
+        }
+    }
+
+    private static func handleOpenItem(itemId: String) async {
+        let mgr = WorkspaceWindowManager.shared
+        let active = mgr.activeAppState
+        await waitForActiveLibraryIfLoading(active)
+
+        if active.libHandle != nil, let idx = active.itemIndex(forItemId: itemId) {
+            focusMainWindow(for: active)
+            if active.isItemHiddenInLockedVault(itemIdx: idx) {
+                active.showLockedVaultBlockedToast()
+                return
+            }
+            active.compareItemIndices = nil
+            active.surveyItemIndices = nil
+            active.revealAndSelectItem(itemId: itemId)
+            active.openLightbox(itemIdx: idx)
+            return
+        }
+
+        for session in mgr.sessions.values where session !== active && session.libHandle != nil {
+            if let idx = session.itemIndex(forItemId: itemId) {
+                focusMainWindow(for: session)
+                if session.isItemHiddenInLockedVault(itemIdx: idx) {
+                    session.showLockedVaultBlockedToast()
+                    return
+                }
+                session.compareItemIndices = nil
+                session.surveyItemIndices = nil
+                session.revealAndSelectItem(itemId: itemId)
+                session.openLightbox(itemIdx: idx)
+                return
+            }
+        }
+
+        focusMainWindow(for: active)
+        if active.libHandle == nil {
+            active.showToast(
+                TroveL10n.t("deeplink.error.no_library", fallback: "请先打开一个资源库"),
+                severity: .warning
+            )
+        } else {
+            active.showToast(
+                TroveL10n.f("deeplink.error.item_not_found", fallback: "未在当前资源库中找到素材 %@", itemId),
+                severity: .warning
+            )
+        }
+    }
+
+    private static func handleSwitchScope(name: String, argument: String?) async {
+        let active = WorkspaceWindowManager.shared.activeAppState
+        await waitForActiveLibraryIfLoading(active)
+        focusMainWindow(for: active)
+
+        guard active.libHandle != nil else {
+            active.showToast(
+                TroveL10n.t("deeplink.error.no_library", fallback: "请先打开一个资源库"),
+                severity: .warning
+            )
+            return
+        }
+
+        guard let target = parseScope(name: name, argument: argument) else {
+            active.showToast(
+                TroveL10n.f("deeplink.error.unknown_scope", fallback: "不支持的视图范围：%@", name),
+                severity: .warning
+            )
+            return
+        }
+
+        if case .folder(let fid) = target, active.isFolderHiddenInLockedVault(fid) {
+            active.showLockedVaultBlockedToast()
+            return
+        }
+
+        if active.lightboxItemIdx != nil {
+            active.closeLightbox()
+        }
+        active.compareItemIndices = nil
+        active.surveyItemIndices = nil
+        active.setScope(target)
+    }
+
+    nonisolated static func parseScope(name: String, argument: String? = nil) -> SidebarScope? {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let arg = argument?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch key {
+        case "all": return .all
+        case "inbox": return .inbox
+        case "unfiled": return .unfiled
+        case "untagged": return .untagged
+        case "missing": return .missing
+        case "cloudonly", "cloud-only", "cloud_only": return .cloudOnly
+        case "trash", "hidden": return .trash
+        case "pick", "picked", "triagepick", "triage-pick", "triage_pick": return .triagePick
+        case "reject", "rejected", "triagereject", "triage-reject", "triage_reject": return .triageReject
+        case "stacks", "stack": return .stacks
+        case "people", "faces": return .people
+        case "moodboards", "moodboard": return .moodboards
+        case "folder":
+            guard let arg, !arg.isEmpty else { return nil }
+            return .folder(arg)
+        case "tag":
+            guard let arg, !arg.isEmpty else { return nil }
+            return .tag(arg)
+        case "smart", "smartfolder", "smart-folder", "smart_folder":
+            guard let arg, !arg.isEmpty else { return nil }
+            return .smartFolder(arg)
+        case "person":
+            guard let arg, !arg.isEmpty else { return nil }
+            return .person(arg)
+        default:
+            return nil
+        }
+    }
+
+    private nonisolated static func parseSettingsTab(_ raw: String) -> SettingsTab? {
+        switch raw {
+        case "general": return .general
+        case "browsing", "canvas": return .browsing
+        case "intelligence", "ai": return .intelligence
+        case "ingest", "capture", "watch": return .ingest
+        case "mcp", "agents": return .mcp
+        case "sync", "icloud": return .sync
+        default: return nil
+        }
+    }
+}
+
+// MARK: - 4. `.trovepack` / `.eaglepack` Finder Open Handler
+
+@MainActor
+enum TroveAssetPackHandler {
+    static func isAssetPackURL(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return ext == "trovepack" || ext == "eaglepack"
+    }
+
+    static func handleOpenedPackURLs(_ urls: [URL]) {
+        let packURLs = urls.filter { isAssetPackURL($0) }
+        guard let first = packURLs.first else { return }
+
+        NSApp.activate()
+        let active = WorkspaceWindowManager.shared.activeAppState
+        let isTrovePack = first.pathExtension.lowercased() == "trovepack"
+        let displayTitle = packURLs.count == 1
+            ? first.lastPathComponent
+            : TroveL10n.f("pack.open.multi_title", fallback: "%@ 等 %d 个素材包", first.lastPathComponent, packURLs.count)
+
+        let canMergeIntoCurrent = (active.libHandle != nil && active.libraryKind == .troveManaged && active.isWritable)
+
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = isTrovePack
+            ? TroveL10n.f("pack.open.trovepack_title", fallback: "打开 Trove 素材包「%@」", displayTitle)
+            : TroveL10n.f("pack.open.eaglepack_title", fallback: "打开 Eagle 素材包「%@」", displayTitle)
+
+        if canMergeIntoCurrent {
+            alert.informativeText = TroveL10n.f(
+                "lifecycle.s2.pack.merge_or_new_info",
+                fallback: "可将素材包内的条目、标签与文件夹直接解包合并到当前资源库「%@」，或解包为独立的 .trovelib 资源库。",
+                active.libraryName
+            )
+            alert.addButton(withTitle: TroveL10n.t("lifecycle.s2.pack.btn.unpack_merge", fallback: "解包并合并到当前资源库"))
+            alert.addButton(withTitle: TroveL10n.t("lifecycle.s2.pack.btn.unpack_standalone", fallback: "解包为独立资源库…"))
+            alert.addButton(withTitle: TroveL10n.t("pack.open.import_current", fallback: "导入当前资源库"))
+            alert.addButton(withTitle: TroveL10n.t("action.cancel", fallback: "取消"))
+
+            let resp = alert.runModal()
+            switch resp {
+            case .alertFirstButtonReturn:
+                unpackPacksIntoCurrentLibrary(packURLs, appState: active)
+            case .alertSecondButtonReturn:
+                unpackPacksIntoNewLibrary(packURLs, appState: active)
+            case .alertThirdButtonReturn:
+                active.importExternalURLs(packURLs, targetFolderId: nil, preserveFolderStructure: true)
+            default:
+                break
+            }
+        } else {
+            let reasonLine: String
+            if active.libHandle == nil {
+                reasonLine = TroveL10n.t("lifecycle.s2.pack.info.no_library", fallback: "可将此素材包直接解包为独立的 .trovelib 资源库并在 Trove 中打开。")
+            } else if active.libraryKind != .troveManaged {
+                reasonLine = TroveL10n.f(
+                    "lifecycle.s2.pack.info.non_managed",
+                    fallback: "当前打开的是「%@」，可将素材包解包为独立的 .trovelib 资源库，或作为归档文件导入。",
+                    active.libraryKind.displayName
+                )
+            } else {
+                reasonLine = TroveL10n.f(
+                    "lifecycle.s2.pack.info.read_only",
+                    fallback: "当前资源库暂不可写入（%@）。可将此素材包解包为独立的 .trovelib 资源库。",
+                    active.readOnlyReasonMessage
+                )
+            }
+            alert.informativeText = reasonLine
+            alert.addButton(withTitle: TroveL10n.t("lifecycle.s2.pack.btn.unpack_standalone", fallback: "解包为独立资源库…"))
+            if active.libHandle != nil && active.isWritable {
+                alert.addButton(withTitle: TroveL10n.t("pack.open.import_current", fallback: "导入当前资源库"))
+            }
+            alert.addButton(withTitle: TroveL10n.t("action.reveal_finder", fallback: "在 Finder 中显示"))
+            alert.addButton(withTitle: TroveL10n.t("action.cancel", fallback: "取消"))
+
+            let resp = alert.runModal()
+            if resp == .alertFirstButtonReturn {
+                unpackPacksIntoNewLibrary(packURLs, appState: active)
+            } else if active.libHandle != nil && active.isWritable && resp == .alertSecondButtonReturn {
+                active.importExternalURLs(packURLs, targetFolderId: nil, preserveFolderStructure: true)
+            } else if (active.libHandle != nil && active.isWritable && resp == .alertThirdButtonReturn)
+                || (!(active.libHandle != nil && active.isWritable) && resp == .alertSecondButtonReturn)
+            {
+                NSWorkspace.shared.activateFileViewerSelecting(packURLs)
+            }
+        }
+    }
+
+    private static func unpackPacksIntoCurrentLibrary(_ packURLs: [URL], appState: AppState) {
+        guard let lib = appState.libHandle, appState.libraryKind == .troveManaged else {
+            appState.showToast(
+                TroveL10n.t("lifecycle.s2.pack.toast.non_native_library", fallback: "当前资源库不是原生 .trovelib，请解包为独立资源库"),
+                severity: .warning
+            )
+            return
+        }
+        guard appState.guardWritableForLibraryMutation() else { return }
+
+        appState.showToast(TroveL10n.f("lifecycle.s2.pack.toast.merging", fallback: "正在解包合并 %lld 个素材包…", packURLs.count))
+        let wq = appState.writeQueue
+        let paths = packURLs.map(\.path)
+        Task { @MainActor [weak appState] in
+            var totalImported = 0
+            var totalSkipped = 0
+            var totalFolders = 0
+            var errors: [String] = []
+
+            for p in paths {
+                let res: [String: Any]? = await withCheckedContinuation { cont in
+                    wq.async {
+                        cont.resume(returning: lib.importAssetPack(path: p, merge: true, dstPath: nil, dryRun: false))
+                    }
+                }
+                if (res?["status"] as? String) == "success",
+                   let d = res?["data"] as? [String: Any]
+                {
+                    totalImported += (d["imported"] as? NSNumber)?.intValue ?? 0
+                    totalSkipped += (d["skipped"] as? NSNumber)?.intValue ?? 0
+                    totalFolders += (d["folders"] as? NSNumber)?.intValue ?? 0
+                } else {
+                    let err = (res?["error"] as? String) ?? (res?["message"] as? String) ?? TroveL10n.t("lifecycle.s2.pack.err.unpack_failed_short", fallback: "解包失败")
+                    errors.append("\(URL(fileURLWithPath: p).lastPathComponent): \(err)")
+                }
+            }
+
+            guard let appState, appState.libHandle === lib else { return }
+            if totalImported > 0 || totalFolders > 0 {
+                appState.reloadLibrary()
+            }
+            if errors.isEmpty {
+                appState.showToast(
+                    TroveL10n.f(
+                        "lifecycle.s2.pack.toast.merged_done",
+                        fallback: "已解包合并：新增 %lld 项素材、%lld 个文件夹（跳过重复 %lld 项）",
+                        totalImported,
+                        totalFolders,
+                        totalSkipped
+                    ),
+                    severity: .success
+                )
+            } else {
+                appState.showToast(
+                    TroveL10n.f(
+                        "lifecycle.s2.pack.toast.merge_partial_fail",
+                        fallback: "素材包解包部分失败（成功 %lld 项）：%@",
+                        totalImported,
+                        errors.first ?? ""
+                    ),
+                    severity: .warning
+                )
+            }
+        }
+    }
+
+    private static func unpackPacksIntoNewLibrary(_ packURLs: [URL], appState: AppState) {
+        guard let first = packURLs.first else { return }
+        let baseName = first.deletingPathExtension().lastPathComponent
+        let panel = NSSavePanel()
+        panel.title = TroveL10n.t("lifecycle.s2.pack.panel.title", fallback: "选择新 .trovelib 资源库保存位置")
+        panel.prompt = TroveL10n.t("lifecycle.s2.pack.panel.prompt", fallback: "解包并打开")
+        panel.nameFieldStringValue = "\(baseName).trovelib"
+        panel.directoryURL = first.deletingLastPathComponent()
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let rawURL = panel.url else { return }
+        let dstURL: URL = rawURL.pathExtension.lowercased() == "trovelib"
+            ? rawURL
+            : rawURL.appendingPathExtension("trovelib")
+        let dstPath = dstURL.standardizedFileURL.path
+        let libName = dstURL.deletingPathExtension().lastPathComponent
+        let paths = packURLs.map(\.path)
+        let activeLib = appState.libHandle
+
+        appState.showToast(TroveL10n.f("lifecycle.s2.pack.toast.unpacking_new", fallback: "正在解包为独立资源库「%@」…", libName))
+        Task { @MainActor [weak appState] in
+            let outcome: (imported: Int, skipped: Int, folders: Int, error: String?) = await Task.detached(priority: .userInitiated) {
+                var totalImported = 0
+                var totalSkipped = 0
+                var totalFolders = 0
+
+                if let activeLib {
+                    for (idx, p) in paths.enumerated() {
+                        let res = activeLib.importAssetPack(path: p, merge: idx > 0, dstPath: dstPath, dryRun: false)
+                        if (res?["status"] as? String) == "success",
+                           let d = res?["data"] as? [String: Any]
+                        {
+                            totalImported += (d["imported"] as? NSNumber)?.intValue ?? 0
+                            totalSkipped += (d["skipped"] as? NSNumber)?.intValue ?? 0
+                            totalFolders += (d["folders"] as? NSNumber)?.intValue ?? 0
+                        } else {
+                            let err = (res?["error"] as? String) ?? (res?["message"] as? String) ?? TroveL10n.t("lifecycle.s2.pack.err.unpack_failed", fallback: "解包素材包失败")
+                            return (totalImported, totalSkipped, totalFolders, err)
+                        }
+                    }
+                    return (totalImported, totalSkipped, totalFolders, nil)
+                }
+
+                // No active library open yet: bootstrap destination .trovelib, open temporary handle, and unpack into it.
+                if !FileManager.default.fileExists(atPath: dstPath) {
+                    let created = TroveLibraryHandle.createManagedLibrary(path: dstPath, name: libName)
+                    if (created?["status"] as? String) != "success" {
+                        let err = (created?["error"] as? String) ?? (created?["message"] as? String) ?? TroveL10n.t("lifecycle.s2.pack.err.create_dest_failed", fallback: "无法创建目标资源库")
+                        return (0, 0, 0, err)
+                    }
+                }
+                guard let tempLib = TroveLibraryHandle(path: dstPath, cacheDir: nil) else {
+                    return (0, 0, 0, TroveL10n.t("lifecycle.s2.pack.err.open_dest_failed", fallback: "无法打开新建目标资源库"))
+                }
+                for p in paths {
+                    let res = tempLib.importAssetPack(path: p, merge: true, dstPath: nil, dryRun: false)
+                    if (res?["status"] as? String) == "success",
+                       let d = res?["data"] as? [String: Any]
+                    {
+                        totalImported += (d["imported"] as? NSNumber)?.intValue ?? 0
+                        totalSkipped += (d["skipped"] as? NSNumber)?.intValue ?? 0
+                        totalFolders += (d["folders"] as? NSNumber)?.intValue ?? 0
+                    } else {
+                        let err = (res?["error"] as? String) ?? (res?["message"] as? String) ?? TroveL10n.t("lifecycle.s2.pack.err.unpack_failed", fallback: "解包素材包失败")
+                        return (totalImported, totalSkipped, totalFolders, err)
+                    }
+                }
+                return (totalImported, totalSkipped, totalFolders, nil)
+            }.value
+
+            guard let appState else { return }
+            if let err = outcome.error {
+                appState.showToast(TroveL10n.f("lifecycle.s2.pack.toast.unpack_failed", fallback: "解包素材包失败：%@", err), severity: .warning)
+                return
+            }
+            appState.openLibrary(path: dstPath)
+            appState.showToast(
+                TroveL10n.f(
+                    "lifecycle.s2.pack.toast.unpacked_new_done",
+                    fallback: "已解包 %lld 项素材、%lld 个文件夹至「%@」",
+                    outcome.imported,
+                    outcome.folders,
+                    libName
+                ),
+                severity: .success
+            )
+        }
+    }
+}

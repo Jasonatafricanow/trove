@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/trove-types",
+    "crates/trove-conditions",
+    "crates/trove-core",
+    "crates/trove-store",
+    "crates/trove-migrate",
+    "crates/trove-write",
+    "crates/trove-ingest",
+    "crates/trove-bench",
+    "crates/trove-server",
+    "crates/trove-mcp",
+    "crates/trove-ffi",
+]
+
+[workspace.package]
+version = "0.9.0"
+edition = "2021"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# Keep 500k query / condition / taxonomy hot-path crates at opt-level = "s"
+# (avoid LLVM minsize de-vectorization & outlining inside tight loops) while cold
+# workspace crates (trove-ffi glue / trove-mcp / trove-store / trove-write /
+# trove-migrate / trove-ingest) and third-party dependencies stay at opt-level = "z"
+# (preserving default panic = "unwind" required by trove-ffi's ffi_guard).
+[profile.release.package.trove-types]
+opt-level = "s"
+
+[profile.release.package.trove-conditions]
+opt-level = "s"
+
+[profile.release.package.trove-core]
+opt-level = "s"

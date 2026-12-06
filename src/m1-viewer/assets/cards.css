@@ -1,0 +1,353 @@
+/* ============================ 中下主画布 Bento 光学容器 ============================ */
+/* 主滚动区背后的光底本身已是柔和渐变，去掉全屏 backdrop-filter 避免滚动每帧整屏模糊回读 */
+#scroll{overflow:auto;overscroll-behavior:contain;flex:1;padding:var(--s4);position:relative;scrollbar-gutter:stable;
+  border-radius:var(--r4);background:var(--glass-canvas);box-shadow:var(--glass-rim)}
+#grid{position:relative;width:100%;contain:layout style}
+/* 列表布局的列宽单点定义：卡片行（.card.row）与列头（#listHead）都从这里取值。
+   列头必须与卡片逐列对齐，两份数字迟早会漂移，所以列宽只写在这一处。
+   挂在 :root 而不是 #grid/#listHead：人物页照片墙（#ppdWall）也复用同一套 .card.row，
+   挂在宿主上时它拿不到这些变量 → 列表行的列宽全塌成 auto。 */
+:root{
+  --lc-thumb:90px;   /* 缩略图 */
+  --lc-st:36px;      /* 评分 */
+  --lc-dims:92px;    /* 分辨率 */
+  --lc-sz:64px;      /* 体积 */
+  --lc-ext:52px;     /* 类型 */
+  --lc-act:52px;     /* 悬浮按钮组：2 × 24px 按钮 + 4px 间距 */
+}
+/* 框选矩形：挂在 #grid 里（grid 是 relative 容器），坐标直接用布局引擎的像素值 */
+#marq{position:absolute;left:0;top:0;z-index:5;display:none;pointer-events:none;
+  /* 虚线 + 15% 填充，直角：Eagle `.box-container .rect{background-color:var(--color-primary-15);
+     border:1px dashed var(--color-primary);width:0;height:0}` —— 原文没有 border-radius。 */
+  border:1px dashed var(--accent);background:var(--accent-15)}
+#marq.on{display:block}
+/* 分组标题带：和卡片一样绝对定位、由布局引擎给 y，只是通栏且不吃事件 */
+.gband{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;gap:8px;
+  height:34px;padding:0;pointer-events:none}   /* 网格下与缩略图左边缘齐（卡片无内距）；列表下由下面的属性选择器补 12px */
+/* 列表布局下分组标题要跟卡片内容左边缘对齐：.card.row 有 12px 内距，
+   分组标题带是宿主（#grid / #ppdWall）的直接子元素，得靠宿主的 data-layout 才知道自己在哪种布局里。
+   不带 #grid 前缀：grid.js 把 data-layout 同样写在 #ppdWall 上（wallHost(W).dataset.layout）。 */
+[data-layout="list"] .gband{padding:0 12px}
+.gband .gname{font-size:var(--f13);font-weight:600;color:var(--text)}
+.gband .gcount{font-size:var(--f12);color:var(--text-3);font-variant-numeric:tabular-nums}
+/* 吸顶分组条：半透明光学画布底 + 轻模糊 */
+.gband.pinned{background:var(--glass-canvas);backdrop-filter:blur(8px);box-shadow:0 1px 0 var(--line)}
+/* 卡片去掉 transform 过渡：虚拟滚动复用节点与连续缩放时，避免数百张卡并发启动合成过渡动画；
+   contain:layout style 隔离卡片内部排版，不加 paint 以免裁掉小卡片溢出的 .hover 与焦点外环。 */
+.card{position:absolute;top:0;left:0;cursor:pointer;border-radius:var(--r2);contain:layout style}
+/* 纯圆角极简铺图卡片（12px 同心内圆角 + 克制浮影）；contain:layout style paint 彻底隔离图片加载与占位隐藏 */
+.card .thumb{position:relative;width:100%;border-radius:var(--r2);overflow:hidden;
+  contain:layout style paint;background:var(--panel-2);box-shadow:var(--glass-card-sh);
+  transition:outline-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease)}
+.card:hover .thumb{box-shadow:var(--sh1)}
+/* 缩略图常态 1px 描边（不再是 hover / 选中遮罩）。
+   依据 Eagle app.css：`.thumbnail::after{border:1px solid var(--box-item-border-color)}`
+   —— 描边常驻；暗色 --box-item-border-color = var(--color-white-5) = rgba(248,249,251,.05)，
+   亮色 = var(--color-black-10) = rgba(44,47,50,.1)，也就是我们的 --card-border。
+   用 border 而不是 box-shadow：::after 是 inset:0 的绝对定位覆盖层，四边定位都为 0 时
+   border 只能向内占用内容盒（border-box 仍被 left/right/top/bottom 钉在缩略图边缘），
+   不会把覆盖层挤出 1px；且与 Eagle 原文一一对应，便于后来人核对。
+   同时删掉这里原有的 hover 渐隐与选中渐变遮罩：Eagle 的 hover 不改变图片明暗
+   （只让右上角 .zoom-btn 延迟 250ms 浮现），选中态也不叠任何底色。 */
+.card .thumb::after{content:'';position:absolute;inset:0;z-index:1;pointer-events:none;
+  border:1px solid var(--card-border);
+  /* 描边要跟着缩略图的圆角走：.thumb 是 overflow:hidden + border-radius:var(--r0)，
+     直角的 ::after 四角会被裁掉，圆角处就断线。inherit 取到父级那 4px。 */
+  border-radius:inherit}
+/* 列表视图原来用 content:none 关掉 hover 遮罩；遮罩已删，这里只保留「不叠底色」的原意，
+   描边本身在列表视图同样生效（Eagle 的 .thumbnail::after 不区分网格 / 列表）。 */
+.card.row .thumb::after{background:none}
+/* 缩略图就绪即刻呈现（零淡入延迟），杜绝滚动时“先色卡后慢刷出”的视觉卡顿感 */
+.card .thcv{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+.card .im{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;opacity:0;visibility:hidden}
+.card .im.ready,.card .im.instant{opacity:1;visibility:visible}
+/* 缩放高清升档叠层：旧图全程不透明垫底，新解码的高清图保留 .ready 语义并以 110ms 柔和溶入顶层，零白闪且过渡自然无感 */
+.card .im.upgrade{visibility:visible;opacity:0;transition:opacity 110ms ease-out;pointer-events:none}
+.card .im.upgrade.in{opacity:1}
+/* 选中：内描边 + 轻微压暗，图片不外扩（2026-10-06 改；旧实现是 1px 画布色 + 3px 主色的外环）。
+   为什么弃用外环：`0 0 0 Npx` 画在卡片外面，零间距的图片墙里会被相邻卡片整条盖住 —— 真实
+   窗口实测（DPR 1.25、卡片 45×60、选中相邻两张）四边主题色像素为 左 74 / 上 61 / 右 0 / 下 0，
+   只剩半个 L 形环；那圈 1px 画布色在铺满态还会被读成「卡片之间多了一条缝」。
+   为什么不用 inset box-shadow：`.im` 是 inset:0 的绝对定位层，会把元素自身背景阶段的 inset
+   阴影整块盖住（这正是旧实现失效的原因）。所以描边落在 `::after` 上 —— 它 z-index:1、在图片之上，
+   且 inset:0 + border-box 让 2px 只向内占，不外扩、不被邻居遮挡，任何间距下都完整。
+   压暗用 `::before` 覆盖层（z-index:1，在图片与图集背景之上、在 ::after 描边与 .bl 角标之下）：
+   最小档卡片只有 45px 宽，2px 内描边只占 4%，不压暗看不出选中。rgba(0,0,0,.18) 不随主题变 ——
+   它压的是图片内容，不是承载面。 */
+.card.sel .thumb::after{border:2px solid var(--accent)}
+/* design-lint-allow: 它压的是图片内容（不是承载面），六套主题下都该是同一个压暗量，
+   跟主题变反而错。 */
+.card.sel .thumb::before{content:'';position:absolute;inset:0;z-index:1;pointer-events:none;
+  background:rgba(0,0,0,.18)}
+/* 拖拽中的卡片压淡：拖拽源与被拖批次是同一批，压淡后能看清拖的是几张、也能透出落点高亮。
+   类由 dnd.js 的 dragstart 挂上、dragend 摘掉。 */
+.card.dragging{opacity:.4}
+/* 键盘焦点环：无障碍特性，只在键盘操作时出现。
+   原先是硬编码 #FFFFFF66 —— 白环在 light(#F4F5F7) / lightgray(#E3E4E6) 两套主题下几乎看不见，
+   等于键盘用户在这两套主题里完全没有焦点提示，是真实缺陷。
+   用 --text-2 的理由：
+     · --accent 已被选中态占用（缩略图内 2px 主色描边，见上方 .card.sel .thumb::after），
+       焦点环再用主色，键盘用户就分不清「tab 到了」和「已选中」—— 而这两件事在网格里可以同时发生；
+     · --line-2 对比不足（暗色 #3F434A 对画布 #18191C、亮色 #D2D6DE 对画布 #F3F4F6 都接近同色），
+       换上去等于没修；
+     · --text-2（暗色 #B5B6B8 / 亮色 #686A6D）是前景中性色，六套主题下都与画布反向，
+       且色相上与选中态的主色环区分得开。
+   为什么挂在 :focus-visible 而不是 .card.focus：点击卡片会把 state.focus 指到这张卡（nav.js 的
+   selectOnly / toggleSel 都设 state.focus），鼠标点选同样点亮灰环 —— 选中环原先画在卡片外面，正好
+   把这圈灰环盖住；选中态改成内描边之后它就露出来了（用户报「外围的灰色边框我不需要」）。
+   鼠标点击不移动 DOM 焦点（grid.js 的 click 处理器只改 state），方向键会真的 cel.focus()
+   （main.js:176，keydown 里），Chrome 判为键盘来源 —— 于是灰环只在键盘导航时出现。 */
+.card:focus-visible .thumb{outline:2px solid var(--text-2);outline-offset:2px}
+/* 全局 :focus-visible 的 2px 主色 outline（base.css:22）不适用于卡片：卡片的焦点表达已由上面
+   这条 --text-2 环承担（理由见那段注释），两层环叠在一起就是「双层焦点环」。 */
+.card:focus-visible{outline:none;box-shadow:none}   /* box-shadow 也关：全局的双层焦点环会套在卡片上，和 .card.focus 的 --text-2 环叠成三层 */
+/* 写操作成功后的「刚改过」标记（主网格 Success 态）：卡片外观不因「加标签/改注释」而变，
+   只靠 toast 用户无法在网格内确认。用静态 outline 而不是动画 —— base.css 的
+   prefers-reduced-motion 块会把 animation-duration 压到 .01ms，配 forwards 时这个标记
+   对「减少动态效果」的用户会直接不可见；静态描边 + JS 摘类名在两种偏好下都在。
+   摘类名由 grid.js 的 markCardsDone() 负责（默认 1.2s）。 */
+/* 第十五轮（P2 遗留）：外扩环改内描边。和选中态同一个病 —— `0 0 0 Npx` / outline-offset:3px
+   画在卡片外面，零间距的图片墙里会被相邻卡片盖住（决策 59 的像素实测：右、下两边为 0），
+   只有非铺满态才看得出完整一圈。改成负偏移后描边画在卡片自己的盒子内，谁盖不住。
+   为什么是虚线而不是实线：选中态已经在缩略图内圈画了 2px 实线主色（.card.sel .thumb::after），
+   两者同时出现时（刚写完又正好选中）实线叠实线就分不清「选中的」和「刚改过的」。
+   为什么挂在 .card 上而不是 .thumb：卡片在列表视图（.card.row）里缩略图不贴边，
+   挂在卡片上两种布局都成立；outline 画在自身内容之上，压得住缩略图边缘。 */
+.card.done{outline:2px dashed var(--accent);outline-offset:-2px}
+/* 占位块外观：卡片与检查器共用。检查器预览里的 .ph（inspector.js:176）不在 .card 内，
+   原先只写 .card .ph 后代选择器，它一点样式都拿不到（P2-88）。定位只留给卡片那条 ——
+   检查器自己内联了 position:absolute;inset:0 与 background，不走这里。
+   卡片内的既有外观不受影响：.card.row 的那几条（:176-179）特异性更高，仍然赢。 */
+/* design-lint-allow: .ph 占位块压在任意缩略图上，白字与遮罩渐变与主题无关 */
+.ph{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--s-half);color:#fff;
+  overflow:hidden;background:linear-gradient(155deg,rgba(255,255,255,.10),rgba(0,0,0,.22)),var(--ph-tint)}
+.card .ph{position:absolute;inset:0}
+.ph .phext{font-size:var(--f16);font-weight:700;letter-spacing:.06em;
+  text-shadow:0 1px 4px #0008;text-transform:uppercase}
+.ph svg{opacity:.75}
+.ph .phname{font-size:var(--f11);color:#ffffffcc;max-width:86%;text-align:center;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* design-lint-allow: mask alpha 梯度，#000 仅取不透明度通道 */
+.card .tprev{position:absolute;inset:0;margin:0;padding:var(--s2) var(--s-inset);background:var(--tprev-bg);color:var(--tprev-text);
+  font:var(--f11)/1.55 var(--font-mono);white-space:pre-wrap;word-break:break-word;
+  overflow:hidden;-webkit-mask-image:linear-gradient(#000 72%,transparent 100%);
+  mask-image:linear-gradient(#000 72%,transparent 100%)}
+/* design-lint-allow: 徽标压在任意缩略图上，左右内距 5px 与 Eagle .type-label 的 padding:0 5px 同值 */
+/* 去掉每个微徽标的 backdrop-filter：百卡同屏时会产生数百个独立模糊合成通道 */
+.card .b-ext,.card .b-dur,.card .b-del,.card .b-miss{position:absolute;z-index:2;font-size:var(--f10);line-height:1.5;padding:0 5px;
+  border-radius:var(--r0);background:var(--overlay);color:var(--on-overlay);pointer-events:none}
+/* 扩展名徽标：Eagle `.type-label{color:var(--color-white-80);font-size:10px;font-weight:bold;padding:0 2px;
+   height:18px;border-radius:4px;background-color:var(--color-black-50);border:1px solid var(--color-black-20)}`
+   —— 比我们原来的多一个 bold 和 1px 描边，左右内边距是 2px 不是 5px。
+   位置 5px → 6px（--s-half）：Eagle 的 5px 是配合它自己的 5px 圆角，本项目卡片圆角是 --r2(8px)、
+   角标圆角 --r0(4px)，四角应当等距。原先左上角是 5px，而右下 .b-dur、左下 .bl、右上 .hover
+   都是 6px —— 同一张卡片的四个角用了两个距离，肉眼能看出左上角标「往外偏了 1px」。 */
+.card .b-ext{top:var(--s-half);left:var(--s-half);height:18px;line-height:16px;padding:0 var(--s0);font-weight:700;
+  border:1px solid var(--card-border);text-transform:uppercase}
+.card .b-dur{bottom:var(--s-half);right:var(--s-half);font-variant-numeric:tabular-nums}
+.card .bl{position:absolute;left:var(--s-half);bottom:var(--s-half);z-index:2;display:flex;gap:var(--s1);align-items:center}
+/* 徽标底色走 --badge-*（tokens.css）：原先硬编码 #B33A32D9 / #B7791FD9 是「第三个数」——
+   既不属于暗色档也不属于亮色档，六套主题共用一份，改主题时不会跟着变。 */
+.card .b-del{position:static;background:var(--badge-danger-bg);color:var(--on-badge)}
+/* 原文件不在磁盘上：和「回收站」并排显示，但用琥珀色区分 */
+.card .b-miss{position:static;background:var(--badge-warn-bg);color:var(--on-badge)}
+.card .selmark{width:18px;height:18px;border-radius:50%;background:var(--accent);color:var(--on-accent);
+  display:none;align-items:center;justify-content:center;font-size:var(--f11);box-shadow:var(--sh1)}
+/* 小卡片（.mini：宽 <58 或缩略图高 <30，见 grid.js placeCard）上 18px 角标会盖掉 40% 宽度，
+   降到 14px —— 图片墙最小档卡片只有 45×60。 */
+.card.mini .selmark{width:14px;height:14px;font-size:var(--f10)}
+/* 按钮组挂在卡片上（grid.js 的卡片模板把它放在 .thumb 之外），不在缩略图里：
+   .thumb 的 overflow:hidden 是给图片圆角用的，缩略图小于 58×30 时会把整组按钮裁掉 ——
+   对齐流的行高下限是 targetH*0.6（zoom=80 → 37.4px），最窄的条目实测 31px 宽，
+   113/120 张卡片的预览按钮整块消失（2026-10-06）。网格族卡片无内距、缩略图贴顶同宽，
+   挂到卡片上坐标与挂在 .thumb 里完全一致；放不下时溢出压在邻居上，而不是被裁。 */
+/* 悬浮液态玻璃微胶囊按钮组（保留 .card 直接子元素结构与 .mini 20px/2px 契约）
+   仅在悬停/聚焦卡片上启用 backdrop-filter，避免未悬停的数百张卡片白白创建离屏模糊渲染通道 */
+.card .hover{position:absolute;top:var(--s2);right:var(--s2);z-index:3;display:flex;gap:var(--s1);
+  padding:var(--s0);border-radius:var(--r-pill);background:var(--glass-card-pill);
+  box-shadow:var(--glass-pill-sh);pointer-events:none;
+  opacity:0;transform:translateY(-2px);
+  transition:opacity var(--dur-fast) var(--ease) 60ms,transform var(--dur-fast) var(--ease) 60ms}
+.card:hover .hover,.card:focus-within .hover{opacity:1;transform:translateY(0);pointer-events:auto;
+  backdrop-filter:blur(8px) saturate(185%)}
+.card .hbtn{width:24px;height:24px;padding:0;justify-content:center;display:inline-flex;align-items:center;
+  background:transparent;border:0;border-radius:var(--r-pill);color:var(--glass-card-ink);cursor:pointer;
+  transition:background var(--dur-fast) var(--ease),color var(--dur-fast) var(--ease)}
+.card .hbtn:hover{background:var(--accent);color:var(--on-accent)}
+.card.mini .hbtn{width:20px;height:20px}
+.card.mini .hover{gap:var(--s0);top:var(--s0);right:var(--s0);padding:var(--s0)}
+/* 卡片文字层次对齐 Eagle（app.css .box-list .box .name、.metas,.prop）：
+   文件名是主文字色（--color-text-primary），不是另外调的一个弱化色；行高 15px、与缩略图间距 7px。
+   元信息行 11px、行高 13px，比原来 12px/18px 更轻，让文件名当主角。
+   这里的每个数都是 grid.js metaHeight() 的高度预算项：图名 = 7 + 行数×15（Eagle 的 .name 是
+   max-height:30px = 2 × 15px 行高，本文件按 1/2/3 行配置），元信息行 = 1 行 20px / 2 行 33px
+   （上内距 5 + 行高 13×行数 + 下内距 2）。卡片高度 = 缩略图 + 这个预算，所以改任何一个数
+   都要同步 constants.js 的 META_PAD_H / NAME_LINE_H / SUB_H / SUB_LINE_H。
+   图名行数与显示哪些信息项都是用户配置（布局面板改、存 eagleProbe.prefs.v1）。 */
+.card .meta{padding:0 2px;text-align:center;contain:layout style}
+/* design-lint-allow: 7px 是 grid.js metaHeight() 的 META_PAD_H，改这里要同步 constants.js */
+.card .nm{font-size:var(--f13);line-height:15px;margin-top:7px;color:var(--text);overflow-wrap:break-word;
+  /* 默认 2 行；用户选的 1/2/3 由 grid.js 写在行内 style 上（内联覆盖这里） */
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.card .nm input.nminp{width:100%;padding:var(--s0) var(--s1);font:inherit;text-align:center;color:var(--text);
+  background:var(--panel-2);border:1px solid var(--accent);border-radius:var(--r1);outline:0}
+/* 只淡入、不淡出（2026-10-06）：#hprev 里只有一个常驻 <img>，收起时 hideHoverPreview 只摘 .on、
+   不动 img.src，所以只要留着 opacity 过渡，上一张卡片的位图就会跟着淡出继续画 —— 实测鼠标从 A 移到 B
+   之后 t=0..115ms 面板 opacity 还是 1.000→0.016 而 img.src 仍是 A。收起改成瞬时（这里不再有过渡），
+   淡入改成只在 .on 上加一次动画，于是任何时刻都不会露出上一张。 */
+#hprev{position:fixed;z-index:70;left:0;top:0;padding:var(--s-half);background:var(--panel-2);border:1px solid var(--line-2);
+  border-radius:var(--r2);box-shadow:var(--sh2);pointer-events:none;opacity:0}
+/* 淡入的时长与缓动收口到 token（2026-10-15 W3，原为写死的 120ms）：只是把刻度交给 --dur-fast，
+   不推翻上面「只淡入不淡出」的决定 —— 收起仍然瞬时，仍然不碰 img.src。 */
+#hprev.on{opacity:1;animation:hprevin var(--dur-fast) var(--ease)}
+@keyframes hprevin{from{opacity:0}}
+#hprev img{display:block;border-radius:var(--r1);object-fit:cover;background:var(--panel-3)}
+/* 元信息行按 Eagle 的 .metas 定高：上内距 5px、下内距 2px，行高 13px。
+   1 行 20px、最多 2 行 33px —— 信息项多时换行，超出上限裁掉。上限必须固定：卡片高度由
+   grid.js metaHeight() 按配置算，同一行所有卡片共用一个行高，不能按每张卡实际渲染出的项数变。
+   项与项之间的 6px 是行内 gap，不随间距滑杆变。 */
+/* design-lint-allow: 5px + 13px + 2px = 20px / 33px 与 grid.js 的 SUB_H / SUB_LINE_H 绑定 */
+.card .sub{font-size:var(--f11);color:var(--text-3);padding:5px 0 2px;max-height:33px;line-height:13px;
+  font-variant-numeric:tabular-nums;display:flex;gap:6px;justify-content:center;align-items:center;flex-wrap:wrap;overflow:hidden}
+.card .sub .st{color:var(--warn)}
+/* 主色色块：8px 圆点 + 1px 内描边（与 .thumb::after 同一条 --card-border）。
+   行内 gap 6px 已经给了它与相邻信息项的距离，这里不再加外边距。 */
+.card .sub .it-color{width:8px;height:8px;border-radius:var(--r-pill);flex:none;
+  box-shadow:inset 0 0 0 1px var(--card-border)}
+/* 无值的占位破折号：列必须常驻渲染才能和列头逐列对齐（P5），所以空值不能什么都不画，
+   否则整列看着像没加载出来。占位符走弱色，不跟着评分的警示色。 */
+.card .sub .none{color:var(--text-3);font-style:normal}
+/* 铺满态（#grid.wall，由 grid.js isWall() 判定）：间距收到 0、信息项全关时，卡片的 8px 圆角
+   与缩略图的 1px 常驻描边会变成铺满屏幕的网格线，整片关掉 —— 这两样是图片墙唯一还挡在
+   图片之间的东西。只在网格族生效：列表布局的行本来就是全宽的，没有铺满这回事。 */
+.wall .card,.wall .card .thumb{border-radius:0;box-shadow:none;transition:none}
+/* 选中卡除外：铺满态关掉的是常态 1px 描边，选中态那圈 2px 主题色要留着（:not(.sel) 同时
+   保证这条选择器的权重（4 个类）仍然压得住 .card.sel 的规则（3 个类））。 */
+.wall .card:not(.sel) .thumb::after{display:none}
+/* 列表布局：整体改成一行（16px 上下内距 + 90px 缩略图 = 122px，与 constants.js LIST_H 对齐） */
+.card.row{display:grid;grid-template-columns:var(--lc-thumb) minmax(0,1fr) auto;align-items:center;gap:var(--s4);
+  width:100%;padding:var(--s4) var(--s3);border-radius:var(--r2);
+  transition:background var(--dur-fast) var(--ease)}
+.card.row:hover{background:var(--bg-hover)}
+.card.row .thumb{width:var(--lc-thumb);height:var(--lc-thumb)!important;border-radius:var(--r1)}
+.card.row .meta{display:flex;align-items:baseline;gap:var(--s3);text-align:left;padding:0;min-width:0}
+.card.row .nm{-webkit-line-clamp:1;flex:1;min-width:0;margin-top:0}  /* 列表行按基线对齐：保持单行，不要网格那份 7px 上间距，也不要网格的 2 行截断 */
+/* 右侧信息组：尺寸/体积/类型/按钮并成一列，间距统一，元数据不再散落在行中间 */
+.card.row .rowend{display:flex;align-items:center;gap:var(--s4);flex:none}
+.card.row .sub{margin:0;flex:none;padding:0;height:auto;max-height:none;line-height:inherit;overflow:visible}  /* 列表的元信息在 .rowend 里，不套网格那份定高与裁剪 */
+/* 列表元信息按列对齐：星级/尺寸/体积/时长/类型定宽，各行数据才落在同一条竖线上。
+   五列一律常驻（没有值也占位，见 grid.js 的列表卡片构建）—— 条件渲染会让整行数据
+   左右平移，列头也就无从对齐。 */
+.card.row .sub .st{display:inline-block;width:var(--lc-st);flex:none;text-align:left}
+.card.row .sub .dims{display:inline-block;width:var(--lc-dims);flex:none;text-align:right}
+.card.row .sub .sz{display:inline-block;width:var(--lc-sz);flex:none;text-align:right}
+/* 按钮组也定宽：列头要用同样宽度的空位补上，否则列头第三列比卡片窄一组按钮，
+   整排列名会相对卡片列左移。 */
+.card.row .hover{position:static;opacity:0;margin-inline-start:0;width:var(--lc-act);
+  padding:0;background:transparent;box-shadow:none;backdrop-filter:none;transform:none;pointer-events:none}
+.card.row:hover .hover,.card.row:focus-within .hover{opacity:1;pointer-events:auto;backdrop-filter:none}
+.card.row .b-ext,.card.row .b-dur,.card.row .bl,.card.row .tprev{display:none}
+/* 列表布局的选中态与网格不是一套：Eagle 在列表下取消缩略图的选中环，改成整行叠 10% 主色底 ——
+   `.box-container.list-layout .box-list .box.selected::after{background-color:var(--color-primary-10)}`
+   配 `.box.selected .thumbnail{box-shadow:none !important}`。
+   理由是列表行只有 122px 高、上下还紧邻别的行，3px 外环会和邻行挤在一起；而整行底色
+   在这么窄的行里信息量更大，也更符合「选中一整行」的语义。hover 底色（--panel）在
+   选中行上要换成主色加深一档，否则 hover 会把选中底色顶掉、看起来像取消选中。 */
+.card.row.sel{background:var(--accent-10)}
+.card.row.sel:hover{background:var(--accent-15)}
+.card.row.sel .thumb{box-shadow:none}
+/* 列表布局选中语义在整行底色，取消网格那套 2px 蓝框 + 18% 压暗叠层，避免双重选中脏感 */
+.card.row.sel .thumb::after{border:1px solid var(--card-border)}
+.card.row.sel .thumb::before{display:none}
+/* 选中行的元信息跟着提亮到正文色 —— Eagle `.box.selected .metas,.box.selected .prop{color:var(--color-text-primary)}`。
+   列表行只有 11px 的弱化文字，选中后不提亮就会浮在 10% 主色底上显得更灰。 */
+.card.row.sel .sub,.card.row.sel .extcell{color:var(--text)}
+.card.row .ph{gap:0}
+.card.row .ph svg{display:none}
+.card.row .phname{display:none}
+.card.row .phext{font-size:var(--f11);font-weight:700}
+.card.row .extcell{color:var(--text-3);font-size:var(--f11);text-transform:uppercase;width:var(--lc-ext);text-align:right}
+
+/* 列头不再带 .card 类（P2-12：.card.row:hover 会给它铺一层 --panel 行底色，鼠标扫过列头
+   就像选中了一行，是幽灵选中的根因之一），所以原先从 .card / .card.row 继承来的布局属性
+   在这里等价补回。列宽全部取自上面那一处 --lc-* 单点定义，不写第二份数字。
+   top:0 必须显式写：sticky 的粘附位置原先来自 .card 的 top:0。 */
+#listHead{display:grid;grid-template-columns:var(--lc-thumb) minmax(0,1fr) auto;align-items:center;
+  gap:var(--s4);border-radius:0;top:calc(var(--s4) * -1)}
+#listHead .thumb{width:var(--lc-thumb)}
+#listHead .meta{display:flex;align-items:baseline;gap:var(--s3);text-align:left;padding:0;min-width:0}
+#listHead .rowend{display:flex;align-items:center;gap:var(--s4);flex:none}
+#listHead .sub{display:flex;gap:6px;justify-content:center;align-items:center;flex-wrap:wrap;
+  margin:0;flex:none;padding:0;height:auto;line-height:inherit;font-variant-numeric:tabular-nums}
+/* 只补宽度，display 交给下面那条 #listHead .st/.dims/.sz 的 inline-flex —— 别在这里写
+   display:inline-block，那会把列头已有的对齐规则压掉。 */
+#listHead .sub .st{width:var(--lc-st);flex:none;text-align:left}
+#listHead .sub .dims{width:var(--lc-dims);flex:none;text-align:right}
+#listHead .sub .sz{width:var(--lc-sz);flex:none;text-align:right}
+#listHead .extcell{width:var(--lc-ext);text-transform:uppercase}
+/* 列头第三列的空按钮位：卡片行靠 .card.row .hover 的 --lc-act 定宽补位，列头必须同样宽，
+   否则列名会相对卡片列左移一组按钮。 */
+#listHead .hover{position:static;width:var(--lc-act)}
+/* 列表布局的列头（对应 Eagle 的 #list-layout-header：sticky、28px 高、12px 弱化色、
+   上下 1px 分隔线、半透明底 + 背景模糊）。三列 grid 与 .rowend 的内部列宽与卡片行同源
+   （上面刚补的那组），所以逐列对齐；这里只覆盖「卡片」语义带来的部分：
+   绝对定位改成粘附、去掉内边距。 */
+#listHead{position:sticky;top:calc(var(--s4) * -1);z-index:6;height:32px;
+  margin:calc(var(--s4) * -1) calc(var(--s4) * -1) var(--s2);
+  padding:0 calc(var(--s4) + var(--s3));cursor:default;
+  font-size:var(--f12);color:var(--text-3);border-bottom:1px solid var(--line);
+  background:var(--glass-pop);backdrop-filter:blur(20px)}
+/* 第一列是缩略图，列头留空 —— 但这个空位必须留在网格里：用 display:none 会让后续子项整体
+   前移一格（实测 .meta 落到 90px 的第一列上），列头就与卡片列错位了。高度归零，只占列宽。 */
+#listHead .thumb{height:0!important}
+/* hidden 属性必须能压过 .card.row 的 display:grid（作者样式的类选择器优先级高于 UA 的
+   [hidden]{display:none}），否则网格布局下列头照旧渲染 —— 实测 hidden=true 时高度仍是 28px。 */
+#listHead[hidden]{display:none}
+#listHead .sub,#listHead .extcell,#listHead .st,#listHead .dims,#listHead .sz{font-size:var(--f12)}
+#listHead .st{color:inherit}            /* 卡片的评分星号是警示色，列名不该跟着变色 */
+#listHead .hname{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#listHead .st,#listHead .dims,#listHead .sz,#listHead .extcell{display:inline-flex;align-items:center;gap:var(--s0)}
+#listHead .st{justify-content:flex-start}                              /* 列名与卡片数据同向：评分左、其余右 */
+#listHead .dims,#listHead .sz,#listHead .extcell{justify-content:flex-end}
+/* 列表列开关（布局面板的「列表列」）：被关掉的列由 grid.js 的 applyListCols() 写成
+   各墙宿主（#grid / #ppdWall）与 #listHead 上的 data-lc（空格分隔的 key 串），这里逐列隐藏。
+   卡片行侧不带 #grid 前缀：人物页照片墙的卡片行是同一套 .card.row，宿主却不同。
+   用属性选择器而不是 JS 逐格改 style：卡片行会被反复重建，样式必须自动跟上；
+   ~= 匹配空格分隔的词。列头与卡片行共用 .st/.dims/.sz 三个类名，两个 .extcell 靠
+   ec-dur / ec-ext 区分（列头侧是 [data-col]）。display:none 直接从布局里摘掉，
+   不会留下 flex 的 gap 空位；列宽仍由 --lc-* 单点定义给出，其余列不会因此移位。 */
+[data-lc~="name"] .card.row .nm, #listHead[data-lc~="name"] .hname{display:none}
+[data-lc~="star"] .card.row .st, #listHead[data-lc~="star"] .st{display:none}
+[data-lc~="dims"] .card.row .dims, #listHead[data-lc~="dims"] .dims{display:none}
+[data-lc~="size"] .card.row .sz, #listHead[data-lc~="size"] .sz{display:none}
+[data-lc~="dur"] .card.row .ec-dur, #listHead[data-lc~="dur"] [data-col="dur"]{display:none}
+[data-lc~="ext"] .card.row .ec-ext, #listHead[data-lc~="ext"] [data-col="ext"]{display:none}
+#listHead .on{color:var(--text-2)}                                     /* 当前排序列提亮一档，同 Eagle 的 .prop.active */
+/* 排序图标只在当前排序列出现，其余列头的 .hicon 是空的 —— 空元素照样吃 gap:3px，
+   右对齐的那几列文字就整体左移 3px（实测 dims/sz/dur/ext 全部偏 3px）。
+   空的时候直接不参与布局，gap 自然不生效。 */
+#listHead .hicon{display:inline-flex;align-items:center}
+#listHead .hicon:empty{display:none}
+#listHead .hicon svg{width:12px;height:12px}
+/* 列头可点排序（grid.js 的 wireListHeadSort），指针要跟着变成可点的样子。
+   hover 只提亮到 --text-2，与 .on 同色 —— 当前列靠排序箭头区分，不靠颜色，
+   所以不必为了拉开层级而发明 Eagle 没有的第三种灰度。 */
+#listHead [data-col]{cursor:pointer;transition:color var(--dur) var(--ease)}
+#listHead [data-col]:hover{color:var(--text-2)}                           /* ICON.sortAsc/sortDesc 是 18px 规格，列头里缩到 12px */
+/* design-lint-allow: 空态的大留白是刻意的，64px 远超布局刻度 */
+.empty{grid-column:1/-1;text-align:center;color:var(--text-3);padding:64px var(--s4)}
+.empty b{display:block;color:var(--text-2);font-size:var(--f16);margin-bottom:var(--s2);font-weight:600;text-wrap:balance}
+/* 空状态：大号弱化图标 + 主文案 + 副文案（图标只做气氛，不抢主文案） */
+.empty .eico{width:48px;height:48px;margin:0 auto var(--s3);color:var(--text-3);opacity:.45}
+.empty .eico svg{width:48px;height:48px;stroke-width:1.1}
+.empty .esub{display:block;font-size:var(--f13);color:var(--text-3);margin-bottom:var(--s3);line-height:1.6}
+#skel{display:none;gap:var(--s3);grid-template-columns:repeat(auto-fill,minmax(180px,1fr))}
+#skel.show{display:grid}
+/* 骨架屏与真实缩略图同为 --r2：加载完成时圆角平滑衔接 */
+.skel{border-radius:var(--r2);aspect-ratio:1/1.24;
+  background:linear-gradient(90deg,var(--skel-a),var(--skel-b),var(--skel-a));background-size:200% 100%;
+  animation:sh 1.2s linear infinite}
+@keyframes sh{to{background-position:-200% 0}}
+#sentinel{height:56px;display:flex;align-items:center;justify-content:center;color:var(--text-3);
+  font-size:var(--f12);width:100%}
+
