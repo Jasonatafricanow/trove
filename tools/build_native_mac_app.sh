@@ -241,13 +241,24 @@ compile_swift_target() {
       set -- -O -whole-module-optimization -num-threads "$_jobs" "$_extra_flag" -ltrove_ffi "$@"
     fi
   else
+    _fe_help="$(swiftc -frontend -help-hidden 2>&1 || true)"
+    if printf '%s\n' "$_fe_help" | grep -Fq -- "-sil-inline-caller-benefit-reduction-factor"; then
+      set -- -Xfrontend -sil-inline-caller-benefit-reduction-factor -Xfrontend 4 "$@"
+    fi
+    if printf '%s\n' "$_fe_help" | grep -Fq -- "-internalize-at-link"; then
+      set -- -Xfrontend -internalize-at-link "$@"
+    fi
+    if printf '%s\n' "$_fe_help" | grep -Fq -- "-conditional-runtime-records"; then
+      set -- -Xfrontend -conditional-runtime-records "$@"
+    fi
+    if printf '%s\n' "$_fe_help" | grep -Fq -- "-mergeable-traps"; then
+      set -- -Xfrontend -mergeable-traps "$@"
+    fi
     set -- \
       -Osize -whole-module-optimization \
       -Xllvm -enable-machine-outliner=always -Xllvm -machine-outliner-reruns=2 \
       -Xllvm -enable-linkonceodr-outlining -Xllvm -enable-merge-functions \
       -Xllvm -mergefunc-use-aliases -Xllvm -aarch64-enable-global-merge \
-      -Xfrontend -mergeable-traps -Xfrontend -conditional-runtime-records \
-      -Xfrontend -internalize-at-link -Xfrontend -sil-inline-caller-benefit-reduction-factor -Xfrontend 4 \
       -Xlinker -dead_strip -Xlinker -dead_strip_dylibs -Xlinker -S -Xlinker -hidden-ltrove_ffi \
       "$@"
   fi
