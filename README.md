@@ -62,9 +62,9 @@ Live Metal and GLSL shaders, cinema video playback with audio waveforms, and 5-m
       <strong>3D, PBR & HDRI Stage.</strong> Inspect meshes, 5-map PBR sets, and HDRI environments without launching a separate 3D suite.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/media/showcase-moodboard.jpg" alt="Moodboard and Floating Reference Canvas" width="100%" />
+      <img src="docs/media/showcase-design-tokens.jpg" alt="Design Tokens, OKLCH Palettes, and WCAG Contrast Matrix" width="100%" />
       <br />
-      <strong>Moodboard & Floating Reference.</strong> Compose visual boards inside your library, or pin a borderless reference window above any app with <code>⌥⌘P</code>.
+      <strong>Design Tokens & OKLCH Palettes.</strong> Inspect swatches, copy CSS or SwiftUI code in one click, check WCAG contrast, or pin a floating reference board with <code>⌥⌘P</code>.
     </td>
   </tr>
   <tr>

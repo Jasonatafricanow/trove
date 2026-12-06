@@ -61,9 +61,9 @@ Metal 与 GLSL 实时着色器、带声波条带的电影级视频审片、以�
       <strong>3D、PBR 与 HDRI 舞台。</strong>无需打开重型三维软件，直接旋转模型、切换五贴图 PBR 通道与预览 HDRI 环境光。
     </td>
     <td width="50%" valign="top">
-      <img src="docs/media/showcase-moodboard.jpg" alt="情绪板与悬浮参考板" width="100%" />
+      <img src="docs/media/showcase-design-tokens.jpg" alt="设计令牌、OKLCH 色板与 WCAG 对比度矩阵" width="100%" />
       <br />
-      <strong>情绪板与悬浮参考。</strong>在素材库内直接拼贴视觉情绪板，或按 <code>⌥⌘P</code> 唤出无边框置顶参考窗口。
+      <strong>设计令牌与 OKLCH 色板。</strong>一键复制 CSS 或 SwiftUI 色值、即时校验 WCAG 对比度，也可按 <code>⌥⌘P</code> 唤出无边框置顶参考板。
     </td>
   </tr>
   <tr>
