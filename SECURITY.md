@@ -1,29 +1,24 @@
-# Security Policy / 安全策略
+# Security Policy
 
-## Supported Versions / 支持版本
+## Supported Versions
 
 | Version | Supported |
 | --- | --- |
-| `0.9.x` | :white_check_mark: |
-| `< 0.9.0` | :x: |
+| `0.9.x` | Yes |
+| `< 0.9.0` | No |
 
-## Reporting a Vulnerability / 报告安全漏洞
+## Reporting a Vulnerability
 
-If you discover a security vulnerability in Trove (such as path traversal, zip-slip / symlink escape, Privacy Vault isolation bypass, loopback HTTP/MCP authorization bypass, or unsafe disk deletion), please **do not open a public GitHub issue**.
+If you find a security issue in Trove — including path traversal, archive zip-slip or symlink escape, Privacy Vault isolation bypass, loopback HTTP or MCP authorization bypass, or unsafe file deletion — do not open a public issue.
 
-Instead, please report it privately using **GitHub Security Advisories**:
+Report it privately through GitHub Security Advisories:
 
 - https://github.com/RAINAZE/trove/security/advisories/new
 
-Please include:
-1. Affected component (`TroveMac`, `trove-rs`, `trove-mcp`, `trove-server`, or `extension`).
-2. Steps to reproduce or a minimal proof of concept.
-3. Expected vs. actual impact.
+Include the affected component — `TroveMac`, `trove-rs`, `trove-mcp`, `trove-server`, or `extension` — along with minimal reproduction steps and expected versus actual impact. Maintainers acknowledge reports within 72 hours and coordinate a fix before public disclosure.
 
-We aim to acknowledge reports within 72 hours and coordinate a fix before public disclosure.
+## Security Boundaries
 
-## Trove Security Architecture Highlights / 安全边界说明
-
-- **Loopback-Only Local Services**: Embedded capture HTTP (`127.0.0.1:8770..=8779`), `trove-server`, and `trove-mcp --http` bind exclusively to `127.0.0.1` by default, enforce strict `Host` allowlists and `Origin`/`Sec-Fetch-Site` checks, emit zero CORS headers, and support constant-time `X-Trove-Token` / read-only `--review-token` authentication.
-- **Privacy Vault & `NO_MCP` Isolation**: Locked private folders fail closed across Quick Jump (`Cmd+K`), `trove://` deep links, similarity/duplicate search, browser extension capture endpoints, and MCP tools.
-- **Data Integrity & Path Confinement**: All library writes enforce canonicalized (`realpath` + NFC/NFD) boundary checks, fail-closed `.trovepack`/`.eaglepack` archive validation, and fail-closed `FileManager.default.trashItem` for In-Place deletion (never falling back to `unlink`).
+- **Loopback-only services.** Embedded capture HTTP (`127.0.0.1:8770..=8779`), `trove-server`, and `trove-mcp --http` bind to `127.0.0.1` by default. They enforce strict `Host` allowlists, check `Origin` and `Sec-Fetch-Site`, emit no CORS headers, and support constant-time `X-Trove-Token` and read-only `--review-token` authentication.
+- **Privacy Vault and `NO_MCP` isolation.** Locked private folders and `NO_MCP` items fail closed across search, Quick Jump, `trove://` links, similarity and duplicate scans, browser capture endpoints, and MCP tools.
+- **Path confinement and safe deletion.** Library writes validate canonicalized paths (`realpath` with NFC/NFD normalization), reject archive escapes fail-closed, and delete In-Place files only through `FileManager.default.trashItem` — never falling back to `unlink`.

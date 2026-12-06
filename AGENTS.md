@@ -49,7 +49,7 @@
 # 1. 日常秒级静态门禁（任何改动必跑，~1s）
 ./tools/gate.sh fast
 
-# 2. 按改动面分级门禁（默认 --suite core 30 项 + --fast-verify，约 1 分钟闭环）
+# 2. 按改动面分级门禁（默认 --suite core 30 项 + --fast-verify，约 1 分钟完成）
 ./tools/gate.sh swift [--suite core|fast|assets|all|<name>] [--with-app] [--with-day0]
 ./tools/gate.sh rust  [--suite core|fast|assets|all|<name>] [--with-app]
 
