@@ -304,7 +304,7 @@ func runScale500kStressProbe(itemCount: Int = 500_000, outPath: String?) -> Int3
     let cardMetaSlabP99Ms = verifyPercentile(cardMetaTimes, 0.99)
 
     // --- 5. MediaDecodePipeline Bind + O(Δ) < 1.0 ms rebindDelta ---
-    guard let dev = MTLCreateSystemDefaultDevice(),
+    guard let dev = TroveMetalCapabilities.sharedDevice,
           let renderer = MetalWallRenderer(device: dev)
     else {
         return emitAndExit(report: ["passed": false, "error": "Metal device unavailable"], passed: false)
@@ -437,16 +437,20 @@ func runScale500kStressProbe(itemCount: Int = 500_000, outPath: String?) -> Int3
 
     // --- 7. Paged L0/L1/L2 GPU Memory Budget Governance & 120Hz Offscreen Metal Render ---
     let l0Store = pipeline.l0Store
-    let l0BlockSize = l0Store?.astcBlockSize ?? 0
+    let l0IsBC7 = l0Store?.isBC7Backend ?? false
+    let l0BlockSize = l0Store?.blockSize ?? 0
     let l0CellPx = l0Store?.cellPx ?? 0
+    let l0TileBytes = l0Store?.tileBytes ?? 0
     let l0MaxSlices = l0Store?.maxGpuSlices ?? 0
     let l0GpuBytes = l0Store?.gpuBytes ?? 0
     let l1GpuBytes = pipeline.l1Pool.gpuBytes
     let l2HeapBytes = pipeline.l2Heaps.reduce(0) { $0 + $1.size }
     let totalGpuMb = Double(l0GpuBytes + l1GpuBytes + l2HeapBytes) / (1024.0 * 1024.0)
-    let l0MaxBudgetMb = Double(l0MaxSlices * 256 * 5440) / (1024.0 * 1024.0)
-    let memoryBudgetOk = (l0BlockSize == 8)
-        && (l0CellPx == 128)
+    let l0MaxBudgetMb = Double(l0MaxSlices * 256 * l0TileBytes) / (1024.0 * 1024.0)
+    let l0BackendGeometryOk: Bool = l0IsBC7
+        ? (l0BlockSize == 4 && l0CellPx == 64 && l0TileBytes == 5440)
+        : (l0BlockSize == 8 && l0CellPx == 128 && l0TileBytes == 5440)
+    let memoryBudgetOk = l0BackendGeometryOk
         && (l0MaxBudgetMb <= 512.0)
         && (l2HeapBytes <= pipeline.l2HeapSegmentBytes * pipeline.maxL2HeapSegments)
 
@@ -621,8 +625,10 @@ func runScale500kStressProbe(itemCount: Int = 500_000, outPath: String?) -> Int3
             "rrf_p99_ms": vecRrfP99Ms,
         ],
         "gpu_memory_governance": [
+            "l0_backend": l0IsBC7 ? "bc7" : "astc",
             "l0_astc_block_size": l0BlockSize,
             "l0_cell_px": l0CellPx,
+            "l0_tile_bytes": l0TileBytes,
             "l0_max_gpu_slices": l0MaxSlices,
             "l0_max_budget_mb": (l0MaxBudgetMb * 100.0).rounded() / 100.0,
             "l0_gpu_mb": ((Double(l0GpuBytes) / (1024.0 * 1024.0)) * 100.0).rounded() / 100.0,

@@ -12,9 +12,12 @@ use trove_core::phash::{
 };
 use trove_write::actions::list_actions;
 
+use crate::contact_sheet::{DEFAULT_CELL_SIZE, MAX_CELL_SIZE, MIN_CELL_SIZE};
 use crate::privacy::is_mcp_restricted_action;
 use crate::thumb::{DEFAULT_THUMB_MAX_PX, MAX_THUMB_PX};
-use crate::{DEFAULT_COLOR_SIMILAR_DIST, DEFAULT_SEMANTIC_LIMIT, MAX_LIMIT, MAX_SEMANTIC_LIMIT};
+use crate::{
+    Toolset, DEFAULT_COLOR_SIMILAR_DIST, DEFAULT_SEMANTIC_LIMIT, MAX_LIMIT, MAX_SEMANTIC_LIMIT,
+};
 
 fn p_obj(ty: Option<&str>, desc: &str) -> Map<String, Value> {
     let mut m = Map::new();
@@ -259,9 +262,89 @@ fn action_schema(a: &Value) -> Value {
 }
 
 pub fn build_tools(allow_write: bool) -> Vec<Value> {
+    build_tools_for_toolset(allow_write, Toolset::Full)
+}
+
+fn tool_in_toolset(name: &str, toolset: Toolset) -> bool {
+    match toolset {
+        Toolset::Full => true,
+        Toolset::Core => matches!(
+            name,
+            "list_libraries"
+                | "switch_library"
+                | "library_info"
+                | "search_items"
+                | "semantic_search"
+                | "item_get"
+                | "item_thumbnail"
+                | "item_contact_sheet"
+                | "item_reveal_in_gui"
+                | "list_folders"
+                | "list_tags"
+                | "item_update"
+                | "export_to_root"
+                | "import_from_root"
+                | "collect_url"
+        ),
+        Toolset::Curate => {
+            tool_in_toolset(name, Toolset::Core)
+                || matches!(
+                    name,
+                    "stats"
+                        | "library_health_check"
+                        | "ocr_search"
+                        | "text_search"
+                        | "color_similar"
+                        | "people_list"
+                        | "workflow_query"
+                        | "duplicates"
+                        | "prompt_render"
+                        | "compound_members"
+                        | "archive_inspect"
+                        | "item_batch_update"
+                        | "moodboard_create"
+                        | "moodboard_update"
+                        | "stack_create"
+                        | "stack_update"
+                        | "stack_dissolve"
+                        | "video_bookmarks_get"
+                        | "video_bookmarks_mutate"
+                        | "folder_create"
+                        | "tag_set"
+                        | "trash_move"
+                        | "trash_restore"
+                        | "undo"
+                        | "redo"
+                )
+        }
+    }
+}
+
+pub fn build_tools_for_toolset(allow_write: bool, toolset: Toolset) -> Vec<Value> {
     let ro = tool_annotations(true, false, true, false);
     let empty_schema = schema_props(&[], &[]);
     let mut tools = vec![
+        tool_def(
+            "list_libraries",
+            "发现当前 MCP 会话绑定库、运行中的 TroveNative.app 活跃库、最近打开库与已注册原位库及其状态（零隐私资产泄露）。",
+            empty_schema.clone(),
+            ro.clone(),
+        ),
+        tool_def(
+            "switch_library",
+            "安全热切换当前 MCP 会话绑定的资源库（支持按 path / library_id 或 running=true 自动切到 GUI 活跃库），彻底根治多库 library_mismatch 并重新加载目标库 Private Vault / NO_MCP 隔离策略。",
+            schema_props(
+                &[
+                    ("path", p_str("可选：目标 .trovelib / In-Place / Eagle .library 资源库绝对路径")),
+                    ("library_id", p_str("可选：按 list_libraries 返回的 libraryId 切换")),
+                    ("libraryId", p_str("library_id 的 camelCase 别名")),
+                    ("running", p_bool(Some(false), "true = 自动切换到当前运行中 TroveNative.app 打开的资源库")),
+                    ("inplace", p_bool(Some(false), "true = 允许将普通目录作为原位库打开")),
+                ],
+                &[],
+            ),
+            tool_annotations(true, false, true, false),
+        ),
         tool_def(
             "library_info",
             "Trove 资源库概况：名称、路径、存储模式、条目数/存活数、文件夹数、智能文件夹、标签分组、标签与扩展名分布、缺失文件数（遵守 NO_MCP 隔离）。",
@@ -327,6 +410,33 @@ pub fn build_tools(allow_write: bool) -> Vec<Value> {
                 &[
                     ("id", p_str("条目 ID")),
                     ("max_px", p_int_spec(Some(32), Some(MAX_THUMB_PX as i64), Some(DEFAULT_THUMB_MAX_PX as i64), "缩略图最长边像素（32..=512，默认 512）")),
+                ],
+                &["id"],
+            ),
+            ro.clone(),
+        ),
+        tool_def(
+            "item_contact_sheet",
+            "将 1..=16 个 MCP 可见资产拼接成带 #1..#N 角标的 4×4 缩略图拼板（Base64 JPEG/PNG + 编号映射表），单次看图挑图提速 10×；严格执行 NO_MCP 零泄漏过滤。",
+            schema_props(
+                &[
+                    ("ids", p_arr(Some("string"), "要拼板的条目 ID 列表（1..=16 条，按顺序编号 #1..#N）")),
+                    ("columns", p_int_spec(Some(1), Some(4), None, "可选列数（1..=4，默认按数量自适应，10..=16 项为 4 列）")),
+                    ("cell_size", p_int_spec(Some(MIN_CELL_SIZE as i64), Some(MAX_CELL_SIZE as i64), Some(DEFAULT_CELL_SIZE as i64), "单个格子的边长像素（64..=384，默认 256）")),
+                    ("cellSize", p_int_spec(Some(MIN_CELL_SIZE as i64), Some(MAX_CELL_SIZE as i64), None, "cell_size 的 camelCase 别名")),
+                    ("format", p_str_enum(&["jpeg", "png"], Some("jpeg"), "拼板输出格式：jpeg（默认，体积小）或 png")),
+                ],
+                &["ids"],
+            ),
+            ro.clone(),
+        ),
+        tool_def(
+            "item_reveal_in_gui",
+            "经 NO_MCP 隔离校验后，通过本地 URL Scheme（trove://item/<id>）在运行中的 TroveNative.app 窗口高亮并定位该资产，绝不泄露私密资产。",
+            schema_props(
+                &[
+                    ("id", p_str("要高亮定位的条目 ID")),
+                    ("dry_run", p_bool(Some(false), "true = 仅校验可见性并返回 trove:// URL，不唤起本机 GUI（默认 false）")),
                 ],
                 &["id"],
             ),
@@ -572,9 +682,34 @@ pub fn build_tools(allow_write: bool) -> Vec<Value> {
                     ("name", p_str("情绪板名称")),
                     ("item_ids", p_arr(Some("string"), "可选：要自动网格排布的条目 ID 列表")),
                     ("nodes", p_arr(Some("object"), "可选：显式节点数组 [{item_id, x, y, w, h, note, kind}]")),
-                    ("dry_run", p_bool(None, "True（默认）= 只预览 would_change，不写库；传 false 才落盘")),
+                    ("dry_run", p_bool(Some(true), "True（默认）= 只预览 would_change，不写库；传 false 才落盘")),
                 ],
                 &["name"],
+            ),
+            rw_non_dest.clone(),
+        ));
+        tools.push(tool_def(
+            "moodboard_update",
+            "[原生工作流 · 写库操作] 更新已有情绪板（改名、追加/移除可见节点或替换可见节点布局，自动无损保留私密 NO_MCP 节点，支持 SQLite Undo/Redo，默认 dry_run=true）。",
+            schema_props(
+                &[
+                    ("id", p_str("情绪板 ID（与 board_id 任选其一）")),
+                    ("board_id", p_str("id 的别名")),
+                    ("name", p_str("可选：新情绪板名称")),
+                    ("add_item_ids", p_arr(Some("string"), "可选：追加自动排布的条目 ID 列表")),
+                    ("addItemIds", p_arr(Some("string"), "add_item_ids 的 camelCase 别名")),
+                    ("add_nodes", p_arr(Some("object"), "可选：追加显式节点数组 [{item_id, x, y, w, h, note, kind}]")),
+                    ("addNodes", p_arr(Some("object"), "add_nodes 的 camelCase 别名")),
+                    ("remove_node_ids", p_arr(Some("string"), "可选：按节点 ID 移除节点")),
+                    ("removeNodeIds", p_arr(Some("string"), "remove_node_ids 的 camelCase 别名")),
+                    ("remove_item_ids", p_arr(Some("string"), "可选：按条目 ID 移除节点")),
+                    ("removeItemIds", p_arr(Some("string"), "remove_item_ids 的 camelCase 别名")),
+                    ("nodes", p_arr(Some("object"), "可选：全量替换可见节点数组")),
+                    ("canvas_state", p_map("可选：画布状态 JSON 对象")),
+                    ("canvasState", p_map("canvas_state 的 camelCase 别名")),
+                    ("dry_run", p_bool(Some(true), "True（默认）= 只预览 would_change，不写库；传 false 才落盘")),
+                ],
+                &[],
             ),
             rw_non_dest.clone(),
         ));
@@ -586,12 +721,153 @@ pub fn build_tools(allow_write: bool) -> Vec<Value> {
                     ("ids", p_arr(Some("string"), "成员条目 ID 列表（至少 2 条）")),
                     ("name", p_str("可选叠放组名称")),
                     ("lead_id", p_str("可选封面主图条目 ID（默认取 ids[0]）")),
-                    ("dry_run", p_bool(None, "True（默认）= 只预览 would_change，不写库；传 false 才落盘")),
+                    ("dry_run", p_bool(Some(true), "True（默认）= 只预览 would_change，不写库；传 false 才落盘")),
                 ],
                 &["ids"],
             ),
-            rw_non_dest,
+            rw_non_dest.clone(),
         ));
+        tools.push(tool_def(
+            "stack_update",
+            "[原生工作流 · 写库操作] 更新已有叠放组（改名、更换封面主图、增删或替换成员；严格遵守 NO_MCP 与最少 2 项成员约束，默认 dry_run=true）。",
+            schema_props(
+                &[
+                    ("id", p_str("叠放组 ID（与 stack_id 任选其一）")),
+                    ("stack_id", p_str("id 的别名")),
+                    ("name", p_str("可选：新叠放组名称")),
+                    ("lead_id", p_str("可选：新封面主图条目 ID")),
+                    ("leadId", p_str("lead_id 的 camelCase 别名")),
+                    ("ids", p_arr(Some("string"), "可选：全量替换成员 ID 列表（至少 2 条）")),
+                    ("add_ids", p_arr(Some("string"), "可选：追加成员 ID 列表")),
+                    ("addIds", p_arr(Some("string"), "add_ids 的 camelCase 别名")),
+                    ("remove_ids", p_arr(Some("string"), "可选：移出成员 ID 列表")),
+                    ("removeIds", p_arr(Some("string"), "remove_ids 的 camelCase 别名")),
+                    ("dry_run", p_bool(Some(true), "True（默认）= 只预览 would_change，不写库；传 false 才落盘")),
+                ],
+                &[],
+            ),
+            rw_non_dest.clone(),
+        ));
+        tools.push(tool_def(
+            "stack_dissolve",
+            "[原生工作流 · 写库操作] 解散指定叠放组（不动成员原文件，支持 SQLite Undo/Redo；严禁解散含 NO_MCP 资产的叠放组，默认 dry_run=true）。",
+            schema_props(
+                &[
+                    ("id", p_str("叠放组 ID（与 stack_id 任选其一）")),
+                    ("stack_id", p_str("id 的别名")),
+                    ("dry_run", p_bool(Some(true), "True（默认）= 只预览 would_change，不写库；传 false 才落盘")),
+                ],
+                &[],
+            ),
+            tool_annotations(false, true, true, false),
+        ));
+        tools.push(tool_def(
+            "video_bookmarks_get",
+            "读取指定视频/音频条目的时间戳书签列表（严格遵守 NO_MCP 隔离，零存在性预言机）。",
+            schema_props(
+                &[
+                    ("id", p_str("条目 ID（与 asset_id / assetId 任选其一）")),
+                    ("asset_id", p_str("id 的别名")),
+                    ("assetId", p_str("id 的 camelCase 别名")),
+                ],
+                &[],
+            ),
+            tool_annotations(true, false, true, false),
+        ));
+        tools.push(tool_def(
+            "video_bookmarks_mutate",
+            "[原生工作流 · 写库操作] 新增、移除、清空或全量替换视频时间戳书签（仅 .trovelib / 原位库；严格遵守 NO_MCP，默认 dry_run=true）。",
+            schema_props(
+                &[
+                    ("id", p_str("条目 ID（与 asset_id / assetId 任选其一）")),
+                    ("asset_id", p_str("id 的别名")),
+                    ("assetId", p_str("id 的 camelCase 别名")),
+                    ("mode", p_str_enum(&["add", "remove", "replace", "clear"], None, "操作模式：add（追加）/ remove（按 id 移除）/ replace（全量替换）/ clear（清空）")),
+                    ("bookmark", p_map("mode=add 时的单个书签对象 {ts/timestampSeconds, endTs?, label?, note?, color?, id?}")),
+                    ("bookmarks", p_arr(Some("object"), "mode=add 或 replace 时的书签数组")),
+                    ("remove_ids", p_arr(Some("string"), "mode=remove 时要删除的书签 ID 列表")),
+                    ("removeIds", p_arr(Some("string"), "remove_ids 的 camelCase 别名")),
+                    ("dry_run", p_bool(Some(true), "True（默认）= 只预览 would_change，不写库；传 false 才落盘")),
+                ],
+                &[],
+            ),
+            rw_non_dest.clone(),
+        ));
+        tools.push(tool_def(
+            "export_to_root",
+            "[受控交付 · 写盘操作] 将 MCP 可见资产安全导出到客户端 MCP `roots/list` 或 `--allow-root` 白名单目录（支持格式转码 original/jpeg/png/webp/heic、缩放、元数据剥离与色域转换）；强制 realpath + path_is_inside 防 symlink 逃逸、严禁写库内/系统目录、严验 NO_MCP 与云端未下载占位，默认 dry_run=true。",
+            schema_props(
+                &[
+                    ("ids", p_arr(Some("string"), "要导出的条目 ID 列表")),
+                    ("out_dir", p_str("目标导出目录绝对路径（必须落在已授权 roots / --allow-root 内）")),
+                    ("outDir", p_str("out_dir 的 camelCase 别名")),
+                    ("root", p_str("可选：指定白名单根目录（可配合 sub_dir 使用）")),
+                    ("sub_dir", p_str("可选：相对目标子目录（禁止 .. 与绝对路径）")),
+                    ("subDir", p_str("sub_dir 的 camelCase 别名")),
+                    ("format", p_str_enum(&["original", "jpeg", "png", "webp", "heic"], Some("original"), "导出格式（默认 original）")),
+                    ("max_size", p_int_spec(Some(1), Some(65535), None, "可选最长边像素上限（等比缩小不放大）")),
+                    ("maxSize", p_int_spec(Some(1), Some(65535), None, "max_size 的 camelCase 别名")),
+                    ("quality", p_int_spec(Some(1), Some(100), None, "有损压缩质量（1..=100）")),
+                    ("preserve_folders", p_bool(Some(false), "是否按库内文件夹层级创建子目录（默认 false）")),
+                    ("preserveFolders", p_bool(None, "preserve_folders 的 camelCase 别名")),
+                    ("strip_metadata", p_bool(Some(false), "是否剥离 EXIF/GPS/AI 元数据（默认 false）")),
+                    ("stripMetadata", p_bool(None, "strip_metadata 的 camelCase 别名")),
+                    ("color_profile", p_str_enum(&["preserve", "srgb", "p3"], Some("preserve"), "输出色域（preserve / srgb / p3）")),
+                    ("colorProfile", p_str("color_profile 的 camelCase 别名")),
+                    ("filename_template", p_str("可选文件名模板（支持 {name}/{date}/{camera}/{seq}/{w}/{h}/{id}）")),
+                    ("filenameTemplate", p_str("filename_template 的 camelCase 别名")),
+                    ("dry_run", p_bool(Some(true), "True（默认）= 只预览导出清单与云端预检，不写盘；传 false 才执行")),
+                ],
+                &["ids"],
+            ),
+            rw_non_dest.clone(),
+        ));
+        tools.push(tool_def(
+            "import_from_root",
+            "[受控回流 · 写库操作] 从客户端 MCP `roots/list` 或 `--allow-root` 白名单目录安全导入文件到当前库（绝不删除源文件）；强制 realpath + path_is_inside 防 symlink 逃逸、拒绝系统/库内路径、云端未下载文件与可执行/脚本黑名单、严格校验目标文件夹 NO_MCP 可见性，默认 dry_run=true。",
+            schema_props(
+                &[
+                    ("paths", p_arr(Some("string"), "要导入的文件或目录绝对路径列表（必须落在已授权 roots / --allow-root 内）")),
+                    ("path", p_str("单个文件或目录绝对路径（与 paths 任选其一）")),
+                    ("recursive", p_bool(Some(false), "传入目录时是否递归扫描子目录（默认 false）")),
+                    ("folder_id", p_str("可选：导入到的目标 MCP 可见文件夹 ID")),
+                    ("folderId", p_str("folder_id 的 camelCase 别名")),
+                    ("tags", p_arr(Some("string"), "可选：附带标签列表")),
+                    ("dry_run", p_bool(Some(true), "True（默认）= 只预览校验通过与被拒文件列表，不写库；传 false 才导入")),
+                ],
+                &[],
+            ),
+            rw_non_dest.clone(),
+        ));
+        tools.push(tool_def(
+            "collect_url",
+            "[受控采集 · 写库操作] 采集远程 http(s) 创意资产 URL 入库：本地严格校验 http(s) 协议、SSRF 公网 IP、184 项创意扩展名与可执行黑名单及目标文件夹 NO_MCP 可见性；dry_run=false 时通过本机 loopback 桥接运行中的 TroveNative.app 复用 14 站原图改写规则与 IP 钉扎下载（零 ureq 依赖），默认 dry_run=true。",
+            schema_props(
+                &[
+                    ("url", p_str("单个远程 http(s) 资源 URL")),
+                    ("urls", p_arr(Some("string"), "批量远程 http(s) 资源 URL 列表")),
+                    ("items", p_arr(Some("object"), "结构化采集项列表 [{url, title?, pageUrl?, tags?, referer?, annotation?}]")),
+                    ("title", p_str("可选：单条 url 的显示标题")),
+                    ("page_url", p_str("可选：来源页面 URL")),
+                    ("pageUrl", p_str("page_url 的 camelCase 别名")),
+                    ("referer", p_str("可选：自定义 Referer（仅 http(s)）")),
+                    ("annotation", p_str("可选：采集备注")),
+                    ("folder_id", p_str("可选：目标 MCP 可见文件夹 ID")),
+                    ("folderId", p_str("folder_id 的 camelCase 别名")),
+                    ("tags", p_arr(Some("string"), "可选：附带标签列表")),
+                    ("dry_run", p_bool(Some(true), "True（默认）= 只做安全校验与预览，不发外网请求不写库；传 false 才执行采集")),
+                ],
+                &[],
+            ),
+            tool_annotations(false, false, false, true),
+        ));
+    }
+    if toolset != Toolset::Full {
+        tools.retain(|t| {
+            t.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| tool_in_toolset(n, toolset))
+        });
     }
     tools
 }

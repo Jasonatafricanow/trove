@@ -27,19 +27,20 @@ struct IngestSettingsTab: View {
         }) {
             browserExtensionSection
             watchFolderSection
+            systemServicesAndAutomationSection
         }
         .onAppear {
             portDraft = "\(ingest.preferredPort)"
             defaultTagsDraft = ingest.defaultTags.joined(separator: ", ")
             localPortWarning = nil
         }
-        .onChange(of: ingest.preferredPort) { _, newPort in
+        .troveOnChange(of: ingest.preferredPort) { _, newPort in
             let s = "\(newPort)"
             if portDraft != s {
                 portDraft = s
             }
         }
-        .onChange(of: ingest.defaultTags) { _, newTags in
+        .troveOnChange(of: ingest.defaultTags) { _, newTags in
             let joined = newTags.joined(separator: ", ")
             if TroveFormat.parseTags(defaultTagsDraft) != newTags {
                 defaultTagsDraft = joined
@@ -217,7 +218,7 @@ struct IngestSettingsTab: View {
                     onSubmit: { commitDefaultTags() }
                 )
                 .frame(width: 210)
-                .onChange(of: defaultTagsDraft) { _, newVal in
+                .troveOnChange(of: defaultTagsDraft) { _, newVal in
                     defaultTagsCommitTask?.cancel()
                     let parsed = TroveFormat.parseTags(newVal)
                     guard parsed != ingest.defaultTags else { return }
@@ -569,6 +570,76 @@ struct IngestSettingsTab: View {
         }
     }
 
+    // MARK: - Section 3: macOS System Services & `trove://` Automation Routes
+
+    private var systemServicesAndAutomationSection: some View {
+        let routeTemplates: [(title: String, uri: String)] = [
+            (TroveL10n.t("ingest.auto.route_search", fallback: "检索素材"), "trove://search?q="),
+            (TroveL10n.t("ingest.auto.route_collect", fallback: "采集链接"), "trove://collect?url="),
+            (TroveL10n.t("ingest.auto.route_clip", fallback: "剪藏文本 / Prompt"), "trove://clip?text="),
+            (TroveL10n.t("ingest.auto.route_capture", fallback: "截屏入库"), "trove://capture?mode=selection"),
+        ]
+
+        return TroveSettingsSection(
+            TroveL10n.t("ingest.auto.section", fallback: "macOS 系统服务与 trove:// 自动化"),
+            footer: TroveL10n.t(
+                "ingest.auto.footer",
+                fallback: "所有系统服务与 URL 自动化路由均受老板键隐私遮罩（⌘⇧H）、私密空间锁与只读资源库守卫保护。"
+            )
+        ) {
+            TroveSettingsRow(
+                TroveL10n.t("ingest.auto.services_title", fallback: "系统右键「服务 → 采集到 Trove」"),
+                subtitle: TroveL10n.t(
+                    "ingest.auto.services_sub",
+                    fallback: "已在 Finder、Safari 与任意文本应用中注册系统服务，可直接采集文件列表、网页链接与选定文本 / Prompt"
+                )
+            ) {
+                AIStatusBadge(TroveL10n.t("ingest.auto.services_ready", fallback: "已注册"), style: .active)
+            }
+
+            TroveSettingsRowDivider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(TroveL10n.t("ingest.auto.routes_title", fallback: "常用自动化 URL 路由（适用于 Raycast / 快捷指令 / 脚本）"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                VStack(spacing: 6) {
+                    ForEach(routeTemplates, id: \.uri) { item in
+                        HStack(spacing: 8) {
+                            Text(item.title)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .frame(width: 112, alignment: .leading)
+                            Text(item.uri)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                            Spacer(minLength: 6)
+                            TroveGlassPillButton(
+                                title: TroveL10n.t("common.copy", fallback: "复制"),
+                                style: .subtle,
+                                compact: true
+                            ) {
+                                TrovePasteboard.copy(item.uri)
+                                appState.showToast(
+                                    TroveL10n.f("ingest.auto.copied_uri", fallback: "已复制 %@", item.uri)
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .troveRecessedWell(cornerRadius: 8)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+    }
+
     // MARK: - Helpers
 
     private func folderTitle(for folderId: String?) -> String {
@@ -803,7 +874,7 @@ private struct WatchFolderRuleRow: View {
                     onSubmit: { commitRuleTagsImmediately() }
                 )
                 .frame(minWidth: 88, maxWidth: .infinity)
-                .onChange(of: tagsDraft) { _, newVal in
+                .troveOnChange(of: tagsDraft) { _, newVal in
                     tagCommitTask?.cancel()
                     let parsed = TroveFormat.parseTags(newVal)
                     guard parsed != rule.autoTags else { return }
@@ -822,7 +893,7 @@ private struct WatchFolderRuleRow: View {
         .onAppear {
             tagsDraft = rule.autoTags.joined(separator: ", ")
         }
-        .onChange(of: rule.autoTags) { _, next in
+        .troveOnChange(of: rule.autoTags) { _, next in
             if TroveFormat.parseTags(tagsDraft) != next {
                 tagsDraft = next.joined(separator: ", ")
             }
@@ -969,7 +1040,7 @@ struct SidebarIngestStatusStrip: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .onChange(of: ingest.lastIngestPulseAt) { _, newPulse in
+        .troveOnChange(of: ingest.lastIngestPulseAt) { _, newPulse in
             guard newPulse != nil else { return }
             pulseResetTask?.cancel()
             pulseResetTask = nil

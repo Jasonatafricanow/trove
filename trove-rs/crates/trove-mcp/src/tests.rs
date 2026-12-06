@@ -216,10 +216,10 @@ fn mcp2_protocol_negotiation_branding_and_tool_annotations() {
         assert!(resp["result"]["capabilities"]["prompts"].is_object());
     }
 
-    // Verify exact unified tool counts: 19 read-only, 56 total (zero duplicate names;
-    // excludes restricted admin/privacy/host-FS-escape actions including import_files/import_tree/export_transform)
+    // Verify exact unified MCP 2.5 tool counts: 23 read-only (19 + 4), 68 total (56 + 4 RO + 8 RW;
+    // zero duplicate names; excludes restricted admin/privacy/host-FS-escape actions)
     let ro_tools = build_tools(false);
-    assert_eq!(ro_tools.len(), 19, "expected exact 19 read-only MCP tools");
+    assert_eq!(ro_tools.len(), 23, "expected exact 23 read-only MCP 2.5 tools");
 
     let tools_resp = handle_msg(
         &mut sess,
@@ -227,18 +227,22 @@ fn mcp2_protocol_negotiation_branding_and_tool_annotations() {
     )
     .unwrap();
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 56, "expected exact 56 unified MCP 2.0 tools");
+    assert_eq!(tools.len(), 68, "expected exact 68 unified MCP 2.5 tools");
     let mut names: HashSet<&str> = HashSet::new();
     for t in tools {
         let n = t.get("name").and_then(|v| v.as_str()).unwrap();
         assert!(names.insert(n), "duplicate tool name in tools/list: {n}");
     }
     for required_tool in [
+        "list_libraries",
+        "switch_library",
         "library_info",
         "library_health_check",
         "search_items",
         "item_get",
         "item_thumbnail",
+        "item_contact_sheet",
+        "item_reveal_in_gui",
         "ocr_search",
         "workflow_query",
         "semantic_search",
@@ -247,7 +251,15 @@ fn mcp2_protocol_negotiation_branding_and_tool_annotations() {
         "item_update",
         "item_batch_update",
         "moodboard_create",
+        "moodboard_update",
         "stack_create",
+        "stack_update",
+        "stack_dissolve",
+        "video_bookmarks_get",
+        "video_bookmarks_mutate",
+        "export_to_root",
+        "import_from_root",
+        "collect_url",
         "undo",
         "redo",
     ] {
@@ -624,11 +636,11 @@ fn mcp2_multimodal_resources_prompts_semantic_color_people_workflow_and_data_ver
     assert_eq!(health["ok"], json!(true));
     assert_eq!(health["visibleItemCount"], json!(2));
 
-    // 7. Resources: list, templates, read (summary, moodboards, prompts, thumb, workflow_json, payload, members, transcript) + NO_MCP zero leak
+    // 7. Resources: list, templates, read (summary, moodboards, prompts, thumb, workflow_json, payload, members, transcript, text, bookmarks) + NO_MCP zero leak
     let res_list = handle_msg(&mut sess, &json!({"jsonrpc": "2.0", "id": 20, "method": "resources/list"})).unwrap();
     assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 3);
     let res_tpl = handle_msg(&mut sess, &json!({"jsonrpc": "2.0", "id": 21, "method": "resources/templates/list"})).unwrap();
-    assert_eq!(res_tpl["result"]["resourceTemplates"].as_array().unwrap().len(), 5);
+    assert_eq!(res_tpl["result"]["resourceTemplates"].as_array().unwrap().len(), 7);
 
     let r_sum = handle_msg(&mut sess, &json!({"jsonrpc": "2.0", "id": 22, "method": "resources/read", "params": {"uri": "trove://library/summary"}})).unwrap();
     assert!(!r_sum["result"]["contents"][0]["text"].as_str().unwrap().contains("ITEM_SEC"));
@@ -3152,5 +3164,1609 @@ fn mcp_overview_filters_vault_smartfolders_corrupt_and_blocks_fs_actions_and_use
         .collect();
     assert_eq!(short_ids, std::collections::HashSet::from(["PUB_DOC", "PUB_OCR"]), "{short_res}");
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp25_toolset_tiers_and_cli_allow_root_parsing() {
+    assert_eq!(Toolset::parse("core").unwrap(), Toolset::Core);
+    assert_eq!(Toolset::parse("CURATE").unwrap(), Toolset::Curate);
+    assert_eq!(Toolset::parse("Full").unwrap(), Toolset::Full);
+    assert!(Toolset::parse("bogus").is_err());
+
+    let core_ro = crate::schema::build_tools_for_toolset(false, Toolset::Core);
+    let curate_ro = crate::schema::build_tools_for_toolset(false, Toolset::Curate);
+    let full_ro = crate::schema::build_tools_for_toolset(false, Toolset::Full);
+    assert_eq!(core_ro.len(), 11, "core RO count");
+    assert_eq!(curate_ro.len(), 22, "curate RO count");
+    assert_eq!(full_ro.len(), 23, "full RO count");
+    assert!(core_ro.len() < curate_ro.len() && curate_ro.len() < full_ro.len());
+
+    let core_rw = crate::schema::build_tools_for_toolset(true, Toolset::Core);
+    let curate_rw = crate::schema::build_tools_for_toolset(true, Toolset::Curate);
+    let full_rw = crate::schema::build_tools_for_toolset(true, Toolset::Full);
+    assert_eq!(core_rw.len(), 15, "core RW count");
+    assert_eq!(curate_rw.len(), 40, "curate RW count");
+    assert_eq!(full_rw.len(), 68, "full RW count");
+    assert!(core_rw.len() < curate_rw.len() && curate_rw.len() < full_rw.len());
+
+    // Session `tools/list` honors configured toolset
+    let base = temp_base("mcp25_toolset");
+    let lib_dir = base.join("Tier.trovelib");
+    let _st = trove_store::Store::create_managed(&lib_dir, "Tier").unwrap();
+    let mut sess = Session::new(lib_dir.clone(), None, None, false, true, None, None)
+        .with_toolset(Toolset::Core);
+    let resp = handle_msg(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .unwrap();
+    let list = resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(list.len(), 15);
+    let names: HashSet<&str> = list.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains("export_to_root"));
+    assert!(names.contains("import_from_root"));
+    assert!(names.contains("collect_url"));
+    assert!(names.contains("item_contact_sheet"));
+    assert!(names.contains("list_libraries"));
+    assert!(names.contains("switch_library"));
+    assert!(!names.contains("taggroup_create"));
+
+    // CLI argument validation for --toolset and --allow-root
+    assert_eq!(run_mcp_stdio_from_args(&["trove-mcp".into(), "--help".into()]), 0);
+    assert_eq!(
+        run_mcp_stdio_from_args(&["trove-mcp".into(), "--toolset".into(), "invalid".into()]),
+        2
+    );
+    assert_eq!(
+        run_mcp_stdio_from_args(&["trove-mcp".into(), "--toolset".into()]),
+        2
+    );
+    assert_eq!(
+        run_mcp_stdio_from_args(&["trove-mcp".into(), "--allow-root".into()]),
+        2
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp25_list_libraries_and_switch_library_with_vault_isolation() {
+    let base = temp_base("mcp25_multilib");
+    let state_dir = base.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let lib_a = base.join("Alpha.trovelib");
+    let lib_b = base.join("Beta.trovelib");
+    let img = make_wave_bmp(64, 64, 0, false);
+
+    // Seed LibA
+    {
+        let mut st_a = trove_store::Store::create_managed(&lib_a, "Alpha").unwrap();
+        st_a.create_folders_batch(
+            &[
+                mk_folder("FA_PUB", None, "AlphaPub", true),
+                mk_folder("FA_SEC", None, "AlphaSecret", false),
+            ],
+            "folders A",
+        )
+        .unwrap();
+        st_a.upsert_assets_batch(
+            &[
+                mk_asset_rich(&lib_a, "A_PUB", "AlphaPublic", "bmp", &img, vec!["FA_PUB"], vec!["alpha"], 1000, 4, 1, false, None, None, vec![]),
+                mk_asset_rich(&lib_a, "A_SEC", "AlphaHidden", "bmp", &img, vec!["FA_SEC"], vec!["secret_a"], 1001, 5, 1, false, None, None, vec![]),
+            ],
+            "seed A",
+        )
+        .unwrap();
+    }
+
+    // Seed LibB with Private Vault folder
+    let lib_b_id: String;
+    {
+        let mut st_b = trove_store::Store::create_managed(&lib_b, "Beta").unwrap();
+        lib_b_id = trove_store::probe_library(&lib_b, Some(&state_dir))
+            .library_id
+            .unwrap();
+        st_b.create_folders_batch(
+            &[
+                mk_folder("FB_PUB", None, "BetaPub", true),
+                mk_folder("FB_VAULT", None, "BetaVault", true),
+            ],
+            "folders B",
+        )
+        .unwrap();
+        st_b.workflow_mutate_json("vault_folders.set", r#"{"folderIds":["FB_VAULT"]}"#)
+            .unwrap();
+        st_b.upsert_assets_batch(
+            &[
+                mk_asset_rich(&lib_b, "B_PUB", "BetaPublic", "bmp", &img, vec!["FB_PUB"], vec!["beta"], 2000, 5, 1, false, None, None, vec![]),
+                mk_asset_rich(&lib_b, "B_VAULT", "BetaSecretVault", "bmp", &img, vec!["FB_VAULT"], vec!["vault_b"], 2001, 5, 1, false, None, None, vec![]),
+            ],
+            "seed B",
+        )
+        .unwrap();
+    }
+
+    let lib_a_id = trove_store::probe_library(&lib_a, Some(&state_dir))
+        .library_id
+        .unwrap();
+
+    // Write `ingest-runtime.json` pointing to LibB (simulating user switched GUI to Beta)
+    // and `recent-libraries.json` containing both Alpha and Beta.
+    std::fs::write(
+        state_dir.join("ingest-runtime.json"),
+        serde_json::to_vec(&json!({
+            "pid": 4242,
+            "host": "127.0.0.1",
+            "port": 8770,
+            "libraryPath": lib_b.to_string_lossy(),
+            "authRequired": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        state_dir.join("recent-libraries.json"),
+        serde_json::to_vec(&json!([
+            {"path": lib_a.to_string_lossy(), "name": "Alpha", "itemCount": 2, "lastOpened": 100.0, "isPinned": true, "libraryId": lib_a_id},
+            {"path": lib_b.to_string_lossy(), "name": "Beta", "itemCount": 2, "lastOpened": 200.0, "libraryId": lib_b_id},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut sess = Session::new(
+        lib_a.clone(),
+        None,
+        Some(state_dir.clone()),
+        false,
+        false,
+        None,
+        None,
+    );
+
+    // 1. `list_libraries` discovers both Alpha (current) and Beta (running in GUI)
+    let listed = call_tool(&mut sess, "list_libraries", &Map::new()).unwrap();
+    assert_eq!(listed["count"], json!(2));
+    assert_eq!(listed["runningGui"]["running"], json!(true));
+    assert_eq!(listed["runningGui"]["matchesCurrent"], json!(false));
+    let libs = listed["libraries"].as_array().unwrap();
+    assert!(libs.iter().any(|l| l["name"] == json!("Alpha") && l["isCurrent"] == json!(true) && l["isPinned"] == json!(true)));
+    assert!(libs.iter().any(|l| l["name"] == json!("Beta") && l["isRunningInGui"] == json!(true)));
+
+    // 2. `switch_library(running: true)` switches cleanly to Beta & enforces Beta's Private Vault!
+    let sw_b = call_tool(
+        &mut sess,
+        "switch_library",
+        json!({"running": true}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sw_b["switched"], json!(true));
+    assert_eq!(sw_b["name"], json!("Beta"));
+    assert_eq!(sw_b["matchesRunningGui"], json!(true));
+    assert_eq!(sw_b["aliveCount"], json!(1), "vault item in Beta MUST be hidden!");
+
+    let search_b = call_tool(&mut sess, "search_items", &Map::new()).unwrap();
+    let ids_b: Vec<&str> = search_b["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert_eq!(ids_b, vec!["B_PUB"]);
+    assert!(call_tool(&mut sess, "item_get", json!({"id": "B_VAULT"}).as_object().unwrap()).is_err());
+
+    // 3. `switch_library(library_id: lib_a_id)` switches back to Alpha
+    let sw_a = call_tool(
+        &mut sess,
+        "switch_library",
+        json!({"library_id": lib_a_id}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sw_a["switched"], json!(true));
+    assert_eq!(sw_a["name"], json!("Alpha"));
+    assert_eq!(sw_a["aliveCount"], json!(1));
+
+    // 4. Failed switch leaves Alpha intact (transactional guarantee)
+    let bad_dir = base.join("not_a_lib");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    assert!(call_tool(
+        &mut sess,
+        "switch_library",
+        json!({"path": bad_dir.to_string_lossy()}).as_object().unwrap(),
+    )
+    .is_err());
+    let info_still_a = call_tool(&mut sess, "library_info", &Map::new()).unwrap();
+    assert_eq!(info_still_a["name"], json!("Alpha"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp25_item_contact_sheet_4x4_and_reveal_in_gui_no_mcp_zero_leak() {
+    use base64::Engine as _;
+    use std::sync::Mutex;
+
+    static REVEALED_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn mock_reveal(url: &str) -> Result<(), String> {
+        REVEALED_URLS.lock().unwrap().push(url.to_string());
+        Ok(())
+    }
+
+    let base = temp_base("mcp25_sheet_reveal");
+    let lib_dir = base.join("Sheet.trovelib");
+    let mut store = trove_store::Store::create_managed(&lib_dir, "Sheet").unwrap();
+    store
+        .create_folders_batch(
+            &[
+                mk_folder("F_PUB", None, "Public", true),
+                mk_folder("F_SEC", None, "Private", false),
+            ],
+            "folders",
+        )
+        .unwrap();
+
+    let mut assets = Vec::new();
+    let mut pub_ids = Vec::new();
+    for i in 1..=16usize {
+        let id = format!("PUB_{i:02}");
+        let bmp = make_wave_bmp(48, 36, (i as i16) * 5, i % 2 == 0);
+        assets.push(mk_asset_rich(
+            &lib_dir,
+            &id,
+            &format!("Shot_{i:02}"),
+            "bmp",
+            &bmp,
+            vec!["F_PUB"],
+            vec!["sheet"],
+            1000 + i as i64,
+            (i % 5) as i64,
+            1,
+            false,
+            None,
+            None,
+            vec![],
+        ));
+        pub_ids.push(id);
+    }
+    let sec_bmp = make_wave_bmp(48, 36, 0, false);
+    assets.push(mk_asset_rich(
+        &lib_dir,
+        "SEC_01",
+        "SecretShot",
+        "bmp",
+        &sec_bmp,
+        vec!["F_SEC"],
+        vec!["secret"],
+        9999,
+        5,
+        1,
+        false,
+        None,
+        None,
+        vec![],
+    ));
+    store.upsert_assets_batch(&assets, "seed 16+1").unwrap();
+    drop(store);
+
+    let mut sess = Session::new(lib_dir.clone(), None, None, false, false, None, None);
+    sess.reveal_hook = Some(mock_reveal);
+
+    // 1. 16-item 4x4 contact sheet (JPEG default)
+    let out_jpg = call_tool_ex(
+        &mut sess,
+        "item_contact_sheet",
+        json!({"ids": pub_ids, "cell_size": 96}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_jpg.payload["count"], json!(16));
+    assert_eq!(out_jpg.payload["columns"], json!(4));
+    assert_eq!(out_jpg.payload["rows"], json!(4));
+    assert_eq!(out_jpg.images.len(), 1);
+    assert_eq!(out_jpg.images[0]["type"], json!("image"));
+    let mapping = out_jpg.payload["mapping"].as_array().unwrap();
+    assert_eq!(mapping.len(), 16);
+    assert_eq!(mapping[0]["label"], json!("#1"));
+    assert_eq!(mapping[0]["id"], json!("PUB_01"));
+    assert_eq!(mapping[0]["hasImage"], json!(true));
+    assert_eq!(mapping[15]["label"], json!("#16"));
+    assert_eq!(mapping[15]["id"], json!("PUB_16"));
+    let raw_jpg = base64::engine::general_purpose::STANDARD
+        .decode(out_jpg.images[0]["data"].as_str().unwrap())
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(out_jpg.images[0]["mimeType"], json!("image/jpeg"));
+        assert!(raw_jpg.starts_with(&[0xFF, 0xD8, 0xFF]), "valid JPEG magic");
+    }
+
+    // 2. PNG contact sheet for 3 items (2x2 grid)
+    let out_png = call_tool_ex(
+        &mut sess,
+        "item_contact_sheet",
+        json!({"ids": ["PUB_01", "PUB_02", "PUB_03"], "format": "png", "cell_size": 80})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out_png.payload["columns"], json!(2));
+    assert_eq!(out_png.payload["rows"], json!(2));
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(out_png.images[0]["mimeType"], json!("image/png"));
+        let raw_png = base64::engine::general_purpose::STANDARD
+            .decode(out_png.images[0]["data"].as_str().unwrap())
+            .unwrap();
+        assert!(raw_png.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG magic");
+    }
+
+    // 3. Reject 0 items and 17 items
+    assert!(call_tool_ex(&mut sess, "item_contact_sheet", json!({"ids": []}).as_object().unwrap()).is_err());
+    let mut too_many = pub_ids.clone();
+    too_many.push("EXTRA_17".into());
+    assert!(call_tool_ex(&mut sess, "item_contact_sheet", json!({"ids": too_many}).as_object().unwrap()).is_err());
+
+    // 4. NO_MCP zero-oracle guard on contact sheet
+    let err_sec = call_tool_ex(
+        &mut sess,
+        "item_contact_sheet",
+        json!({"ids": ["PUB_01", "SEC_01"]}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    let err_miss = call_tool_ex(
+        &mut sess,
+        "item_contact_sheet",
+        json!({"ids": ["PUB_01", "NO_SUCH_ID"]}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err_sec.replace("SEC_01", "X"), err_miss.replace("NO_SUCH_ID", "X"));
+
+    // 5. `item_reveal_in_gui`: visible item launches `trove://item/PUB_01`, NO_MCP is blocked BEFORE launch!
+    REVEALED_URLS.lock().unwrap().clear();
+    let rev_dry = call_tool(
+        &mut sess,
+        "item_reveal_in_gui",
+        json!({"id": "PUB_01", "dry_run": true}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rev_dry["url"], json!("trove://item/PUB_01"));
+    assert_eq!(rev_dry["revealed"], json!(false));
+    assert!(REVEALED_URLS.lock().unwrap().is_empty());
+
+    let rev_ok = call_tool(
+        &mut sess,
+        "item_reveal_in_gui",
+        json!({"id": "PUB_01"}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rev_ok["revealed"], json!(true));
+    assert_eq!(rev_ok["url"], json!("trove://item/PUB_01"));
+    assert_eq!(REVEALED_URLS.lock().unwrap().as_slice(), &["trove://item/PUB_01"]);
+
+    let rev_sec_err = call_tool(
+        &mut sess,
+        "item_reveal_in_gui",
+        json!({"id": "SEC_01"}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    let rev_miss_err = call_tool(
+        &mut sess,
+        "item_reveal_in_gui",
+        json!({"id": "NO_SUCH_ID"}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(rev_sec_err.replace("SEC_01", "X"), rev_miss_err.replace("NO_SUCH_ID", "X"));
+    assert_eq!(
+        REVEALED_URLS.lock().unwrap().len(),
+        1,
+        "NO_MCP reveal MUST NOT invoke launcher"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp25_roots_export_import_security_symlink_escape_cloud_evicted_and_exec_blacklist() {
+    use std::os::unix::fs::symlink;
+
+    let base = temp_base("mcp25_roots_sec");
+    let state_dir = base.join("state");
+    let lib_dir = base.join("Work.trovelib");
+    let other_lib = base.join("Other.trovelib");
+    let root_ok = base.join("allowed_root");
+    let outside_dir = base.join("outside_secret");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&other_lib).unwrap();
+    std::fs::create_dir_all(&root_ok).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let bmp = make_wave_bmp(64, 48, 10, false);
+    {
+        let mut store = trove_store::Store::create_managed(&lib_dir, "Work").unwrap();
+        store
+            .create_folders_batch(
+                &[
+                    mk_folder("F_PUB", None, "Public", true),
+                    mk_folder("F_SEC", None, "Hidden", false),
+                ],
+                "folders",
+            )
+            .unwrap();
+        // Also seed a cloud-evicted `.icloud` placeholder asset
+        let ev_rel = trove_store::managed_media_rel_path("PUB_CLOUD", "CloudPhoto", "png");
+        let ev_dst = lib_dir.join("media").join(&ev_rel);
+        std::fs::create_dir_all(ev_dst.parent().unwrap()).unwrap();
+        let ev_placeholder = ev_dst
+            .parent()
+            .unwrap()
+            .join(format!(".{}.icloud", ev_dst.file_name().unwrap().to_string_lossy()));
+        std::fs::write(&ev_placeholder, b"bplist00").unwrap();
+        let ev_asset = trove_store::AssetUpsert {
+            folder_ids: vec!["F_PUB".into()],
+            ..test_helpers::base_asset_upsert(test_helpers::base_asset_row(
+                "PUB_CLOUD",
+                "CloudPhoto",
+                "png",
+                ev_rel,
+            ))
+        };
+
+        store
+            .upsert_assets_batch(
+                &[
+                    mk_asset_rich(&lib_dir, "PUB_IMG", "HeroFrame", "bmp", &bmp, vec!["F_PUB"], vec!["hero"], 1000, 5, 1, false, None, None, vec![]),
+                    mk_asset_rich(&lib_dir, "SEC_IMG", "SecretFrame", "bmp", &bmp, vec!["F_SEC"], vec!["secret"], 1001, 5, 1, false, None, None, vec![]),
+                    ev_asset,
+                ],
+                "seed",
+            )
+            .unwrap();
+    }
+
+    // Read-only session rejects export_to_root / import_from_root
+    let mut ro_sess = Session::new(lib_dir.clone(), None, Some(state_dir.clone()), false, false, None, None)
+        .with_allow_roots(vec![root_ok.clone()]);
+    assert!(call_tool(
+        &mut ro_sess,
+        "export_to_root",
+        json!({"ids": ["PUB_IMG"], "out_dir": root_ok.to_string_lossy()}).as_object().unwrap(),
+    )
+    .is_err());
+
+    // Writable session with NO roots configured MUST fail closed!
+    let mut no_root_sess = Session::new(lib_dir.clone(), None, Some(state_dir.clone()), false, true, None, None);
+    let err_noroot = call_tool(
+        &mut no_root_sess,
+        "export_to_root",
+        json!({"ids": ["PUB_IMG"], "out_dir": root_ok.to_string_lossy()}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    assert!(err_noroot.contains("根目录") || err_noroot.contains("roots"), "{err_noroot}");
+
+    // Writable session with `root_ok` whitelisted
+    let mut sess = Session::new(lib_dir.clone(), None, Some(state_dir.clone()), false, true, None, None)
+        .with_allow_roots(vec![root_ok.clone()]);
+
+    // 1. Out-of-root, traversal, library interior, `.trovelib`, STATE_DIR, `/etc` all BLOCKED
+    for bad_dir in [
+        outside_dir.clone(),
+        lib_dir.clone(),
+        lib_dir.join("media"),
+        other_lib.clone(),
+        state_dir.clone(),
+        PathBuf::from("/etc"),
+    ] {
+        assert!(
+            call_tool(
+                &mut sess,
+                "export_to_root",
+                json!({"ids": ["PUB_IMG"], "out_dir": bad_dir.to_string_lossy()}).as_object().unwrap(),
+            )
+            .is_err(),
+            "MUST reject export to {}",
+            bad_dir.display()
+        );
+    }
+    assert!(call_tool(
+        &mut sess,
+        "export_to_root",
+        json!({"ids": ["PUB_IMG"], "root": root_ok.to_string_lossy(), "sub_dir": "../outside_secret"})
+            .as_object()
+            .unwrap(),
+    )
+    .is_err());
+
+    // 2. Symlink directory escape & dangling symlink escape BLOCKED
+    let sym_dir = root_ok.join("escape_dir");
+    symlink(&outside_dir, &sym_dir).unwrap();
+    assert!(
+        call_tool(
+            &mut sess,
+            "export_to_root",
+            json!({"ids": ["PUB_IMG"], "out_dir": sym_dir.to_string_lossy(), "dry_run": false})
+                .as_object()
+                .unwrap(),
+        )
+        .is_err(),
+        "symlink dir escape MUST fail"
+    );
+    let dangling_dir = root_ok.join("dangling_escape");
+    symlink(outside_dir.join("brand_new_subdir"), &dangling_dir).unwrap();
+    assert!(
+        call_tool(
+            &mut sess,
+            "export_to_root",
+            json!({"ids": ["PUB_IMG"], "out_dir": dangling_dir.to_string_lossy(), "dry_run": false})
+                .as_object()
+                .unwrap(),
+        )
+        .is_err(),
+        "dangling symlink escape MUST fail"
+    );
+
+    // 3. NO_MCP item export BLOCKED with zero existence oracle
+    let err_sec = call_tool(
+        &mut sess,
+        "export_to_root",
+        json!({"ids": ["SEC_IMG"], "out_dir": root_ok.to_string_lossy()}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    let err_miss = call_tool(
+        &mut sess,
+        "export_to_root",
+        json!({"ids": ["NONEXISTENT"], "out_dir": root_ok.to_string_lossy()}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err_sec.replace("SEC_IMG", "X"), err_miss.replace("NONEXISTENT", "X"));
+
+    // 4. Cloud-evicted source detected on dry_run preflight
+    let cloud_dry = call_tool(
+        &mut sess,
+        "export_to_root",
+        json!({"ids": ["PUB_CLOUD"], "out_dir": root_ok.to_string_lossy()}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cloud_dry["dry_run"], json!(true));
+    assert_eq!(cloud_dry["datalessCount"], json!(1));
+
+    // 5. Default `dry_run=true` does NOT create `sub_dir`, then `dry_run=false` writes transcoded PNG!
+    let sub_target = root_ok.join("deliverables");
+    let exp_dry = call_tool(
+        &mut sess,
+        "export_to_root",
+        json!({
+            "ids": ["PUB_IMG"],
+            "root": root_ok.to_string_lossy(),
+            "sub_dir": "deliverables",
+            "format": "png",
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(exp_dry["dry_run"], json!(true));
+    assert_eq!(exp_dry["willCreateDir"], json!(true));
+    assert!(!sub_target.exists(), "dry_run=true MUST NOT create directory");
+
+    let exp_real = call_tool(
+        &mut sess,
+        "export_to_root",
+        json!({
+            "ids": ["PUB_IMG"],
+            "root": root_ok.to_string_lossy(),
+            "sub_dir": "deliverables",
+            "format": "png",
+            "dry_run": false,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(exp_real["dry_run"], json!(false));
+    assert_eq!(exp_real["exported"], json!(1));
+    let out_files = exp_real["files"].as_array().unwrap();
+    assert_eq!(out_files.len(), 1);
+    let exported_path = PathBuf::from(out_files[0].as_str().unwrap());
+    assert!(exported_path.is_file());
+    #[cfg(target_os = "macos")]
+    {
+        let bytes = std::fs::read(&exported_path).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "exported file should be valid PNG");
+    }
+
+    // 6. `import_from_root` security guards: symlink escape, executables, disguised magic, cloud evicted, NO_MCP folder
+    let outside_img = outside_dir.join("secret_host.bmp");
+    std::fs::write(&outside_img, &bmp).unwrap();
+    let sym_file = root_ok.join("escape_file.bmp");
+    symlink(&outside_img, &sym_file).unwrap();
+    assert!(call_tool(
+        &mut sess,
+        "import_from_root",
+        json!({"path": sym_file.to_string_lossy()}).as_object().unwrap(),
+    )
+    .is_err());
+
+    let sh_file = root_ok.join("runme.sh");
+    std::fs::write(&sh_file, b"#!/bin/sh\necho pwn\n").unwrap();
+    assert!(call_tool(
+        &mut sess,
+        "import_from_root",
+        json!({"path": sh_file.to_string_lossy()}).as_object().unwrap(),
+    )
+    .is_err());
+
+    // Disguised ELF / Mach-O / shebang with `.png` extension MUST be rejected!
+    let fake_elf = root_ok.join("disguised_elf.png");
+    std::fs::write(&fake_elf, b"\x7FELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+    assert!(call_tool(
+        &mut sess,
+        "import_from_root",
+        json!({"path": fake_elf.to_string_lossy()}).as_object().unwrap(),
+    )
+    .is_err());
+
+    let fake_macho = root_ok.join("disguised_macho.png");
+    std::fs::write(&fake_macho, &[0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    assert!(call_tool(
+        &mut sess,
+        "import_from_root",
+        json!({"path": fake_macho.to_string_lossy()}).as_object().unwrap(),
+    )
+    .is_err());
+
+    // Cloud-evicted `.icloud` placeholder rejected
+    let icloud_ph = root_ok.join(".remote_shot.png.icloud");
+    std::fs::write(&icloud_ph, b"bplist00").unwrap();
+    assert!(call_tool(
+        &mut sess,
+        "import_from_root",
+        json!({"path": icloud_ph.to_string_lossy()}).as_object().unwrap(),
+    )
+    .is_err());
+
+    // Legitimate image inside root_ok
+    let good_in = root_ok.join("fresh_render.bmp");
+    std::fs::write(&good_in, &bmp).unwrap();
+
+    // Target hidden `NO_MCP` folder rejected with zero oracle
+    assert!(call_tool(
+        &mut sess,
+        "import_from_root",
+        json!({"path": good_in.to_string_lossy(), "folder_id": "F_SEC"}).as_object().unwrap(),
+    )
+    .is_err());
+
+    // Default dry_run=true previews without writing
+    let imp_dry = call_tool(
+        &mut sess,
+        "import_from_root",
+        json!({"path": good_in.to_string_lossy(), "folder_id": "F_PUB", "tags": ["from_root"]})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(imp_dry["dry_run"], json!(true));
+    assert_eq!(imp_dry["acceptedCount"], json!(1));
+
+    // Real import (`dry_run=false`) imports cleanly and preserves host source file!
+    let imp_real = call_tool(
+        &mut sess,
+        "import_from_root",
+        json!({
+            "path": good_in.to_string_lossy(),
+            "folder_id": "F_PUB",
+            "tags": ["from_root"],
+            "dry_run": false,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(imp_real["dry_run"], json!(false));
+    assert_eq!(imp_real["imported"], json!(1));
+    assert!(good_in.is_file(), "import_from_root MUST NOT move/delete host workspace file");
+
+    let searched = call_tool(
+        &mut sess,
+        "search_items",
+        json!({"tag": "from_root"}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(searched["total"], json!(1));
+
+    // Directory scan skips symlink escape & executable files into `rejected`, only accepts valid media
+    let scan_dry = call_tool(
+        &mut sess,
+        "import_from_root",
+        json!({"path": root_ok.to_string_lossy()}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert!(scan_dry["rejectedCount"].as_u64().unwrap() >= 4, "expected rejected symlink/exec/cloud entries: {scan_dry}");
+    assert_eq!(scan_dry["acceptedCount"], json!(1));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp25_stdio_dynamic_roots_list_and_list_changed_refresh() {
+    let base = temp_base("mcp25_stdio_roots");
+    let state_dir = base.join("state");
+    let lib_dir = base.join("StdioRoots.trovelib");
+    let root_a = base.join("root_a");
+    let root_b = base.join("root_b");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let bmp = make_wave_bmp(32, 32, 0, false);
+    {
+        let mut store = trove_store::Store::create_managed(&lib_dir, "StdioRoots").unwrap();
+        store
+            .upsert_assets_batch(
+                &[mk_asset_rich(&lib_dir, "ITEM_1", "Frame", "bmp", &bmp, vec![], vec![], 1000, 0, 0, false, None, None, vec![])],
+                "seed",
+            )
+            .unwrap();
+    }
+
+    let uri_a = format!("file://{}", root_a.to_string_lossy());
+    let uri_b = format!("file://{}", root_b.to_string_lossy());
+
+    // Script a full bidirectional stdio conversation:
+    // 1. initialize (with capabilities.roots.listChanged = true) + notifications/initialized
+    // 2. client answers server's `roots/list` ("trove-roots-1") with [root_a]
+    // 3. export_to_root(root_a) -> OK; export_to_root(root_b) -> ERROR
+    // 4. notifications/roots/list_changed -> client answers server's `roots/list` ("trove-roots-2") with [root_b]
+    // 5. export_to_root(root_a) -> ERROR (revoked!); export_to_root(root_b) -> OK!
+    let transcript = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{"listChanged":true}}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":"trove-roots-1","result":{"roots":[{"uri":uri_a,"name":"RootA"}]}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export_to_root","arguments":{"ids":["ITEM_1"],"out_dir":root_a.to_string_lossy()}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"export_to_root","arguments":{"ids":["ITEM_1"],"out_dir":root_b.to_string_lossy()}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}),
+        json!({"jsonrpc":"2.0","id":"trove-roots-2","result":{"roots":[{"uri":uri_b,"name":"RootB"}]}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"export_to_root","arguments":{"ids":["ITEM_1"],"out_dir":root_a.to_string_lossy()}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"export_to_root","arguments":{"ids":["ITEM_1"],"out_dir":root_b.to_string_lossy()}}}),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let mut sess = Session::new(lib_dir.clone(), None, Some(state_dir), false, true, None, None);
+    let mut out_buf: Vec<u8> = Vec::new();
+    run_mcp_stdio_io(&mut sess, Cursor::new(transcript.as_bytes()), &mut out_buf);
+
+    let out_str = String::from_utf8(out_buf).unwrap();
+    let msgs: Vec<Value> = out_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // Server MUST have emitted both `roots/list` requests!
+    let roots_reqs: Vec<&Value> = msgs
+        .iter()
+        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("roots/list"))
+        .collect();
+    assert_eq!(roots_reqs.len(), 2, "expected 2 server->client roots/list requests: {msgs:?}");
+
+    let by_id = |id: i64| -> &Value {
+        msgs.iter()
+            .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(id))
+            .unwrap()
+    };
+    assert_eq!(by_id(2)["result"]["isError"], json!(false), "root_a allowed initially");
+    assert_eq!(by_id(3)["result"]["isError"], json!(true), "root_b denied initially");
+    assert_eq!(by_id(4)["result"]["isError"], json!(true), "root_a MUST be revoked after list_changed");
+    assert_eq!(by_id(5)["result"]["isError"], json!(false), "root_b allowed after list_changed");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp25_collect_url_ssrf_184ext_no_mcp_and_loopback_bridge() {
+    let base = temp_base("mcp25_collect_url");
+    let state_dir = base.join("state");
+    let lib_dir = base.join("Collect.trovelib");
+    let other_lib = base.join("Other.trovelib");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    {
+        let mut store = trove_store::Store::create_managed(&lib_dir, "Collect").unwrap();
+        store
+            .create_folders_batch(
+                &[
+                    mk_folder("F_PUB", None, "Public", true),
+                    mk_folder("F_SEC", None, "Hidden", false),
+                ],
+                "folders",
+            )
+            .unwrap();
+        let _other = trove_store::Store::create_managed(&other_lib, "Other").unwrap();
+    }
+
+    let mut sess = Session::new(
+        lib_dir.clone(),
+        None,
+        Some(state_dir.clone()),
+        false,
+        true,
+        None,
+        None,
+    );
+
+    // 1. Reject non-http(s), credentials, SSRF private/loopback/metadata/IPv6/NAT64, executables, unknown ext
+    for bad_url in [
+        "file:///etc/passwd",
+        "ftp://example.com/a.png",
+        "javascript:alert(1)",
+        "data:image/png;base64,AAAA",
+        "https://user:pass@example.com/a.png",
+        "http://127.0.0.1/a.png",
+        "http://localhost:8080/a.png",
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.1/a.png",
+        "http://192.168.1.1/a.png",
+        "http://172.16.0.5/a.png",
+        "http://[::1]/a.png",
+        "http://[::ffff:127.0.0.1]/a.png",
+        "http://[64:ff9b::10.0.0.1]/a.png",
+        "https://example.com/payload.sh",
+        "https://example.com/installer.dmg",
+        "https://example.com/img?format=exe",
+        "https://example.com/bad.xyzunknown",
+    ] {
+        assert!(
+            call_tool(
+                &mut sess,
+                "collect_url",
+                json!({"url": bad_url}).as_object().unwrap(),
+            )
+            .is_err(),
+            "collect_url MUST reject {bad_url}"
+        );
+    }
+
+    // 2. Reject hidden NO_MCP target folder
+    assert!(call_tool(
+        &mut sess,
+        "collect_url",
+        json!({"url": "https://example.com/art.png", "folder_id": "F_SEC"})
+            .as_object()
+            .unwrap(),
+    )
+    .is_err());
+
+    // 3. Accept 184-ext creative URLs & extensionless CDN URLs in dry_run=true preview
+    let dry = call_tool(
+        &mut sess,
+        "collect_url",
+        json!({
+            "urls": [
+                "https://images.unsplash.com/photo-123456?w=1080",
+                "https://cdn.example.com/model.glb",
+                "https://cdn.example.com/poster.webp",
+            ],
+            "folder_id": "F_PUB",
+            "tags": ["ref"],
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dry["dry_run"], json!(true));
+    assert_eq!(dry["itemCount"], json!(3));
+
+    // 4. `dry_run=false` with no running GUI -> structured `gui_not_running`
+    let no_gui = call_tool(
+        &mut sess,
+        "collect_url",
+        json!({"url": "https://93.184.216.34/pic.png", "dry_run": false})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(no_gui["ok"], json!(false));
+    assert_eq!(no_gui["code"], json!("gui_not_running"));
+
+    // 5. `dry_run=false` with GUI running a DIFFERENT library -> structured `library_mismatch`
+    std::fs::write(
+        state_dir.join("ingest-runtime.json"),
+        serde_json::to_vec(&json!({
+            "pid": 1111,
+            "host": "127.0.0.1",
+            "port": 1,
+            "libraryPath": other_lib.to_string_lossy(),
+            "authRequired": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mismatch = call_tool(
+        &mut sess,
+        "collect_url",
+        json!({"url": "https://93.184.216.34/pic.png", "dry_run": false})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mismatch["ok"], json!(false));
+    assert_eq!(mismatch["code"], json!("library_mismatch"));
+
+    // 6. `dry_run=false` with mock loopback `/api/collect` matching library + X-Trove-Token -> succeeds!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(
+        state_dir.join("ingest-runtime.json"),
+        serde_json::to_vec(&json!({
+            "pid": 2222,
+            "host": "127.0.0.1",
+            "port": port,
+            "libraryPath": lib_dir.to_string_lossy(),
+            "authRequired": true,
+            "token": "tok_collect_123",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+        assert!(req_str.starts_with("POST /api/collect HTTP/1.1"));
+        assert!(req_str.contains("X-Trove-Token: tok_collect_123"));
+        assert!(req_str.contains("https://93.184.216.34/pic.png"));
+        let resp_body = r#"{"status":"ok","data":{"imported":1,"ids":["COL_01"],"skipped":[],"enlarged":0,"matched":0}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let ok_res = call_tool(
+        &mut sess,
+        "collect_url",
+        json!({
+            "url": "https://93.184.216.34/pic.png",
+            "folder_id": "F_PUB",
+            "tags": ["web"],
+            "dry_run": false,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    srv.join().unwrap();
+    assert_eq!(ok_res["ok"], json!(true));
+    assert_eq!(ok_res["imported"], json!(1));
+    assert_eq!(ok_res["ids"], json!(["COL_01"]));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp25_moodboard_update_stack_update_dissolve_and_video_bookmarks_with_no_mcp() {
+    let base = temp_base("mcp25_workflows");
+    let lib_dir = base.join("Workflow25.trovelib");
+    let bmp = make_wave_bmp(48, 48, 0, false);
+
+    {
+        let mut store = trove_store::Store::create_managed(&lib_dir, "Workflow25").unwrap();
+        store
+            .create_folders_batch(
+                &[
+                    mk_folder("F_PUB", None, "Public", true),
+                    mk_folder("F_SEC", None, "Secret", false),
+                ],
+                "folders",
+            )
+            .unwrap();
+        store
+            .upsert_assets_batch(
+                &[
+                    mk_asset_rich(&lib_dir, "P1", "Clip1", "bmp", &bmp, vec!["F_PUB"], vec![], 1000, 4, 1, false, None, None, vec![]),
+                    mk_asset_rich(&lib_dir, "P2", "Clip2", "bmp", &bmp, vec!["F_PUB"], vec![], 1001, 5, 1, false, None, None, vec![]),
+                    mk_asset_rich(&lib_dir, "P3", "Clip3", "bmp", &bmp, vec!["F_PUB"], vec![], 1002, 3, 0, false, None, None, vec![]),
+                    mk_asset_rich(&lib_dir, "S1", "Sec1", "bmp", &bmp, vec!["F_SEC"], vec![], 1003, 5, 1, false, None, None, vec![]),
+                    mk_asset_rich(&lib_dir, "S2", "Sec2", "bmp", &bmp, vec!["F_SEC"], vec![], 1004, 5, 1, false, None, None, vec![]),
+                ],
+                "seed",
+            )
+            .unwrap();
+
+        // Seed a moodboard that contains BOTH a visible node (P1) and a hidden NO_MCP node (S1)!
+        store
+            .mutate_workflow(
+                &trove_store::WorkflowMutation::UpsertMoodboard(trove_store::MoodboardRow {
+                    id: "mb_mixed".into(),
+                    name: "Initial Board".into(),
+                    canvas_state_json: None,
+                    updated_at_ms: 1000,
+                    nodes: vec![
+                        trove_store::MoodboardNodeRow {
+                            id: "n_p1".into(),
+                            board_id: "mb_mixed".into(),
+                            asset_id: "P1".into(),
+                            x: 0.0,
+                            y: 0.0,
+                            w: 200.0,
+                            h: 200.0,
+                            z_index: 0,
+                            note: String::new(),
+                            rotation: 0.0,
+                            locked: false,
+                            kind: "asset".into(),
+                            meta_json: None,
+                        },
+                        trove_store::MoodboardNodeRow {
+                            id: "n_s1".into(),
+                            board_id: "mb_mixed".into(),
+                            asset_id: "S1".into(),
+                            x: 300.0,
+                            y: 0.0,
+                            w: 200.0,
+                            h: 200.0,
+                            z_index: 1,
+                            note: "top-secret".into(),
+                            rotation: 0.0,
+                            locked: false,
+                            kind: "asset".into(),
+                            meta_json: None,
+                        },
+                    ],
+                }),
+                "seed mixed moodboard",
+            )
+            .unwrap();
+
+        // Seed a hidden-only stack and a mixed stack directly in store
+        store
+            .mutate_workflow(
+                &trove_store::WorkflowMutation::UpsertStack(trove_store::StackRow {
+                    id: "stk_sec_only".into(),
+                    name: "SecretStack".into(),
+                    lead_asset_id: "S1".into(),
+                    created_at_ms: 1000,
+                    member_ids: vec!["S1".into(), "S2".into()],
+                }),
+                "seed secret stack",
+            )
+            .unwrap();
+        store
+            .mutate_workflow(
+                &trove_store::WorkflowMutation::UpsertStack(trove_store::StackRow {
+                    id: "stk_mixed".into(),
+                    name: "MixedStack".into(),
+                    lead_asset_id: "P1".into(),
+                    created_at_ms: 1001,
+                    member_ids: vec!["P1".into(), "S1".into()],
+                }),
+                "seed mixed stack",
+            )
+            .unwrap();
+    }
+
+    let mut sess = Session::new(lib_dir.clone(), None, None, false, true, None, None);
+
+    // 1. `moodboard_update`: add P2, rename board, attempt removing hidden node ID -> hidden node MUST remain untouched in SQLite!
+    let mb_dry = call_tool(
+        &mut sess,
+        "moodboard_update",
+        json!({"id": "mb_mixed", "name": "Curated Board", "add_item_ids": ["P2"], "remove_node_ids": ["n_s1"]})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mb_dry["dry_run"], json!(true));
+    assert_eq!(mb_dry["visibleNodeCount"], json!(2));
+    assert_eq!(mb_dry["removedCount"], json!(0), "hidden node n_s1 MUST NOT be removed");
+
+    // Trying to add or remove a NO_MCP item ID fails closed
+    assert!(call_tool(
+        &mut sess,
+        "moodboard_update",
+        json!({"id": "mb_mixed", "add_item_ids": ["S1"]}).as_object().unwrap(),
+    )
+    .is_err());
+
+    let mb_ok = call_tool(
+        &mut sess,
+        "moodboard_update",
+        json!({"id": "mb_mixed", "name": "Curated Board", "add_item_ids": ["P2"], "dry_run": false})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mb_ok["dry_run"], json!(false));
+    assert_eq!(mb_ok["name"], json!("Curated Board"));
+    assert_eq!(mb_ok["visibleNodeCount"], json!(2));
+
+    // Verify in SQLite that hidden node `n_s1` was preserved untouched while `P2` was added!
+    {
+        let lib = sess.lib_mut().unwrap();
+        let mtx = lib.store.as_ref().unwrap();
+        let store = mtx.lock().unwrap();
+        let cnt: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM moodboard_nodes WHERE board_id = 'mb_mixed'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 3, "2 visible + 1 preserved hidden node");
+        let sec_exists: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM moodboard_nodes WHERE id = 'n_s1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sec_exists, 1);
+    }
+
+    // 2. `stack_create` -> `stack_update` -> `stack_dissolve` + NO_MCP isolation
+    let sc = call_tool(
+        &mut sess,
+        "stack_create",
+        json!({"ids": ["P1", "P2"], "name": "Shots", "dry_run": false})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    let sid = sc["id"].as_str().unwrap().to_string();
+
+    let su_dry = call_tool(
+        &mut sess,
+        "stack_update",
+        json!({"id": sid, "name": "Hero Shots", "add_ids": ["P3"], "lead_id": "P3"})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(su_dry["dry_run"], json!(true));
+    assert_eq!(su_dry["memberCount"], json!(3));
+
+    let su_ok = call_tool(
+        &mut sess,
+        "stack_update",
+        json!({"id": sid, "name": "Hero Shots", "add_ids": ["P3"], "lead_id": "P3", "dry_run": false})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(su_ok["dry_run"], json!(false));
+    assert_eq!(su_ok["leadId"], json!("P3"));
+    assert_eq!(su_ok["memberCount"], json!(3));
+
+    // Reject reducing below 2 members
+    assert!(call_tool(
+        &mut sess,
+        "stack_update",
+        json!({"id": sid, "ids": ["P1"], "dry_run": false}).as_object().unwrap(),
+    )
+    .is_err());
+
+    // Hidden-only stack -> zero-oracle not found; mixed stack -> privacy refusal!
+    let err_sec_stk = call_tool(
+        &mut sess,
+        "stack_dissolve",
+        json!({"id": "stk_sec_only", "dry_run": false}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    let err_miss_stk = call_tool(
+        &mut sess,
+        "stack_dissolve",
+        json!({"id": "stk_nonexistent", "dry_run": false}).as_object().unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_sec_stk.replace("stk_sec_only", "X"),
+        err_miss_stk.replace("stk_nonexistent", "X")
+    );
+    assert!(call_tool(
+        &mut sess,
+        "stack_update",
+        json!({"id": "stk_mixed", "name": "Hack", "dry_run": false}).as_object().unwrap(),
+    )
+    .is_err());
+    assert!(call_tool(
+        &mut sess,
+        "stack_dissolve",
+        json!({"id": "stk_mixed", "dry_run": false}).as_object().unwrap(),
+    )
+    .is_err());
+
+    // Dissolve public stack cleanly
+    let sd_ok = call_tool(
+        &mut sess,
+        "stack_dissolve",
+        json!({"id": sid, "dry_run": false}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sd_ok["dissolved"], json!(true));
+    assert!(call_tool(
+        &mut sess,
+        "stack_dissolve",
+        json!({"id": sid}).as_object().unwrap(),
+    )
+    .is_err());
+
+    // 3. `video_bookmarks_get` & `video_bookmarks_mutate` (add, sort, remove, clear + NO_MCP)
+    let bm0 = call_tool(&mut sess, "video_bookmarks_get", json!({"id": "P1"}).as_object().unwrap()).unwrap();
+    assert_eq!(bm0["count"], json!(0));
+
+    let bm_dry = call_tool(
+        &mut sess,
+        "video_bookmarks_mutate",
+        json!({
+            "id": "P1",
+            "mode": "add",
+            "bookmarks": [
+                {"id": "b2", "ts": 42.5, "endTs": 55.0, "label": "Climax", "note": "Great cut", "color": "rose"},
+                {"id": "b1", "ts": 10.0, "label": "Intro", "color": "teal"},
+            ]
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bm_dry["dry_run"], json!(true));
+    assert_eq!(bm_dry["nextCount"], json!(2));
+
+    let bm_add = call_tool(
+        &mut sess,
+        "video_bookmarks_mutate",
+        json!({
+            "id": "P1",
+            "mode": "add",
+            "bookmarks": [
+                {"id": "b2", "ts": 42.5, "endTs": 55.0, "label": "Climax", "note": "Great cut", "color": "rose"},
+                {"id": "b1", "ts": 10.0, "label": "Intro", "color": "teal"},
+            ],
+            "dry_run": false,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bm_add["count"], json!(2));
+    assert_eq!(bm_add["bookmarks"][0]["id"], json!("b1"), "sorted by timestampSeconds");
+    assert_eq!(bm_add["bookmarks"][1]["endTs"], json!(55.0));
+
+    let bm_get = call_tool(&mut sess, "video_bookmarks_get", json!({"id": "P1"}).as_object().unwrap()).unwrap();
+    assert_eq!(bm_get["count"], json!(2));
+
+    let bm_rem = call_tool(
+        &mut sess,
+        "video_bookmarks_mutate",
+        json!({"id": "P1", "mode": "remove", "remove_ids": ["b1"], "dry_run": false})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bm_rem["count"], json!(1));
+    assert_eq!(bm_rem["bookmarks"][0]["id"], json!("b2"));
+
+    // NO_MCP zero-oracle guard on video_bookmarks_get & mutate
+    assert!(call_tool(&mut sess, "video_bookmarks_get", json!({"id": "S1"}).as_object().unwrap()).is_err());
+    assert!(call_tool(
+        &mut sess,
+        "video_bookmarks_mutate",
+        json!({"id": "S1", "mode": "clear", "dry_run": false}).as_object().unwrap(),
+    )
+    .is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp25_new_resources_text_bookmarks_completion_complete_and_http_session_id() {
+    let base = temp_base("mcp25_proto_res");
+    let lib_dir = base.join("Proto25.trovelib");
+    let bmp = make_wave_bmp(32, 32, 0, false);
+
+    {
+        let mut store = trove_store::Store::create_managed(&lib_dir, "Proto25").unwrap();
+        store
+            .create_folders_batch(
+                &[
+                    mk_folder("F_PUB", None, "EditorialPub", true),
+                    mk_folder("F_SEC", None, "SecretVaultFolder", false),
+                ],
+                "folders",
+            )
+            .unwrap();
+        let mut pub_item = mk_asset_rich(
+            &lib_dir,
+            "PUB_TXT",
+            "StoryDoc",
+            "bmp",
+            &bmp,
+            vec!["F_PUB"],
+            vec!["editorial", "cinema"],
+            2000,
+            5,
+            1,
+            false,
+            None,
+            Some("OCR Banner Line"),
+            vec![],
+        );
+        pub_item.ai_meta = Some(trove_store::AssetAiMetaRow {
+            asset_id: "PUB_TXT".into(),
+            generator: Some("ComfyUI".into()),
+            prompt: "cinematic".into(),
+            negative_prompt: String::new(),
+            model_name: Some("FluxPro".into()),
+            model_hash: None,
+            sampler: None,
+            scheduler: None,
+            seed: None,
+            steps: None,
+            cfg_scale: None,
+            loras_json: None,
+            workflow_json: None,
+            raw_params_text: None,
+        });
+        let mut sec_item = mk_asset_rich(
+            &lib_dir,
+            "SEC_TXT",
+            "PrivateDoc",
+            "bmp",
+            &bmp,
+            vec!["F_SEC"],
+            vec!["secret_tag_only"],
+            2001,
+            5,
+            1,
+            false,
+            None,
+            Some("TopSecretOCR"),
+            vec![],
+        );
+        sec_item.ai_meta = Some(trove_store::AssetAiMetaRow {
+            asset_id: "SEC_TXT".into(),
+            generator: Some("SecretGenOnly".into()),
+            prompt: "classified".into(),
+            negative_prompt: String::new(),
+            model_name: Some("SecretModel".into()),
+            model_hash: None,
+            sampler: None,
+            scheduler: None,
+            seed: None,
+            steps: None,
+            cfg_scale: None,
+            loras_json: None,
+            workflow_json: None,
+            raw_params_text: None,
+        });
+        store
+            .upsert_assets_batch(&[pub_item, sec_item], "seed")
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO asset_text_content(asset_id, source_kind, chunk_index, ts_start_sec, ts_end_sec, lang, text, updated_at_ms) \
+                 VALUES ('PUB_TXT', 'transcript', 0, 1.5, 4.0, 'en', 'Hello from transcript chunk', 2000), \
+                        ('SEC_TXT', 'transcript', 0, 0.0, 2.0, 'en', 'Secret transcript', 2001)",
+                [],
+            )
+            .unwrap();
+        store
+            .workflow_mutate_json(
+                "video_bookmarks.set",
+                r#"{"assetId":"PUB_TXT","bookmarks":[{"id":"bm1","ts":12.5,"label":"Beat Drop"}]}"#,
+            )
+            .unwrap();
+        store
+            .workflow_mutate_json(
+                "video_bookmarks.set",
+                r#"{"assetId":"SEC_TXT","bookmarks":[{"id":"bm_sec","ts":3.0,"label":"SecretMark"}]}"#,
+            )
+            .unwrap();
+    }
+
+    let mut sess = Session::new(lib_dir.clone(), None, None, false, false, None, None);
+
+    // 1. `initialize` advertises `completions` capability
+    let init = handle_msg(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+    )
+    .unwrap();
+    assert!(init["result"]["capabilities"]["completions"].is_object());
+
+    // 2. New Resources: `trove://item/{id}/text` & `trove://item/{id}/bookmarks` + NO_MCP block
+    let r_txt = handle_msg(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "trove://item/PUB_TXT/text"}}),
+    )
+    .unwrap();
+    let txt_body: Value = serde_json::from_str(r_txt["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(txt_body["hasText"], json!(true));
+    assert!(txt_body["fullText"].as_str().unwrap().contains("Hello from transcript chunk"));
+    assert!(txt_body["fullText"].as_str().unwrap().contains("OCR Banner Line"));
+    assert_eq!(txt_body["chunkCount"], json!(1));
+
+    let r_txt_sec = handle_msg(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "trove://item/SEC_TXT/text"}}),
+    )
+    .unwrap();
+    assert!(r_txt_sec["error"].is_object());
+
+    let r_bm = handle_msg(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "trove://item/PUB_TXT/bookmarks"}}),
+    )
+    .unwrap();
+    let bm_body: Value = serde_json::from_str(r_bm["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bm_body["count"], json!(1));
+    assert_eq!(bm_body["bookmarks"][0]["label"], json!("Beat Drop"));
+
+    let r_bm_sec = handle_msg(
+        &mut sess,
+        &json!({"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "trove://item/SEC_TXT/bookmarks"}}),
+    )
+    .unwrap();
+    assert!(r_bm_sec["error"].is_object());
+
+    // 3. `completion/complete` for tags, folders, fields, item IDs, generators (ZERO NO_MCP leak!)
+    let c_tag = handle_msg(
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0", "id": 10, "method": "completion/complete",
+            "params": {"ref": {"type": "ref/prompt", "name": "organize_inbox"}, "argument": {"name": "tag", "value": ""}}
+        }),
+    )
+    .unwrap();
+    let tag_vals: Vec<&str> = c_tag["result"]["completion"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(tag_vals.contains(&"editorial"));
+    assert!(!tag_vals.contains(&"secret_tag_only"), "NO_MCP tag leaked: {tag_vals:?}");
+
+    let c_folder = handle_msg(
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0", "id": 11, "method": "completion/complete",
+            "params": {"ref": {"type": "ref/prompt", "name": "curate_review"}, "argument": {"name": "folder", "value": ""}}
+        }),
+    )
+    .unwrap();
+    let folder_vals: Vec<&str> = c_folder["result"]["completion"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(folder_vals.contains(&"EditorialPub"));
+    assert!(!folder_vals.contains(&"SecretVaultFolder"));
+    assert!(!folder_vals.contains(&"F_SEC"));
+
+    let c_field = handle_msg(
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0", "id": 12, "method": "completion/complete",
+            "params": {"ref": {"type": "ref/tool", "name": "search_items"}, "argument": {"name": "field", "value": "st"}}
+        }),
+    )
+    .unwrap();
+    let field_vals: Vec<&str> = c_field["result"]["completion"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(field_vals.contains(&"steps") && field_vals.contains(&"fontStyle"), "{field_vals:?}");
+
+    let c_id = handle_msg(
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0", "id": 13, "method": "completion/complete",
+            "params": {"ref": {"type": "ref/resource", "uri": "trove://item/{id}/text"}, "argument": {"name": "id", "value": ""}}
+        }),
+    )
+    .unwrap();
+    let id_vals: Vec<&str> = c_id["result"]["completion"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(id_vals, vec!["PUB_TXT"]);
+
+    let c_gen = handle_msg(
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0", "id": 14, "method": "completion/complete",
+            "params": {"ref": {"type": "ref/prompt", "name": "aigc_audit"}, "argument": {"name": "generator", "value": ""}}
+        }),
+    )
+    .unwrap();
+    let gen_vals: Vec<&str> = c_gen["result"]["completion"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(gen_vals, vec!["ComfyUI"]);
+
+    // 4. Streamable HTTP `Mcp-Session-Id` lifecycle: issue on initialize -> validate -> DELETE -> 404 after close!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let lib_for_srv = lib_dir.clone();
+    let srv = thread::spawn(move || {
+        let sessions = http_transport::HttpSessionRegistry::new();
+        let mut http_sess = Session::new(lib_for_srv, None, None, false, false, None, None);
+        for _ in 0..5 {
+            let (stream, _) = listener.accept().unwrap();
+            http_transport::handle_http_connection_with_sessions(
+                stream,
+                port,
+                None,
+                &sessions,
+                |msg| handle_msg(&mut http_sess, msg),
+            );
+        }
+    });
+
+    let send_raw = |raw: &str| -> String {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.write_all(raw.as_bytes()).unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 4a. Initialize mints Mcp-Session-Id
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
+    let r_init = send_raw(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{init_body}",
+        init_body.len()
+    ));
+    assert!(r_init.starts_with("HTTP/1.1 200 "), "{r_init}");
+    let sid = r_init
+        .lines()
+        .find_map(|l| l.strip_prefix("Mcp-Session-Id:").map(|v| v.trim().to_string()))
+        .expect("initialize response MUST include Mcp-Session-Id header");
+    assert!(sid.starts_with("trove_mcp_"), "sid={sid}");
+    assert!(!r_init.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+    // 4b. Valid Mcp-Session-Id succeeds and echoes header
+    let ping_body = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+    let r_ping = send_raw(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nMcp-Session-Id: {sid}\r\nContent-Length: {}\r\n\r\n{ping_body}",
+        ping_body.len()
+    ));
+    assert!(r_ping.starts_with("HTTP/1.1 200 "), "{r_ping}");
+    assert!(r_ping.contains(&format!("Mcp-Session-Id: {sid}")));
+
+    // 4c. Unknown/forged Mcp-Session-Id -> 404 Not Found
+    let r_forged = send_raw(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nMcp-Session-Id: trove_mcp_forged\r\nContent-Length: {}\r\n\r\n{ping_body}",
+        ping_body.len()
+    ));
+    assert!(r_forged.starts_with("HTTP/1.1 404 "), "{r_forged}");
+
+    // 4d. DELETE /mcp closes session -> 200 OK
+    let r_del = send_raw(&format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nMcp-Session-Id: {sid}\r\n\r\n"
+    ));
+    assert!(r_del.starts_with("HTTP/1.1 200 "), "{r_del}");
+    assert!(r_del.contains("\"closed\":true"));
+
+    // 4e. Using terminated session -> 404 Not Found
+    let r_after = send_raw(&format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nMcp-Session-Id: {sid}\r\nContent-Length: {}\r\n\r\n{ping_body}",
+        ping_body.len()
+    ));
+    assert!(r_after.starts_with("HTTP/1.1 404 "), "{r_after}");
+
+    srv.join().unwrap();
     let _ = std::fs::remove_dir_all(&base);
 }

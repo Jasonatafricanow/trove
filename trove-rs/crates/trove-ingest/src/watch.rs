@@ -19,7 +19,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use trove_core::cache::stat_mtime_ns;
 use trove_core::platform::{
-    canonicalize_best_effort, is_junk_name, norm_path_str, path_is_inside, stable_library_key_in,
+    canonicalize_best_effort, is_junk_name, norm_path_str, path_is_inside,
+    resolve_library_identity_in, stable_library_key_in,
 };
 use trove_core::{detect_library_mode, Library, LibraryMode};
 use trove_store::aux_db::WatchLedgerDb;
@@ -165,6 +166,35 @@ pub struct WatchRule {
     pub auto_tags: Vec<String>,
     #[serde(default, rename = "importExisting", alias = "import_existing")]
     pub import_existing: bool,
+    /// Optional owning library key (`TrovePaths.libraryKey` / `stable_library_key_in`, e.g. `lib_<16hex>`).
+    /// `None` preserves backward compatibility with legacy global `watch-rules.json` entries.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "libraryId",
+        alias = "library_id",
+        alias = "libraryKey",
+        alias = "library_key"
+    )]
+    pub library_id: Option<String>,
+}
+
+impl WatchRule {
+    /// Returns `true` when this rule belongs to `current_library_id` (or is an unscoped legacy rule).
+    pub fn matches_library_id(&self, current_library_id: Option<&str>) -> bool {
+        let Some(owner) = self
+            .library_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return true;
+        };
+        current_library_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|cur| cur == owner)
+    }
 }
 
 fn default_true() -> bool {
@@ -175,12 +205,32 @@ fn default_true() -> bool {
 pub struct WatchConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Optional per-library watch enable toggle keyed by `stable_library_key` (`lib_<16hex>`).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        rename = "enabledByLibraryKey",
+        alias = "enabledByLibraryId",
+        alias = "enabled_by_library_key",
+        alias = "enabled_by_library_id"
+    )]
+    pub enabled_by_library_key: BTreeMap<String, bool>,
     #[serde(default, rename = "collectDefaultFolderId", alias = "defaultFolderId")]
     pub collect_default_folder_id: Option<String>,
     #[serde(default, rename = "collectDefaultTags", alias = "defaultTags")]
     pub collect_default_tags: Vec<String>,
     #[serde(default)]
     pub rules: Vec<WatchRule>,
+    /// Optional per-library rule map preserved losslessly if persisted by external callers.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        rename = "rulesByLibraryKey",
+        alias = "rulesByLibraryId",
+        alias = "rules_by_library_key",
+        alias = "rules_by_library_id"
+    )]
+    pub rules_by_library_key: BTreeMap<String, Vec<WatchRule>>,
 }
 
 /// Check whether a filename is an in-progress temporary download / junk / unsupported file.
@@ -1388,6 +1438,55 @@ struct WorkerState {
     last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct BoundLibraryIds {
+    stable_key: String,
+    legacy_key: String,
+    manifest_id: Option<String>,
+}
+
+impl BoundLibraryIds {
+    fn resolve(state_dir: &Path, lib_path: &Path) -> Self {
+        let ident = resolve_library_identity_in(state_dir, lib_path);
+        let manifest_id = probe_library(lib_path, Some(state_dir))
+            .library_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            stable_key: ident.library_key,
+            legacy_key: ident.legacy_library_key,
+            manifest_id,
+        }
+    }
+
+    fn matches_key(&self, raw: &str) -> bool {
+        let key = raw.trim();
+        if key.is_empty() {
+            return true;
+        }
+        key == self.stable_key
+            || (!self.legacy_key.is_empty() && key == self.legacy_key)
+            || self.manifest_id.as_deref().is_some_and(|m| m == key)
+    }
+
+    fn lookup_bool(&self, map: &BTreeMap<String, bool>) -> Option<bool> {
+        if let Some(&v) = map.get(&self.stable_key) {
+            return Some(v);
+        }
+        if !self.legacy_key.is_empty() {
+            if let Some(&v) = map.get(&self.legacy_key) {
+                return Some(v);
+            }
+        }
+        if let Some(ref mid) = self.manifest_id {
+            if let Some(&v) = map.get(mid) {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
 /// Manages `watch-rules.json`, persistent dedup ledger, single `FSEventStream`
 /// (shared between Watch Folder rules and bound `LibraryMode::InPlace` root), and `StabilityGate`.
 pub struct WatchEngine {
@@ -1395,6 +1494,7 @@ pub struct WatchEngine {
     config: WatchConfig,
     lib_path: Option<PathBuf>,
     lib_mode: Option<LibraryMode>,
+    bound_ids: Option<BoundLibraryIds>,
     handler: Arc<dyn WatchBatchHandler>,
     cmd_tx: Option<mpsc::Sender<EngineCmd>>,
     stream: Option<ActiveStream>,
@@ -1410,6 +1510,7 @@ impl WatchEngine {
             config: cfg,
             lib_path: None,
             lib_mode: None,
+            bound_ids: None,
             handler,
             cmd_tx: None,
             stream: None,
@@ -1457,6 +1558,70 @@ impl WatchEngine {
         &self.config
     }
 
+    pub fn bound_library_id(&self) -> Option<&str> {
+        self.bound_ids.as_ref().map(|ids| ids.stable_key.as_str())
+    }
+
+    fn rule_matches_bound_ids(rule: &WatchRule, bound_ids: Option<&BoundLibraryIds>) -> bool {
+        let Some(owner) = rule
+            .library_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            // Legacy unscoped watch rule without `libraryId`: keep backward-compatible matching.
+            return true;
+        };
+        bound_ids.is_some_and(|ids| ids.matches_key(owner))
+    }
+
+    fn effective_enabled_for_bound(&self) -> bool {
+        if let Some(ref ids) = self.bound_ids {
+            if let Some(v) = ids.lookup_bool(&self.config.enabled_by_library_key) {
+                return v;
+            }
+        }
+        self.config.enabled
+    }
+
+    fn matching_rules_for_bound(&self) -> Vec<WatchRule> {
+        let bound_ids = self.bound_ids.as_ref();
+        let mut out: Vec<WatchRule> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for r in &self.config.rules {
+            if bound_ids.is_none() || Self::rule_matches_bound_ids(r, bound_ids) {
+                if seen_ids.insert(r.id.clone()) {
+                    out.push(r.clone());
+                }
+            }
+        }
+        if let Some(ids) = bound_ids {
+            for (k, list) in &self.config.rules_by_library_key {
+                if !ids.matches_key(k) {
+                    continue;
+                }
+                for r in list {
+                    if !Self::rule_matches_bound_ids(r, bound_ids) {
+                        continue;
+                    }
+                    if seen_ids.insert(r.id.clone()) {
+                        let mut stamped = r.clone();
+                        if stamped
+                            .library_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            stamped.library_id = Some(ids.stable_key.clone());
+                        }
+                        out.push(stamped);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn inplace_watch_root(&self) -> Option<PathBuf> {
         if self.lib_mode != Some(LibraryMode::InPlace) {
             return None;
@@ -1469,7 +1634,8 @@ impl WatchEngine {
     }
 
     fn should_run_workers(&self) -> bool {
-        (self.config.enabled && self.lib_path.is_some()) || self.inplace_watch_root().is_some()
+        (self.effective_enabled_for_bound() && self.lib_path.is_some())
+            || self.inplace_watch_root().is_some()
     }
 
     pub fn bind_library(&mut self, lib_path: Option<PathBuf>) {
@@ -1496,6 +1662,9 @@ impl WatchEngine {
         mode: Option<LibraryMode>,
     ) {
         self.stop();
+        self.bound_ids = lib_path
+            .as_deref()
+            .map(|p| BoundLibraryIds::resolve(&self.state_dir, p));
         self.lib_path = lib_path;
         self.lib_mode = mode;
         if self.should_run_workers() {
@@ -1504,9 +1673,11 @@ impl WatchEngine {
     }
 
     /// Validate, persist, and apply a new `WatchConfig`.
-    /// Enforces strict directory & loop-guard validation on enabled rules while tolerating
-    /// disabled rules pointing to temporarily offline/unplugged external drives.
+    /// Enforces strict directory & loop-guard validation on enabled rules matching the currently
+    /// bound library while tolerating disabled rules or rules scoped to other libraries (e.g.
+    /// temporarily offline external drives or directories bound as another In-Place library).
     pub fn configure(&mut self, mut cfg: WatchConfig) -> Result<WatchConfig, String> {
+        let bound_ids = self.bound_ids.as_ref();
         let mut seen_ids = HashSet::new();
         for (i, rule) in cfg.rules.iter_mut().enumerate() {
             if rule.id.trim().is_empty() {
@@ -1526,10 +1697,18 @@ impl WatchEngine {
                     rule.folder_id = None;
                 }
             }
-            if rule.enabled {
+            rule.library_id = rule
+                .library_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let applies_to_bound = Self::rule_matches_bound_ids(rule, bound_ids);
+            if rule.enabled && applies_to_bound {
                 let canon = validate_watch_dir(&rule.dir, self.lib_path.as_deref())?;
                 rule.dir = canon.to_string_lossy().into_owned();
-            } else {
+            } else if applies_to_bound {
                 // Skip strict existence check on disabled rules (e.g. unplugged external drives)
                 // so one offline drive never blocks editing/saving other rules.
                 let trimmed = rule.dir.trim();
@@ -1538,6 +1717,9 @@ impl WatchEngine {
                 } else {
                     rule.dir = trimmed.to_string();
                 }
+            } else {
+                // Rule belongs to another library: preserve path without validating against current library.
+                rule.dir = rule.dir.trim().to_string();
             }
         }
 
@@ -1560,25 +1742,34 @@ impl WatchEngine {
 
     pub fn status(&self) -> WatchRuntimeStatus {
         let st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-        let active_rules = self
-            .config
-            .rules
-            .iter()
-            .filter(|r| r.enabled && validate_watch_dir(&r.dir, self.lib_path.as_deref()).is_ok())
-            .count();
+        let effective_enabled = self.effective_enabled_for_bound();
+        let scoped_rules = self.matching_rules_for_bound();
+        let active_rules = if effective_enabled && self.lib_path.is_some() {
+            scoped_rules
+                .iter()
+                .filter(|r| {
+                    r.enabled && validate_watch_dir(&r.dir, self.lib_path.as_deref()).is_ok()
+                })
+                .count()
+        } else {
+            0
+        };
         let inplace_root = self
             .inplace_watch_root()
             .map(|p| p.to_string_lossy().into_owned());
         let inplace_watching = inplace_root.is_some() && self.worker.is_some();
+        let mut scoped_cfg = self.config.clone();
+        scoped_cfg.enabled = effective_enabled;
+        scoped_cfg.rules = scoped_rules;
         WatchRuntimeStatus {
-            enabled: self.config.enabled,
+            enabled: effective_enabled,
             running: self.worker.is_some(),
             backend: if cfg!(target_os = "macos") {
                 "fsevents"
             } else {
                 "poll"
             },
-            rules_count: self.config.rules.len(),
+            rules_count: scoped_cfg.rules.len(),
             active_rules,
             pending_files: st.pending_files,
             last_scan_at: st.last_scan_at,
@@ -1586,7 +1777,7 @@ impl WatchEngine {
             last_error: st.last_error.clone(),
             inplace_watching,
             inplace_root,
-            config: self.config.clone(),
+            config: scoped_cfg,
         }
     }
 
@@ -1611,13 +1802,13 @@ impl WatchEngine {
         let inplace_root = self.inplace_watch_root();
 
         let mut active: Vec<(WatchRule, PathBuf)> = Vec::new();
-        if self.config.enabled {
-            for rule in &self.config.rules {
+        if self.effective_enabled_for_bound() {
+            for rule in self.matching_rules_for_bound() {
                 if !rule.enabled {
                     continue;
                 }
                 if let Ok(canon) = validate_watch_dir(&rule.dir, Some(lib_path)) {
-                    active.push((rule.clone(), canon));
+                    active.push((rule, canon));
                 }
             }
         }
@@ -2179,7 +2370,9 @@ mod tests {
                     preserve_subdirs: false,
                     auto_tags: vec!["watched".into()],
                     import_existing: false,
+                    library_id: None,
                 }],
+                ..Default::default()
             })
             .unwrap();
 
@@ -2519,6 +2712,7 @@ mod tests {
                         preserve_subdirs: false,
                         auto_tags: vec![],
                         import_existing: false,
+                        library_id: None,
                     },
                     WatchRule {
                         id: "offline_disabled".into(),
@@ -2529,8 +2723,10 @@ mod tests {
                         preserve_subdirs: false,
                         auto_tags: vec![],
                         import_existing: false,
+                        library_id: None,
                     },
                 ],
+                ..Default::default()
             })
             .expect("disabled offline rule must not block saving other rules");
 
@@ -2554,7 +2750,9 @@ mod tests {
                     preserve_subdirs: false,
                     auto_tags: vec![],
                     import_existing: false,
+                    library_id: None,
                 }],
+                ..Default::default()
             })
             .expect_err("enabled missing rule must still be rejected");
         assert!(err.contains("不存在"), "{err}");
@@ -2614,6 +2812,7 @@ mod tests {
                 preserve_subdirs: false,
                 auto_tags: vec![],
                 import_existing: true,
+                library_id: None,
             },
             canon_watch.clone(),
         )];
@@ -2641,6 +2840,135 @@ mod tests {
         assert!(safe_watch_event_file(&good_file, &rules, &canon_lib).is_some());
         assert!(safe_watch_event_file(&in_root_link, &rules, &canon_lib).is_some());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v095_watch_rules_isolated_per_library_with_legacy_compat() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "trove_v095_watch_iso_{}_{nanos}",
+            std::process::id()
+        ));
+        let state_dir = base.join("state");
+        let lib_a = base.join("LibA.trovelib");
+        let lib_b = base.join("LibB.trovelib");
+        let watch_a = base.join("InboxA");
+        let watch_b = base.join("InboxB");
+        let watch_legacy = base.join("InboxLegacy");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&watch_a).unwrap();
+        fs::create_dir_all(&watch_b).unwrap();
+        fs::create_dir_all(&watch_legacy).unwrap();
+        let _ = trove_store::Store::create_managed(&lib_a, "LibA").unwrap();
+        let _ = trove_store::Store::create_managed(&lib_b, "LibB").unwrap();
+
+        let key_a = stable_library_key_in(&state_dir, &lib_a);
+        let key_b = stable_library_key_in(&state_dir, &lib_b);
+        assert_ne!(key_a, key_b);
+
+        // 1) JSON deserialization supports camelCase `libraryId`, snake_case `library_id`,
+        //    `libraryKey`, and legacy configs omitting `libraryId`.
+        let parsed: WatchConfig = serde_json::from_value(json!({
+            "enabled": true,
+            "enabledByLibraryKey": { key_a.clone(): true, key_b.clone(): true },
+            "rules": [
+                { "id": "a1", "dir": watch_a.to_string_lossy(), "libraryId": key_a },
+                { "id": "b1", "dir": watch_b.to_string_lossy(), "library_id": key_b },
+                { "id": "b2", "dir": watch_b.to_string_lossy(), "libraryKey": key_b, "enabled": false },
+                { "id": "legacy1", "dir": watch_legacy.to_string_lossy() }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.rules[0].library_id.as_deref(), Some(key_a.as_str()));
+        assert_eq!(parsed.rules[1].library_id.as_deref(), Some(key_b.as_str()));
+        assert_eq!(parsed.rules[2].library_id.as_deref(), Some(key_b.as_str()));
+        assert_eq!(parsed.rules[3].library_id, None);
+        assert!(parsed.rules[0].matches_library_id(Some(&key_a)));
+        assert!(!parsed.rules[0].matches_library_id(Some(&key_b)));
+        assert!(parsed.rules[3].matches_library_id(Some(&key_a)));
+        assert!(parsed.rules[3].matches_library_id(Some(&key_b)));
+
+        // 2) Live WatchEngine strict isolation: bind LibA -> only LibA + legacy rules activate;
+        //    files dropped in InboxB MUST NOT trigger import while LibA is bound!
+        let received: Arc<Mutex<Vec<(String, PathBuf)>>> = Arc::new(Mutex::new(Vec::new()));
+        struct RecHandler(Arc<Mutex<Vec<(String, PathBuf)>>>);
+        impl WatchBatchHandler for RecHandler {
+            fn on_stable_batch(&self, batch: WatchImportBatch) -> Result<HashSet<PathBuf>, String> {
+                let mut g = self.0.lock().unwrap();
+                for f in batch.files {
+                    g.push((batch.rule.id.clone(), f));
+                }
+                Ok(HashSet::new())
+            }
+            fn on_error(&self, _rule_id: &str, _dir: &str, _msg: &str) {}
+        }
+
+        let mut engine = WatchEngine::new(state_dir.clone(), Arc::new(RecHandler(received.clone())));
+        engine.bind_library(Some(lib_a.clone()));
+
+        // Include an enabled rule on LibB pointing to a missing dir -> MUST NOT fail configuring LibA!
+        let mut cfg = parsed.clone();
+        cfg.rules.push(WatchRule {
+            id: "b_offline".into(),
+            dir: base.join("MissingOnLibB").to_string_lossy().into_owned(),
+            enabled: true,
+            mode: WatchMode::Copy,
+            folder_id: None,
+            preserve_subdirs: false,
+            auto_tags: vec![],
+            import_existing: false,
+            library_id: Some(key_b.clone()),
+        });
+        engine
+            .configure(cfg)
+            .expect("other library's offline watch dir must not block configuring LibA");
+
+        let st_a = engine.status();
+        assert_eq!(st_a.rules_count, 2, "LibA should see a1 + legacy1: {:?}", st_a.config.rules);
+        assert_eq!(st_a.active_rules, 2);
+        let ids_a: HashSet<String> = st_a.config.rules.iter().map(|r| r.id.clone()).collect();
+        assert!(ids_a.contains("a1") && ids_a.contains("legacy1") && !ids_a.contains("b1"));
+
+        // Drop a file into InboxB (owned by LibB) AND InboxA (owned by LibA)
+        fs::write(watch_b.join("for_b_only.png"), b"\x89PNG\r\n\x1a\nB").unwrap();
+        fs::write(watch_a.join("for_a.png"), b"\x89PNG\r\n\x1a\nA").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if !received.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Wait an extra settle beat to confirm InboxB never fires on LibA.
+        thread::sleep(Duration::from_millis(450));
+        let got_a = received.lock().unwrap().clone();
+        assert_eq!(got_a.len(), 1, "only InboxA file must trigger on LibA, got {got_a:?}");
+        assert_eq!(got_a[0].0, "a1");
+        assert_eq!(got_a[0].1.file_name().and_then(|s| s.to_str()), Some("for_a.png"));
+
+        // 3) Switch to LibB: status now exposes b1/b2/b_offline/legacy1 (NOT a1),
+        //    and per-library `enabledByLibraryKey[key_b] = false` cleanly disables LibB while keeping LibA enabled.
+        let mut cfg2 = engine.config().clone();
+        cfg2.enabled_by_library_key.insert(key_b.clone(), false);
+        engine.configure(cfg2).unwrap();
+        engine.bind_library(Some(lib_b.clone()));
+        let st_b = engine.status();
+        assert!(!st_b.enabled, "enabledByLibraryKey[key_b]=false must disable LibB watch");
+        assert_eq!(st_b.active_rules, 0);
+        let ids_b: HashSet<String> = st_b.config.rules.iter().map(|r| r.id.clone()).collect();
+        assert!(ids_b.contains("b1") && ids_b.contains("legacy1") && !ids_b.contains("a1"));
+
+        // 4) Reload watch-rules.json from disk and verify full multi-library persistence.
+        let reloaded = WatchEngine::load_config_file(&state_dir);
+        assert_eq!(reloaded.rules.len(), 5);
+        assert_eq!(reloaded.enabled_by_library_key.get(&key_b), Some(&false));
+
+        engine.stop();
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -7,6 +7,7 @@ extension AppState {
     var backgroundScheduler: TroveBackgroundScheduler { TroveBackgroundScheduler.shared }
     var smartCulling: SmartCullingEngine { SmartCullingEngine.shared }
     var localVLM: LocalVLMHub { LocalVLMHub.shared }
+    var visualRecipe: VisualRecipeSessionStore { VisualRecipeSessionStore.store(for: self) }
 
     var isSemanticInputActive: Bool {
         searchMode == .semantic
@@ -577,5 +578,289 @@ extension AppState {
             }
             return true
         }
+    }
+
+    // MARK: - Positive/Negative Visual Recipe Search (`w₁·A + w₂·B - w₃·C`)
+
+    /// Adds or updates a single asset reference in the per-window Visual Recipe builder.
+    @discardableResult
+    func addItemToVisualRecipe(itemIdx: UInt32, positive: Bool = true, defaultWeight: Float = 1.0) -> Bool {
+        guard let lib = libHandle else { return false }
+        guard !isItemHiddenInLockedVault(itemIdx: itemIdx) else {
+            showLockedVaultBlockedToast()
+            return false
+        }
+        guard isAIIndexingAllowed(itemIdx: itemIdx) else {
+            showToast(
+                TroveL10n.t("visual_recipe.toast.privacy_blocked", fallback: "该素材受隐私规则保护，未加入视觉配方"),
+                severity: .warning
+            )
+            return false
+        }
+        guard let brief = lib.itemBrief(itemIdx: itemIdx), !brief.id.isEmpty else { return false }
+        let signedWeight = positive ? abs(defaultWeight) : -abs(defaultWeight)
+        let thumbPath = AICoreMLSupport.preferredLocalAssetPath(
+            primary: lib.thumbPath(itemIdx: itemIdx),
+            fallback: lib.originalPath(itemIdx: itemIdx),
+            skipDataless: true
+        )
+        visualRecipe.upsertEntry(
+            itemId: brief.id,
+            itemIdx: itemIdx,
+            displayName: brief.name.isEmpty ? brief.id : brief.name,
+            thumbPath: thumbPath,
+            weight: signedWeight
+        )
+        showToast(
+            positive
+                ? TroveL10n.f("visual_recipe.toast.added_pos", fallback: "已加入正向参考「%@」", brief.name)
+                : TroveL10n.f("visual_recipe.toast.added_neg", fallback: "已加入负向排除「%@」", brief.name)
+        )
+        return true
+    }
+
+    /// Adds currently selected assets (up to 8) into the Visual Recipe builder as positive or negative terms.
+    @discardableResult
+    func addSelectedItemsToVisualRecipe(positive: Bool = true) -> Int {
+        guard let lib = libHandle else { return 0 }
+        let selected = orderedSelectedIndices()
+        let targets = selected.isEmpty ? (primarySelectedIndex.map { [$0] } ?? []) : Array(selected.prefix(8))
+        var added = 0
+        for idx in targets {
+            guard !isItemHiddenInLockedVault(itemIdx: idx),
+                  isAIIndexingAllowed(itemIdx: idx),
+                  let brief = lib.itemBrief(itemIdx: idx),
+                  !brief.id.isEmpty
+            else { continue }
+            let thumbPath = AICoreMLSupport.preferredLocalAssetPath(
+                primary: lib.thumbPath(itemIdx: idx),
+                fallback: lib.originalPath(itemIdx: idx),
+                skipDataless: true
+            )
+            visualRecipe.upsertEntry(
+                itemId: brief.id,
+                itemIdx: idx,
+                displayName: brief.name.isEmpty ? brief.id : brief.name,
+                thumbPath: thumbPath,
+                weight: positive ? 1.0 : -0.8
+            )
+            added += 1
+        }
+        if added > 0 {
+            showToast(
+                positive
+                    ? TroveL10n.f("visual_recipe.toast.added_batch_pos", fallback: "已将 %d 项加入视觉配方正向参考", added)
+                    : TroveL10n.f("visual_recipe.toast.added_batch_neg", fallback: "已将 %d 项加入视觉配方负向排除", added)
+            )
+        }
+        return added
+    }
+
+    /// Executes Positive/Negative Visual Recipe search (`w₁·A + w₂·B - w₃·C` + optional text overlay)
+    /// directly via Rust `TroveVecIndexHandle.recipeSearch`.
+    func runVisualRecipeSearch(
+        terms: [VisualRecipeEntry]? = nil,
+        textQuery: String? = nil,
+        textWeight: Float? = nil,
+        excludeInputs: Bool? = nil
+    ) {
+        guard let lib = libHandle else { return }
+        guard aiModels.isSemanticReady else {
+            showToast(TroveL10n.t("visual_recipe.toast.need_model", fallback: "请先在智能中心安装语义搜图模型"))
+            openAIStudio(tab: .models)
+            return
+        }
+        guard semanticEngine.indexedCount >= 2 else {
+            showToast(TroveL10n.t("visual_recipe.toast.need_index", fallback: "请先在智能中心建立当前资源库的语义索引"))
+            openAIStudio(tab: .overview)
+            return
+        }
+
+        let store = visualRecipe
+        let effectiveTerms = (terms ?? store.entries).filter { abs($0.weight) > 0.01 }
+        let effectiveText = (textQuery ?? store.textOverlay).trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTextWeight = textWeight ?? store.textWeight
+        let effectiveExclude = excludeInputs ?? store.excludeInputItems
+
+        guard !effectiveTerms.isEmpty || !effectiveText.isEmpty else {
+            showToast(TroveL10n.t("visual_recipe.toast.empty_recipe", fallback: "请至少添加一项正向/负向参考素材或输入文本叠加词"))
+            return
+        }
+
+        // Filter out locked-vault / AI-restricted reference items before sending to Rust VecIndex
+        var safeTerms: [(itemId: String, weight: Float)] = []
+        safeTerms.reserveCapacity(effectiveTerms.count)
+        for entry in effectiveTerms {
+            if isItemHiddenInLockedVault(itemId: entry.itemId) { continue }
+            if let idx = entry.itemIdx ?? itemIndex(forItemId: entry.itemId), !isAIIndexingAllowed(itemIdx: idx) {
+                continue
+            }
+            safeTerms.append((itemId: entry.itemId, weight: entry.weight))
+        }
+        guard !safeTerms.isEmpty || !effectiveText.isEmpty else {
+            showToast(TroveL10n.t("visual_recipe.toast.privacy_blocked", fallback: "该素材受隐私规则保护，未加入视觉配方"), severity: .warning)
+            return
+        }
+
+        let preparedScope = prepareScopeAllowedQuery()
+        let sens = semanticSensitivity
+        let packId = aiModels.activeSemanticPackId
+        let formulaText = store.formulaSummary
+
+        semanticSearchTask?.cancel()
+        isSemanticSearching = true
+        store.isSearching = true
+
+        semanticSearchTask = Task { [weak self] in
+            guard let self else { return }
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let allowed: Set<String>? = await Task.detached(priority: .userInitiated) {
+                preparedScope.map { Self.resolveScopeAllowedIds(prepared: $0, lib: lib) }
+            }.value
+            guard !Task.isCancelled, self.libHandle === lib else {
+                store.isSearching = false
+                return
+            }
+
+            do {
+                let output = try await self.semanticEngine.recipeSearch(
+                    terms: safeTerms,
+                    textQuery: effectiveText,
+                    textWeight: effectiveTextWeight,
+                    excludeTermIds: effectiveExclude,
+                    allowedIds: allowed,
+                    lexicalRankedIds: nil,
+                    sensitivity: sens,
+                    packId: packId
+                )
+                guard !Task.isCancelled, self.libHandle === lib else {
+                    store.isSearching = false
+                    return
+                }
+                self.isSemanticSearching = false
+                store.isSearching = false
+                store.lastMissingCount = output.missingItemIds.count
+                self.semanticLatencyMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+
+                var ids: [String] = []
+                var scores: [String: Float] = [:]
+                for h in output.hits {
+                    if self.isItemHiddenInLockedVault(itemId: h.id) { continue }
+                    if let idx = self.itemIndex(forItemId: h.id), !self.isAIIndexingAllowed(itemIdx: idx) {
+                        continue
+                    }
+                    ids.append(h.id)
+                    scores[h.id] = h.probability
+                }
+                store.lastResultCount = ids.count
+
+                if ids.isEmpty {
+                    if !output.missingItemIds.isEmpty {
+                        self.showToast(
+                            TroveL10n.f(
+                                "visual_recipe.toast.missing_vectors",
+                                fallback: "配方中 %d 项参考素材尚未建立语义向量，请先更新语义索引",
+                                output.missingItemIds.count
+                            ),
+                            severity: .warning
+                        )
+                    } else {
+                        self.showToast(TroveL10n.t("visual_recipe.toast.no_hits", fallback: "未找到符合当前视觉配方的匹配素材"))
+                    }
+                    return
+                }
+
+                if self.scope == .people || self.scope == .moodboards {
+                    self.setScope(.all)
+                }
+                self.semanticScoreById = scores
+                self.activeWhitelistIds = ids
+                self.activeSimilarityBanner = TroveL10n.f(
+                    "visual_recipe.banner",
+                    fallback: "视觉配方 %@（共 %lld 项）",
+                    formulaText.isEmpty ? "Recipe" : formulaText,
+                    ids.count
+                )
+                self.activateRelevanceSort()
+                self.runQueryAndLayout()
+
+                if !output.missingItemIds.isEmpty {
+                    self.showToast(
+                        TroveL10n.f(
+                            "visual_recipe.toast.partial_missing",
+                            fallback: "已命中 %d 项（配方中 %d 项参考图尚未编码向量，已自动跳过）",
+                            ids.count,
+                            output.missingItemIds.count
+                        ),
+                        severity: .info
+                    )
+                }
+            } catch {
+                guard !Task.isCancelled, self.libHandle === lib else {
+                    store.isSearching = false
+                    return
+                }
+                self.isSemanticSearching = false
+                store.isSearching = false
+                self.showToast(
+                    TroveL10n.f("visual_recipe.toast.failed", fallback: "视觉配方检索失败：%@", error.localizedDescription),
+                    severity: .error
+                )
+            }
+        }
+    }
+
+    // MARK: - AIGC Lineage Reconciliation (`aigc_links.reconcile`)
+
+    /// Reconciles AIGC lineage edges (`prompt_output`, `workflow_output`, `model_sample`) in SQLite.
+    @discardableResult
+    func reconcileAIGCLinks(
+        assetIds: [String]? = nil,
+        dryRun: Bool = false,
+        showToast: Bool = true
+    ) async -> AIGCLinksReconcileResult? {
+        guard let lib = libHandle else { return nil }
+        guard libraryKind != .eagleLegacy else {
+            if showToast {
+                self.showToast(TroveL10n.t("aistudio.aigc.sqlite_only", fallback: "当前为旧版 Eagle 资源库，仅 .trovelib / 原位库支持 SQLite 血缘对账"))
+            }
+            return nil
+        }
+        if !dryRun && !isWritable {
+            if showToast {
+                self.showToast(readOnlyReasonMessage, severity: .warning)
+            }
+            return nil
+        }
+        let result: AIGCLinksReconcileResult? = await Task.detached(priority: .utility) {
+            lib.reconcileAIGCLinks(assetIds: assetIds, dryRun: dryRun)
+        }.value
+        guard libHandle === lib else { return result }
+        if let result {
+            if showToast {
+                if result.created > 0 {
+                    self.showToast(
+                        TroveL10n.f(
+                            "aistudio.aigc.reconcile_done",
+                            fallback: "AIGC 血缘对账完成：新建 %d 条链接（已跳过 %d 条）",
+                            result.created,
+                            result.skipped
+                        ),
+                        severity: .success
+                    )
+                } else {
+                    self.showToast(
+                        TroveL10n.f(
+                            "aistudio.aigc.reconcile_none",
+                            fallback: "AIGC 血缘对账完成：所有血缘链接均为最新（已跳过 %d 条）",
+                            result.skipped
+                        )
+                    )
+                }
+            }
+        } else if showToast {
+            self.showToast(TroveL10n.t("aistudio.aigc.reconcile_failed", fallback: "AIGC 血缘对账未返回有效结果"), severity: .warning)
+        }
+        return result
     }
 }

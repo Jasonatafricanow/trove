@@ -758,8 +758,10 @@ enum MediaImageDecoder {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR,
             ]
+            if #available(macOS 14.0, *) {
+                thumbOpts[kCGImageSourceDecodeRequest] = kCGImageSourceDecodeToHDR
+            }
             if isRAWExt(ext) {
                 thumbOpts[kCGImageSourceCreateThumbnailFromImageIfAbsent] = true
             } else {
@@ -778,11 +780,13 @@ enum MediaImageDecoder {
         guard let src = CGImageSourceCreateWithURL(url, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
         }
-        let imgOpts: [CFString: Any] = [
+        var imgOpts: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
             kCGImageSourceShouldCacheImmediately: false,
-            kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR,
         ]
+        if #available(macOS 14.0, *) {
+            imgOpts[kCGImageSourceDecodeRequest] = kCGImageSourceDecodeToHDR
+        }
         guard let rawCG = CGImageSourceCreateImageAtIndex(src, 0, imgOpts as CFDictionary) else {
             return nil
         }
@@ -1220,7 +1224,7 @@ enum MediaImageDecoder {
 
     /// Scores a candidate video frame by luminance mean and variance to reject pure-black / fade-in frames.
     /// Higher score means richer non-black visual content.
-    private static func frameBrightnessVarianceScore(_ cg: CGImage) -> (mean: Double, variance: Double) {
+    static func frameBrightnessVarianceScore(_ cg: CGImage) -> (mean: Double, variance: Double) {
         let sampleW = 32
         let sampleH = 32
         var gray = [UInt8](repeating: 0, count: sampleW * sampleH)
@@ -1257,7 +1261,18 @@ enum MediaImageDecoder {
 
     /// Pure Swift Concurrency async video poster decoder that avoids black fade-in frames by sampling
     /// up to 3 candidate timestamps and scoring brightness mean & variance (zero `DispatchSemaphore`).
+    /// For Matroska / WebM containers (`.mkv` / `.webm` / `.mka` / `.mks`), dispatches directly to
+    /// the pure-Swift EBML demuxer + `VideoToolbox` hardware decoder (`MatroskaWebMDecoder`).
     static func decodeVideoPosterAsync(atPath path: String, maxPixelSize: Int) async -> CGImage? {
+        if MatroskaWebMDecoder.isMatroskaOrWebM(path: path) {
+            let decoded = await Task.detached(priority: .utility) {
+                MatroskaWebMDecoder.decodePosterCGImage(atPath: path, maxPixelSize: maxPixelSize)
+            }.value
+            if let decoded {
+                return decoded
+            }
+        }
+
         let url = URL(fileURLWithPath: path)
         let asset = AVURLAsset(url: url)
         let durSec: Double
@@ -1308,7 +1323,16 @@ enum MediaImageDecoder {
                 continue
             }
         }
-        return bestImage
+        if let bestImage {
+            return bestImage
+        }
+        // Fallback for misnamed EBML/Matroska files that AVFoundation could not open.
+        if !MatroskaWebMDecoder.isMatroskaOrWebM(path: path), !Task.isCancelled {
+            return await Task.detached(priority: .utility) {
+                MatroskaWebMDecoder.decodePosterCGImage(atPath: path, maxPixelSize: maxPixelSize)
+            }.value
+        }
+        return nil
     }
 
     /// Synchronous wrapper for non-async background OperationQueues (uses `NSCondition` instead of
@@ -1892,7 +1916,11 @@ enum MediaImageDecoder {
 
     /// Decodes an image sequence cover preferring the first frame when visually structured,
     /// or promoting the middle frame when frame 0 is a black/empty fade-in frame.
-    static func decodeImageSequenceCoverCGImage(framePaths: [String], maxPixelSize: Int) -> CGImage? {
+    static func decodeImageSequenceCoverCGImage(
+        framePaths: [String],
+        maxPixelSize: Int,
+        preferHDR: Bool = false
+    ) -> CGImage? {
         let safeFrames = framePaths.filter {
             !$0.isEmpty
                 && !ICloudPlatformService.isDataless(path: $0)
@@ -1912,7 +1940,15 @@ enum MediaImageDecoder {
         var bestScore: Double = -1.0
 
         for path in candidatePaths {
-            guard let cg = loadCGImage(atPath: path, maxPixelSize: maxPixelSize) else {
+            let decoded: CGImage?
+            if preferHDR && isHDRImage(atPath: path),
+               let hdrCG = loadHDRCGImage(atPath: path, maxPixelSize: maxPixelSize)
+            {
+                decoded = hdrCG
+            } else {
+                decoded = loadCGImage(atPath: path, maxPixelSize: maxPixelSize)
+            }
+            guard let cg = decoded else {
                 continue
             }
             let stats = frameBrightnessVarianceScore(cg)
@@ -1933,7 +1969,8 @@ enum MediaImageDecoder {
     static func decodeLivePhotoStillCoverCGImage(
         primaryPath: String?,
         memberPaths: [(role: String, path: String)],
-        maxPixelSize: Int
+        maxPixelSize: Int,
+        preferHDR: Bool = false
     ) -> CGImage? {
         var stillCandidates: [String] = []
         var videoFallback: String?
@@ -1967,6 +2004,11 @@ enum MediaImageDecoder {
         }
 
         for stillPath in stillCandidates {
+            if preferHDR && isHDRImage(atPath: stillPath),
+               let hdrCG = loadHDRCGImage(atPath: stillPath, maxPixelSize: maxPixelSize)
+            {
+                return hdrCG
+            }
             if let cg = loadCGImage(atPath: stillPath, maxPixelSize: maxPixelSize) {
                 return cg
             }

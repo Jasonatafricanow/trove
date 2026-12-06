@@ -328,9 +328,9 @@ struct ArchiveBrowserStageView: View {
         )
         .shadow(color: .black.opacity(isDark ? 0.45 : 0.18), radius: 28, y: 12)
         .onAppear { loadArchiveManifest() }
-        .onChange(of: context.itemId) { _, _ in loadArchiveManifest() }
-        .onChange(of: primaryURL) { _, _ in loadArchiveManifest() }
-        .onChange(of: selectedEntryPath) { _, next in
+        .troveOnChange(of: context.itemId) { _, _ in loadArchiveManifest() }
+        .troveOnChange(of: primaryURL) { _, _ in loadArchiveManifest() }
+        .troveOnChange(of: selectedEntryPath) { _, next in
             loadPreviewForEntry(next)
         }
         .onDisappear {

@@ -40,13 +40,13 @@ if args.contains("--help") || args.contains("-h") {
 
     Usage:
       TroveVerify --mcp [--lib PATH] [--allow-write] [--state-dir PATH] [--gui-url URL]
-      TroveVerify --e2e-suite [--suite all|core|fast|assets|storage|import|clipboard|ingest|watch|p01|actions|media|v08|p1|icloud|v09_base|p1_visual_font|p2_motion_audio|p3_spatial_tools|p4_text_web_archive] [--out PATH]
+      TroveVerify --e2e-suite [--suite all|core|fast|assets|storage|import|clipboard|ingest|watch|p01|actions|media|v08|p1|icloud|v09_base|p1_visual_font|p2_motion_audio|p3_spatial_tools|p4_text_web_archive|v095] [--out PATH]
       TroveVerify --scale-500k-stress [--items N] [--out PATH]
       TroveVerify --live-ui-test --day0 [OUT_DIR]
       TroveVerify --live-ui-test <LIB_PATH> [OUT_DIR]
 
     Suite groups:
-      all     All 16 suites
+      all     All 17 suites
       core    storage,actions,v09_base,icloud (daily core regression)
       fast    v09_base,p1_visual_font,p2_motion_audio,p4_text_web_archive,actions (fast smoke)
       assets  v09_base,p1_visual_font,p2_motion_audio,p3_spatial_tools,p4_text_web_archive
@@ -80,7 +80,7 @@ if args.contains("--e2e-suite") {
     let validOrder = [
         "storage", "import", "clipboard", "ingest", "watch", "p01", "actions", "media",
         "v08", "p1", "icloud", "v09_base", "p1_visual_font", "p2_motion_audio",
-        "p3_spatial_tools", "p4_text_web_archive",
+        "p3_spatial_tools", "p4_text_web_archive", "v095",
     ]
     let groupAliases: [String: [String]] = [
         "all": validOrder,
@@ -162,6 +162,8 @@ if args.contains("--e2e-suite") {
                 allCases.append(contentsOf: await runV09SpatialToolsProbeSuite(tempRoot: e2eRoot))
             case "p4_text_web_archive":
                 allCases.append(contentsOf: await runV09TextWebArchiveProbeSuite(tempRoot: e2eRoot))
+            case "v095":
+                allCases.append(contentsOf: await runV095RegressionSuite(tempRoot: e2eRoot))
             default:
                 break
             }

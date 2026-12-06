@@ -141,7 +141,7 @@ struct VideoCompositionGuidesOverlay: View {
 
         let text = Text(label)
             .font(.system(size: 10, weight: .bold, design: .monospaced))
-            .foregroundStyle(.white.opacity(0.85))
+            .foregroundColor(.white.opacity(0.85))
         ctx.draw(text, at: CGPoint(x: cropRect.minX + 26, y: cropRect.minY + 12))
         return cropRect
     }
@@ -1202,8 +1202,8 @@ struct VideoTranscriptDrawerView: View {
                 .strokeBorder(TroveGlassTokens.darkStageBorder, lineWidth: 0.75)
         )
         .onAppear { loadInitialSubtitles() }
-        .onChange(of: primaryURL) { _, _ in loadInitialSubtitles() }
-        .onChange(of: transcriptionManager.lastOutcomesByKey[transcriptionKey]) { _, outcome in
+        .troveOnChange(of: primaryURL) { _, _ in loadInitialSubtitles() }
+        .troveOnChange(of: transcriptionManager.lastOutcomesByKey[transcriptionKey]) { _, outcome in
             guard let outcome else { return }
             applyTranscriptionOutcome(outcome)
         }

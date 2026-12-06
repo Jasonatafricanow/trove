@@ -1754,8 +1754,8 @@ struct SandboxedWebStageView: View {
         }
         .padding(18)
         .onAppear { reloadSandbox() }
-        .onChange(of: assetPath) { _, _ in reloadSandbox() }
-        .onChange(of: kind) { _, _ in reloadSandbox() }
+        .troveOnChange(of: assetPath) { _, _ in reloadSandbox() }
+        .troveOnChange(of: kind) { _, _ in reloadSandbox() }
         .onReceive(NotificationCenter.default.publisher(for: .troveStageTogglePlayPause)) { _ in
             if virtualSite != nil && kind.requiresExternalRuntime && !isUnsupportedBinaryMotion {
                 isPlaying.toggle()

@@ -1648,7 +1648,7 @@ private func runICloud09Tier2EntitlementProbeNoCrash(tempRoot: URL) async -> E2E
     }
 }
 
-// MARK: - Case 10: In-Place Root Guard (`~/Library/Mobile Documents`), Zero Pollution, & `canon_root` Conflict Resolve
+// MARK: - Case 10: In-Place Root Guard (`~/Library/Mobile Documents`), Zero Pollution, & STATE_DIR Conflict Boundary
 
 @MainActor
 private func runICloud10InPlaceRootGuardAndZeroPollution(tempRoot: URL) async -> E2ECaseResult {
@@ -1712,38 +1712,63 @@ private func runICloud10InPlaceRootGuardAndZeroPollution(tempRoot: URL) async ->
         let privateBefore = findTrovePrivateFiles(in: userSubDir)
         let inPlaceCloudDetected = subMountOk && st.libraryKind == .inPlaceFolder && st.isICloudLibrary && st.totalItems == 2
 
-        // 3. In-Place conflict inspect & resolve scans `canon_root` cleanly and archives out to STATE_DIR
-        let conflictCopyURL = userSubDir.appendingPathComponent("ref_01 (conflicted copy).png")
-        try? fm.copyItem(at: img1, to: conflictCopyURL)
+        // 3. v0.9.5 In-Place conflict scan boundary:
+        //    - User-folder `*conflicted copy*` files MUST NOT falsely lock read-only or be moved/deleted.
+        //    - ONLY out-of-library `STATE_DIR/inplace/<id>/` catalog conflict copies are detected & archived.
+        let userConflictURL = userSubDir.appendingPathComponent("ref_01 (conflicted copy).png")
+        let userConflictBytes = (try? Data(contentsOf: img1)) ?? Data("user-conflict-bytes".utf8)
+        try? userConflictBytes.write(to: userConflictURL, options: .atomic)
+
+        let inspectUserRep = await st.inspectUnifiedConflicts()
+        let userConflictIgnored = (inspectUserRep?.hasConflict == false)
+            && (inspectUserRep?.conflictFiles.isEmpty == true)
+            && !st.hasSyncConflict
+            && st.isWritable
+
+        let probeInfo = TroveLibraryHandle.probeLibrary(path: userSubDir.path, stateDir: TrovePaths.stateRoot().path)
+        let catalogURL = probeInfo?.catalogPath.map { URL(fileURLWithPath: $0) }
+        let stateConflictName = "catalog 2.sqlite"
+        let stateConflictURL = catalogURL?.deletingLastPathComponent().appendingPathComponent(stateConflictName)
+        var stateConflictPlanted = false
+        if let src = catalogURL, let dst = stateConflictURL {
+            try? fm.copyItem(at: src, to: dst)
+            stateConflictPlanted = fm.fileExists(atPath: dst.path)
+        }
+
         let inspectRep = await st.inspectUnifiedConflicts()
-        let inPlaceInspectDetected = (inspectRep?.hasConflict == true)
-            && (inspectRep?.conflictFiles.contains(where: { $0.lowercased().contains("conflicted copy") }) == true)
+        let inPlaceInspectDetected = stateConflictPlanted
+            && (inspectRep?.hasConflict == true)
+            && (inspectRep?.conflictFiles == [stateConflictName])
 
         let (resolveRep, resolveErr) = await st.resolveUnifiedConflicts(strategy: "keep_primary")
         let privateAfter = findTrovePrivateFiles(in: userSubDir)
-        let conflictRemovedFromUserDir = !fm.fileExists(atPath: conflictCopyURL.path)
+        let stateConflictArchived = stateConflictURL.map { !fm.fileExists(atPath: $0.path) } ?? false
+        let userConflictUntouched = fm.fileExists(atPath: userConflictURL.path)
+            && ((try? Data(contentsOf: userConflictURL)) == userConflictBytes)
         let inPlaceResolveOk = (resolveErr == nil)
             && (resolveRep != nil)
             && (resolveRep?.remainingConflicts.isEmpty == true)
             && (resolveRep?.archiveDir.contains("conflict-archive") == true)
-            && conflictRemovedFromUserDir
+            && stateConflictArchived
+            && userConflictUntouched
             && !st.hasSyncConflict
             && st.isWritable
 
         let passed = exactRootRejected && mountRootFailed
             && inPlaceCloudDetected
             && privateBefore.isEmpty && privateAfter.isEmpty
-            && inPlaceInspectDetected && inPlaceResolveOk
+            && userConflictIgnored && inPlaceInspectDetected && inPlaceResolveOk
 
         return ProbeCaseOutcome(
             passed: passed,
             detail: passed
-                ? "~/Library/Mobile Documents root blocked; iCloud Drive In-Place subdir mounted (2 items, 0 private files); canon_root conflict detected & archived to STATE_DIR"
-                : "exactRootRej=\(exactRootRejected) mountRootFail=\(mountRootFailed) subMount=\(inPlaceCloudDetected) privBefore=\(privateBefore) privAfter=\(privateAfter) inspect=\(inPlaceInspectDetected) resolve=\(inPlaceResolveOk)(err=\(resolveErr ?? "nil"))",
+                ? "~/Library/Mobile Documents root blocked; iCloud Drive In-Place subdir mounted (2 items, 0 private files); user *conflicted copy* untouched & writable; STATE_DIR/inplace catalog conflict detected & archived"
+                : "exactRootRej=\(exactRootRejected) mountRootFail=\(mountRootFailed) subMount=\(inPlaceCloudDetected) privBefore=\(privateBefore) privAfter=\(privateAfter) userIgnored=\(userConflictIgnored) inspect=\(inPlaceInspectDetected)(files=\(inspectRep?.conflictFiles ?? [])) resolve=\(inPlaceResolveOk)(err=\(resolveErr ?? "nil"),stateArch=\(stateConflictArchived),userIntact=\(userConflictUntouched))",
             metrics: [
                 "private_files_before": privateBefore.count,
                 "private_files_after": privateAfter.count,
                 "inplace_conflicts_found": inspectRep?.conflictFiles.count ?? 0,
+                "user_conflict_untouched": userConflictUntouched ? 1 : 0,
             ]
         )
     }

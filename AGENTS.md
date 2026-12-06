@@ -5,7 +5,7 @@
 
 ## 1. 栈定位与工程红线
 
-- **主路径 vs 冻结态**：活跃交付 `native/TroveMac/`（macOS 15+ Apple Silicon）、`trove-rs/`（Rust 全栈引擎/CLI/MCP/HTTP）与 `extension/`（MV3 扩展）；`src/`（Legacy Python/Web/Electron）维护冻结，仅修安全/回归缺陷，**严禁合入新特性**。
+- **主路径 vs 冻结态**：活跃交付 `native/TroveMac/`（旗舰主线 **macOS 15+ Apple Silicon `arm64`**，并提供独立 `x86_64` macOS 13.0+ Legacy Intel 通道：`--legacy-intel` → `dist/x86_64/TroveNative.app`、`appcast-x86_64.json`）、`trove-rs/`（Rust 全栈引擎/CLI/MCP/HTTP）与 `extension/`（MV3 扩展）；`src/`（Legacy Python/Web/Electron）维护冻结，仅修安全/回归缺陷，**严禁合入新特性**。
 - **依赖与系统直链**：
   - **Swift**：100% 零第三方依赖，仅链 `/System/Library/Frameworks/*`、`/usr/lib/*`（`-lsqlite3 -liconv -lcompression`）与 `libtrove_ffi.a`；`TroveNative.app` **100% 零 Python 运行时依赖**。
   - **Rust**：macOS 默认直链系统 `/usr/lib/libsqlite3`；所有 SQLite 连接必须显式设置 `journal_mode=WAL; synchronous=NORMAL; fullfsync=OFF; checkpoint_fullfsync=OFF; busy_timeout=5000; foreign_keys=ON;`（Sync-Safe 模式用 `journal_mode=DELETE`）。
@@ -15,7 +15,7 @@
   - **Swift 禁用项**：严禁 `@Observable` 宏（用 `@ViewState`、`ObservableObject` + `@Published`）与 `.xcstrings`（用 `.lproj/Localizable.strings`），确保无 Xcode 的纯 CLT `swiftc` 可编译。
   - 只读提示统一走动态 `appState.readOnlyReasonMessage`（静态 `readOnlyGuardMessage` 调用严格为 `0`）。
 - **C-ABI 契约**：唯一真源 `trove-rs/crates/trove-ffi/include/{trove_ffi.h,module.modulemap}`（预算 `<= 78` 个 `extern "C"` 函数，由 `tools/build_native_mac_app.sh` 同步至 `CTroveFFI`）；所有导出必须经 `ffi_guard` 隔离 panic、串行化写操作并在失败时写线程局部 `trove_last_error_json`。
-- **包体与 500k 热路径红线**：`dist/TroveNative.app` 采用软体积预算（`> 25.0 MiB` 仅预警提示、默认不阻断，仍保持零第三方依赖与 `0` 验证符号）；热路径性能只升不降，严禁破坏不变量——V4 `f64` 相机相对布局、O(Δ) `<1 ms` `rebindDelta`、`captions_slab`、`#78 card_meta_slab`、`sort == "__count_only__"` 零分配快路径、大库 FTS5 `ocr_text` 不短路且 `<3` 字符走 Rust 子串兜底、Display P3 分页 L0 ASTC（`<= 512 MiB`）/ L1 / 懒编译 HDR L2。
+- **包体与 500k 热路径红线**：`dist/TroveNative.app`（及独立 Intel 通道 `dist/x86_64/TroveNative.app`）采用软体积预算（`> 25.0 MiB` 仅预警提示、默认不阻断，仍保持零第三方依赖与 `0` 验证符号）；热路径性能只升不降，严禁破坏不变量——V4 `f64` 相机相对布局、O(Δ) `<1 ms` `rebindDelta`、`captions_slab`、`#78 card_meta_slab`、`sort == "__count_only__"` 零分配快路径、大库 FTS5 `ocr_text` 不短路且 `<3` 字符走 Rust 子串兜底、Display P3 分页 L0 ASTC（`<= 512 MiB`；非 Apple GPU 自动回退 BC7 Mode 6 `TLB4`/`TIB4`）/ L1 / 懒编译 HDR L2。
 - **本地服务安全**：内嵌采集、`trove-server`、`trove-mcp --http` 默认仅绑 `127.0.0.1`；强制 `Host` 白名单（缺 `Host` 直拒）、`Origin`/`Sec-Fetch-Site` 校验、零 CORS 头，支持常量时间 `X-Trove-Token` / 只读 `--review-token`。
 
 ## 2. 保护用户数据三条铁律
@@ -49,11 +49,12 @@
 # 1. 日常秒级静态门禁（任何改动必跑，~1s）
 ./tools/gate.sh fast
 
-# 2. 按改动面分级门禁（默认 --suite core 30 项 + --fast-verify，约 1 分钟完成）
+# 2. 按改动面分级门禁（默认 --suite core 30 项 + --fast-verify，约 1 分钟闭环）
 ./tools/gate.sh swift [--suite core|fast|assets|all|<name>] [--with-app] [--with-day0]
 ./tools/gate.sh rust  [--suite core|fast|assets|all|<name>] [--with-app]
+./tools/gate.sh intel [--suite core|fast|assets|all|<name>] [--with-app] [--simulate-non-apple]
 
-# 3. 发版 / 跨栈合入全量门禁（全仓 Rust release + 生产 App + -O TroveVerify + 78/78 E2E + DMG dry-run）
+# 3. 发版 / 跨栈合入全量门禁（全仓 Rust release + 生产 App + -O TroveVerify + 87/87 E2E + DMG dry-run）
 ./tools/gate.sh release [--with-day0] [--with-500k]
 ```
 
@@ -64,3 +65,4 @@
 - **禁止全仓根 glob**：排除 `work/`、`dist/`、`trove-rs/target/`、`native/TroveMac/.build/`、`src/electron-shell/node_modules/`；搜索限定在 `native/TroveMac/{Sources,Verify}/`、`trove-rs/crates/`、`src/`、`tools/`、`docs/`、`extension/`。
 - **CLT Swift 构建**：无完整 Xcode 主机勿跑 `swift build`（易缺 `BuildServerProtocol.framework`），统一用 `./tools/build_native_mac_app.sh`（直调 `swiftc`，无 `xcrun metal` 自动回退）。
 - **Node**：JS 检查与执行用系统 `node`，勿用 Electron 二进制。
+- **只读归档**：严禁修改 `docs/ref/` 与 `docs/反编译报告/`。

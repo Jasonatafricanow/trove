@@ -919,6 +919,7 @@ mod tests {
                 preserve_subdirs: true,
                 auto_tags: vec!["inbox".into()],
                 import_existing: false,
+                library_id: None,
             },
             files: vec![f1],
         };

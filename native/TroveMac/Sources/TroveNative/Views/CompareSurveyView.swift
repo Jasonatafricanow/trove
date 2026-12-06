@@ -4,10 +4,12 @@ import SwiftUI
 struct CompareOverlayView: View {
     @ObservedObject var appState: AppState
     let itemIndices: [UInt32]
+    var presentationMode: StagePresentationMode = .inline
 
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.openWindow) private var openWindow
 
     @ViewState private var viewMode: CompareViewMode = .sideBySide
     @ViewState private var isSwapped: Bool = false
@@ -35,6 +37,24 @@ struct CompareOverlayView: View {
     @ViewState private var exifs: [UInt32: ItemExifInfo] = [:]
     @ViewState private var aiMetas: [UInt32: ItemAIMetaInfo] = [:]
     @ViewState private var detailDicts: [UInt32: [String: Any]] = [:]
+    @ViewState private var audioCardMetas: [UInt32: WallCardMeta] = [:]
+    @ViewState private var forceStandardVisualCompare: Bool = false
+
+    private enum SpecializedCompareModality: Equatable {
+        case dualLUT
+        case audioAB
+        case fontPairing
+        case dual3DModel
+
+        var badgeTitle: String {
+            switch self {
+            case .dualLUT: return TroveL10n.t("compare.modality.lut", fallback: "双 LUT 分屏调色")
+            case .audioAB: return TroveL10n.t("compare.modality.audio", fallback: "等响度音频 A/B")
+            case .fontPairing: return TroveL10n.t("compare.modality.font", fallback: "双字体配对试排")
+            case .dual3DModel: return TroveL10n.t("compare.modality.model3d", fallback: "双 3D 同步比稿")
+            }
+        }
+    }
     private struct PendingVideoUpgradeMerge: Identifiable, Equatable {
         let id = UUID()
         let keepId: String
@@ -50,20 +70,67 @@ struct CompareOverlayView: View {
     @ViewState private var loadTask: Task<Void, Never>?
     @ViewState private var fullResTask: Task<Void, Never>?
     @StateObject private var cmdKeyMonitor = TroveLocalKeyMonitor()
+    @StateObject private var hostWindowRef = StageHostWindowRef()
     @StateObject private var compareStageController = MetalMediaStageController()
     @StateObject private var videoCompare = SyncedVideoCompareController()
     @FocusState private var isFocused: Bool
 
-    private func isVideoItem(_ idx: UInt32) -> Bool {
+    @MainActor
+    private var stagePresentation: StagePresentationContext {
+        StagePresentationContext(
+            mode: presentationMode,
+            appState: appState,
+            windowManager: .shared,
+            hostWindow: hostWindowRef.window,
+            openDetachedStage: { req in
+                openWindow(id: "detached-stage", value: req)
+            }
+        )
+    }
+
+    private func resolvedExt(for idx: UInt32) -> String {
         if let b = briefs[idx] {
             let ext = AssetTaxonomy.normalizeExt(b.ext)
-            if !ext.isEmpty { return AssetTaxonomy.videoExts.contains(ext) }
+            if !ext.isEmpty { return ext }
         }
         if let p = appState.libHandle?.originalPath(itemIdx: idx) {
-            let ext = URL(fileURLWithPath: p).pathExtension.lowercased()
-            return AssetTaxonomy.videoExts.contains(ext)
+            return AssetTaxonomy.normalizeExt(URL(fileURLWithPath: p).pathExtension)
         }
-        return false
+        return ""
+    }
+
+    private func isVideoItem(_ idx: UInt32) -> Bool {
+        AssetTaxonomy.videoExts.contains(resolvedExt(for: idx))
+    }
+
+    private var detectedSpecializedModality: SpecializedCompareModality? {
+        guard viewMode != .quad,
+              let l = leftIdx,
+              let r = rightIdx,
+              l != r
+        else { return nil }
+        let extL = resolvedExt(for: l)
+        let extR = resolvedExt(for: r)
+        guard !extL.isEmpty && !extR.isEmpty else { return nil }
+        let lutExts: Set<String> = ["cube", "3dl", "look"]
+        if lutExts.contains(extL) && lutExts.contains(extR) {
+            return .dualLUT
+        }
+        if AssetTaxonomy.audioExts.contains(extL) && AssetTaxonomy.audioExts.contains(extR) {
+            return .audioAB
+        }
+        if AssetTaxonomy.fontExts.contains(extL) && AssetTaxonomy.fontExts.contains(extR) {
+            return .fontPairing
+        }
+        if LightboxMediaKind.isInteractiveModel3DExt(extL) && LightboxMediaKind.isInteractiveModel3DExt(extR) {
+            return .dual3DModel
+        }
+        return nil
+    }
+
+    private var activeSpecializedModality: SpecializedCompareModality? {
+        guard !forceStandardVisualCompare else { return nil }
+        return detectedSpecializedModality
     }
 
     private var quadSlots: [UInt32] {
@@ -252,12 +319,23 @@ struct CompareOverlayView: View {
     }
 
     private var effectiveBackingScale: CGFloat {
-        let winScale = NSApp?.keyWindow?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? displayScale
+        let winScale = hostWindowRef.window?.backingScaleFactor
+            ?? NSApp?.keyWindow?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? displayScale
         return max(1.0, winScale > 0 ? winScale : max(1.0, displayScale))
     }
 
     var body: some View {
         compareKeyboardBoundRoot
+            .background(
+                StageHostWindowAccessor(ref: hostWindowRef) { win in
+                    if case .detached(let windowId) = presentationMode {
+                        WorkspaceWindowManager.shared.attachDetachedStageWindow(win, id: windowId)
+                    }
+                }
+                .allowsHitTesting(false)
+            )
             .onReceive(NotificationCenter.default.publisher(for: .trovePauseActiveVideo)) { _ in
                 videoCompare.pause()
             }
@@ -298,49 +376,55 @@ struct CompareOverlayView: View {
             VStack(spacing: 8) {
                 topBar
 
-                Group {
-                    switch viewMode {
-                    case .sideBySide:
-                        HStack(spacing: 12) {
-                            if let l = leftIdx {
-                                comparePane(
-                                    itemIdx: l,
-                                    sideTitle: lockLeftSelect
-                                        ? TroveL10n.t("compare.s2.pane.a_locked", fallback: "A · 主选已锁定")
-                                        : TroveL10n.t("compare.s2.pane.a_left", fallback: "A · 左侧"),
-                                    paneIndex: 0
-                                )
+                if let modality = activeSpecializedModality, let l = leftIdx, let r = rightIdx {
+                    specializedCompareStage(modality: modality, left: l, right: r)
+                        .padding(.horizontal, 16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Group {
+                        switch viewMode {
+                        case .sideBySide:
+                            HStack(spacing: 12) {
+                                if let l = leftIdx {
+                                    comparePane(
+                                        itemIdx: l,
+                                        sideTitle: lockLeftSelect
+                                            ? TroveL10n.t("compare.s2.pane.a_locked", fallback: "A · 主选已锁定")
+                                            : TroveL10n.t("compare.s2.pane.a_left", fallback: "A · 左侧"),
+                                        paneIndex: 0
+                                    )
+                                }
+                                if let r = rightIdx {
+                                    comparePane(
+                                        itemIdx: r,
+                                        sideTitle: lockLeftSelect
+                                            ? TroveL10n.t("compare.s2.pane.b_candidate", fallback: "B · 候选")
+                                            : TroveL10n.t("compare.s2.pane.b_right", fallback: "B · 右侧"),
+                                        paneIndex: 1
+                                    )
+                                }
                             }
-                            if let r = rightIdx {
-                                comparePane(
-                                    itemIdx: r,
-                                    sideTitle: lockLeftSelect
-                                        ? TroveL10n.t("compare.s2.pane.b_candidate", fallback: "B · 候选")
-                                        : TroveL10n.t("compare.s2.pane.b_right", fallback: "B · 右侧"),
-                                    paneIndex: 1
-                                )
-                            }
+                        case .splitWipe:
+                            splitWipeStage
+                        case .onionSkin:
+                            onionSkinStage
+                        case .quad:
+                            quadStage
                         }
-                    case .splitWipe:
-                        splitWipeStage
-                    case .onionSkin:
-                        onionSkinStage
-                    case .quad:
-                        quadStage
                     }
-                }
-                .padding(.horizontal, 16)
+                    .padding(.horizontal, 16)
 
-                // Synchronized Multi-Video Master Transport Bar (auto-engaged whenever videos are compared)
-                if videoCompare.isActive {
-                    videoMasterTransportBar
-                        .padding(.horizontal, 16)
-                }
+                    // Synchronized Multi-Video Master Transport Bar (auto-engaged whenever videos are compared)
+                    if videoCompare.isActive {
+                        videoMasterTransportBar
+                            .padding(.horizontal, 16)
+                    }
 
-                // EXIF / Video Technical & AI Prompt Diff Strip (A vs B)
-                if let l = leftIdx, let r = rightIdx, l != r {
-                    metadataDiffBar(left: l, right: r)
-                        .padding(.horizontal, 16)
+                    // EXIF / Video Technical & AI Prompt Diff Strip (A vs B)
+                    if let l = leftIdx, let r = rightIdx, l != r {
+                        metadataDiffBar(left: l, right: r)
+                            .padding(.horizontal, 16)
+                    }
                 }
 
                 HStack(spacing: 12) {
@@ -365,14 +449,14 @@ struct CompareOverlayView: View {
 
     private var compareLifecycleBoundRoot: some View {
         compareMainStageView
-            .onChange(of: systemColorScheme) { _, _ in
+            .troveOnChange(of: systemColorScheme) { _, _ in
                 compareStageController.backdropStyle = appState.lightboxStageBackground.resolvedMetalBackdropStyle(
                     for: systemColorScheme,
                     checkerboard: false
                 )
                 compareStageController.stageView?.syncFromController()
             }
-            .onChange(of: appState.lightboxStageBackground) { _, _ in
+            .troveOnChange(of: appState.lightboxStageBackground) { _, _ in
                 compareStageController.backdropStyle = appState.lightboxStageBackground.resolvedMetalBackdropStyle(
                     for: systemColorScheme,
                     checkerboard: false
@@ -381,7 +465,7 @@ struct CompareOverlayView: View {
             }
             .focusable()
             .focused($isFocused)
-            .focusEffectDisabled()
+            .troveFocusEffectDisabled()
             .onAppear {
                 isFocused = true
                 compareStageController.onMetricsChanged = { vp, _, z, pan, oneToOne in
@@ -399,7 +483,7 @@ struct CompareOverlayView: View {
                 syncDualMetalStageAssets(resetView: true)
                 syncVideoCompareStreams()
             }
-            .onChange(of: itemIndices) { _, next in
+            .troveOnChange(of: itemIndices) { _, next in
                 activePaneIndex = 0
                 rightCandidateOverride = nil
                 failedImageIds.removeAll()
@@ -411,17 +495,17 @@ struct CompareOverlayView: View {
                 syncDualMetalStageAssets(resetView: true)
                 syncVideoCompareStreams()
             }
-            .onChange(of: rightCandidateOverride) { _, _ in
+            .troveOnChange(of: rightCandidateOverride) { _, _ in
                 refreshBriefs()
                 loadAllImages(fullRes: isOneToOneMode)
                 syncDualMetalStageAssets(resetView: false)
                 syncVideoCompareStreams()
             }
-            .onChange(of: isSwapped) { _, _ in
+            .troveOnChange(of: isSwapped) { _, _ in
                 syncDualMetalStageAssets(resetView: false)
                 syncVideoCompareStreams()
             }
-            .onChange(of: viewMode) { _, nextMode in
+            .troveOnChange(of: viewMode) { _, nextMode in
                 if nextMode != .quad && activePaneIndex > 1 {
                     activePaneIndex = 0
                 }
@@ -430,16 +514,16 @@ struct CompareOverlayView: View {
                 syncDualMetalStageAssets(resetView: false)
                 syncVideoCompareStreams()
             }
-            .onChange(of: splitWipePosition) { _, next in
+            .troveOnChange(of: splitWipePosition) { _, next in
                 compareStageController.splitPosition = Float(next)
             }
-            .onChange(of: onionOpacity) { _, next in
+            .troveOnChange(of: onionOpacity) { _, next in
                 compareStageController.onionOpacity = Float(next)
             }
-            .onChange(of: appState.displayOptions.hdrDisplayMode) { _, next in
+            .troveOnChange(of: appState.displayOptions.hdrDisplayMode) { _, next in
                 compareStageController.hdrDisplayMode = next
             }
-            .onChange(of: appState.layoutRevision) { _, _ in
+            .troveOnChange(of: appState.layoutRevision) { _, _ in
                 refreshBriefs()
             }
             .onDisappear {
@@ -454,21 +538,26 @@ struct CompareOverlayView: View {
 
     private var compareKeyboardBoundRoot: some View {
         compareLifecycleBoundRoot
-            .onKeyPress(.escape) {
+            .troveOnKeyPress(.escape) {
                 if pendingUpgradeMerge != nil {
                     pendingUpgradeMerge = nil
                     return .handled
                 }
                 videoCompare.teardown()
-                appState.compareItemIndices = nil
+                stagePresentation.closeCompare()
                 return .handled
             }
-            .onKeyPress(.space) {
-                guard pendingUpgradeMerge == nil, videoCompare.isActive else { return .ignored }
+            .troveOnKeyPress(.space) {
+                guard pendingUpgradeMerge == nil else { return .ignored }
+                if activeSpecializedModality == .audioAB {
+                    NotificationCenter.default.post(name: .troveAudioABTogglePlay, object: nil)
+                    return .handled
+                }
+                guard videoCompare.isActive else { return .ignored }
                 videoCompare.togglePlayPause()
                 return .handled
             }
-            .onKeyPress(.leftArrow) {
+            .troveOnKeyPress(.leftArrow) {
                 if viewMode == .quad {
                     let count = quadSlots.count
                     if count > 0 {
@@ -479,7 +568,7 @@ struct CompareOverlayView: View {
                 }
                 return .handled
             }
-            .onKeyPress(.rightArrow) {
+            .troveOnKeyPress(.rightArrow) {
                 if viewMode == .quad {
                     let count = quadSlots.count
                     if count > 0 {
@@ -490,7 +579,7 @@ struct CompareOverlayView: View {
                 }
                 return .handled
             }
-            .onKeyPress(.upArrow) {
+            .troveOnKeyPress(.upArrow) {
                 if viewMode == .quad {
                     let count = quadSlots.count
                     if count > 0 {
@@ -501,7 +590,7 @@ struct CompareOverlayView: View {
                 }
                 return .ignored
             }
-            .onKeyPress(.downArrow) {
+            .troveOnKeyPress(.downArrow) {
                 if viewMode == .quad {
                     let count = quadSlots.count
                     if count > 0 {
@@ -512,7 +601,11 @@ struct CompareOverlayView: View {
                 }
                 return .ignored
             }
-            .onKeyPress(.tab) {
+            .troveOnKeyPress(.tab) {
+                if activeSpecializedModality == .audioAB {
+                    NotificationCenter.default.post(name: .troveAudioABToggleDeck, object: nil)
+                    return .handled
+                }
                 if viewMode == .quad {
                     let count = max(1, quadSlots.count)
                     activePaneIndex = (activePaneIndex + 1) % count
@@ -521,7 +614,7 @@ struct CompareOverlayView: View {
                 }
                 return .handled
             }
-            .onKeyPress(characters: CharacterSet(charactersIn: "sSwWpPxXuUzZfF012345[],.lL")) { press in
+            .troveOnKeyPress(characters: CharacterSet(charactersIn: "sSwWpPxXuUzZfF012345[],.lL")) { press in
                 handleCompareKeyPress(press)
             }
     }
@@ -534,23 +627,15 @@ struct CompareOverlayView: View {
             guard flags == .command, let ch = event.charactersIgnoringModifiers else { return event }
             guard ch == "1" || ch == "2" || ch == "3" || ch == "4" else { return event }
             let handled: Bool = MainActor.assumeIsolated {
-                guard appState.lightboxItemIdx == nil,
+                guard !PrivacyVaultController.shared.isPrivacyShieldActive,
+                      (stagePresentation.isDetached || appState.lightboxItemIdx == nil),
                       pendingUpgradeMerge == nil,
                       !appState.showQuickJump,
                       appState.activeBatchSheet == nil,
                       !ClipboardService.isTextInputFirstResponder(),
                       let win = event.window,
-                      !(win is NSPanel),
-                      win.attachedSheet == nil
+                      stagePresentation.ownsKeyEventWindow(win)
                 else { return false }
-                let winId = win.identifier?.rawValue.lowercased() ?? ""
-                if winId.contains("settings") { return false }
-                if let hostWin = appState.wallView?.window ?? appState.listView?.window,
-                   win !== hostWin,
-                   !winId.contains("detached")
-                {
-                    return false
-                }
                 switch ch {
                 case "1": viewMode = .sideBySide; return true
                 case "2": viewMode = .splitWipe; return true
@@ -568,7 +653,7 @@ struct CompareOverlayView: View {
         cmdKeyMonitor.detach()
     }
 
-    private func handleCompareKeyPress(_ press: KeyPress) -> KeyPress.Result {
+    private func handleCompareKeyPress(_ press: TroveKeyPressEvent) -> TroveKeyPressResult {
         guard pendingUpgradeMerge == nil else { return .ignored }
         let ch = press.characters.lowercased()
         let mods = press.modifiers.intersection([.command, .control, .option])
@@ -671,7 +756,8 @@ struct CompareOverlayView: View {
                         isCircular: true,
                         darkStage: true
                     ) {
-                        appState.compareItemIndices = nil
+                        videoCompare.teardown()
+                        stagePresentation.closeCompare()
                     }
                     .help(TroveL10n.t("compare.s2.exit.help", fallback: "退出对比 (Esc)"))
                     .accessibilityLabel(TroveL10n.t("compare.s2.exit.a11y", fallback: "退出对比视图"))
@@ -812,6 +898,24 @@ struct CompareOverlayView: View {
                     .help(TroveL10n.t("compare.s2.fit.help", fallback: "恢复适应窗口缩放 (F)"))
                     .accessibilityLabel(TroveL10n.t("compare.s2.fit.a11y", fallback: "恢复适应窗口缩放"))
 
+                    if let detected = detectedSpecializedModality {
+                        Divider()
+                            .frame(height: 14)
+                            .overlay(TroveGlassTokens.stageDivider)
+
+                        TroveGlassPillButton(
+                            title: forceStandardVisualCompare
+                                ? detected.badgeTitle
+                                : TroveL10n.t("compare.modality.visual_fallback", fallback: "常规视觉对比"),
+                            systemImage: forceStandardVisualCompare ? "sparkles" : "rectangle.split.2x1",
+                            style: .darkStage,
+                            isActive: !forceStandardVisualCompare,
+                            compact: true
+                        ) {
+                            forceStandardVisualCompare.toggle()
+                        }
+                    }
+
                     if let pair = dualVideoUpgradePair {
                         Divider()
                             .frame(height: 14)
@@ -930,7 +1034,7 @@ struct CompareOverlayView: View {
             isMergingUpgrade = false
             if ok {
                 videoCompare.teardown()
-                appState.compareItemIndices = nil
+                stagePresentation.closeCompare()
             }
         }
     }
@@ -963,7 +1067,7 @@ struct CompareOverlayView: View {
                         framePulse: videoCompare.framePulse
                     )
                     .frame(width: w, height: h)
-                    .gesture(sharedZoomGesture)
+                    .troveMagnifyGesture(onChanged: handleSharedMagnifyChanged, onEnded: handleSharedMagnifyEnded)
                     .simultaneousGesture(sharedPanGesture)
                 } else {
                     MetalMediaStageView(
@@ -1012,7 +1116,7 @@ struct CompareOverlayView: View {
                 stageSize = geo.size
                 syncDualMetalStageAssets(resetView: false)
             }
-            .onChange(of: geo.size) { _, s in stageSize = s }
+            .troveOnChange(of: geo.size) { _, s in stageSize = s }
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
@@ -1046,7 +1150,7 @@ struct CompareOverlayView: View {
                             isPlaying: videoCompare.isPlaying,
                             framePulse: videoCompare.framePulse
                         )
-                        .gesture(sharedZoomGesture)
+                        .troveMagnifyGesture(onChanged: handleSharedMagnifyChanged, onEnded: handleSharedMagnifyEnded)
                         .simultaneousGesture(sharedPanGesture)
                     } else {
                         MetalMediaStageView(
@@ -1060,7 +1164,7 @@ struct CompareOverlayView: View {
                     stageSize = geo.size
                     syncDualMetalStageAssets(resetView: false)
                 }
-                .onChange(of: geo.size) { _, s in stageSize = s }
+                .troveOnChange(of: geo.size) { _, s in stageSize = s }
             }
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
@@ -1107,16 +1211,14 @@ struct CompareOverlayView: View {
         }
     }
 
-    private var sharedZoomGesture: some Gesture {
-        MagnifyGesture()
-            .onChanged { val in
-                let next = min(12.0, max(0.5, paneZoomBases[0] * val.magnification))
-                setAllPaneZooms(next, updateBase: false)
-                isOneToOneMode = false
-            }
-            .onEnded { _ in
-                setAllPaneZooms(paneZooms[0], updateBase: true)
-            }
+    private func handleSharedMagnifyChanged(_ magnification: CGFloat) {
+        let next = min(12.0, max(0.5, paneZoomBases[0] * magnification))
+        setAllPaneZooms(next, updateBase: false)
+        isOneToOneMode = false
+    }
+
+    private func handleSharedMagnifyEnded(_ magnification: CGFloat) {
+        setAllPaneZooms(paneZooms[0], updateBase: true)
     }
 
     private var sharedPanGesture: some Gesture {
@@ -1571,29 +1673,28 @@ struct CompareOverlayView: View {
                 }
                 .contentShape(Rectangle())
                 .onAppear { stageSize = geo.size }
-                .onChange(of: geo.size) { _, s in stageSize = s }
-                .gesture(
-                    MagnifyGesture()
-                        .onChanged { val in
-                            let base = zoomBaseForPane(clampedPane)
-                            let next = min(12.0, max(0.5, base * val.magnification))
-                            isOneToOneMode = false
-                            if syncLocked {
-                                setAllPaneZooms(next, updateBase: false)
-                            } else {
-                                paneZooms[clampedPane] = next
-                            }
-                            if next > 1.8 {
-                                upgradeAllToFullResolution()
-                            }
+                .troveOnChange(of: geo.size) { _, s in stageSize = s }
+                .troveMagnifyGesture(
+                    onChanged: { mag in
+                        let base = zoomBaseForPane(clampedPane)
+                        let next = min(12.0, max(0.5, base * mag))
+                        isOneToOneMode = false
+                        if syncLocked {
+                            setAllPaneZooms(next, updateBase: false)
+                        } else {
+                            paneZooms[clampedPane] = next
                         }
-                        .onEnded { _ in
-                            if syncLocked {
-                                setAllPaneZooms(paneZooms[0], updateBase: true)
-                            } else {
-                                paneZoomBases[clampedPane] = paneZooms[clampedPane]
-                            }
+                        if next > 1.8 {
+                            upgradeAllToFullResolution()
                         }
+                    },
+                    onEnded: { _ in
+                        if syncLocked {
+                            setAllPaneZooms(paneZooms[0], updateBase: true)
+                        } else {
+                            paneZoomBases[clampedPane] = paneZooms[clampedPane]
+                        }
+                    }
                 )
                 .simultaneousGesture(
                     DragGesture()
@@ -1756,7 +1857,7 @@ struct CompareOverlayView: View {
 
                 TroveGlassPillButton(title: TroveL10n.t("compare.s2.btn.lightbox", fallback: "大图"), style: .darkStage, compact: true) {
                     videoCompare.pause()
-                    appState.openLightbox(itemIdx: itemIdx)
+                    stagePresentation.openLightboxFromCompare(itemIdx: itemIdx)
                 }
             }
             .padding(.horizontal, 8)
@@ -1811,12 +1912,105 @@ struct CompareOverlayView: View {
         .frame(width: 248)
     }
 
+    @ViewBuilder
+    private func specializedCompareStage(
+        modality: SpecializedCompareModality,
+        left: UInt32,
+        right: UInt32
+    ) -> some View {
+        let lib = appState.libHandle
+        let pathL = lib?.originalPath(itemIdx: left) ?? ""
+        let pathR = lib?.originalPath(itemIdx: right) ?? ""
+        let urlL = URL(fileURLWithPath: pathL)
+        let urlR = URL(fileURLWithPath: pathR)
+        let idL = briefs[left]?.id ?? lib?.itemId(itemIdx: left) ?? ""
+        let idR = briefs[right]?.id ?? lib?.itemId(itemIdx: right) ?? ""
+        let titleL = briefs[left]?.name.isEmpty == false ? briefs[left]!.name : urlL.deletingPathExtension().lastPathComponent
+        let titleR = briefs[right]?.name.isEmpty == false ? briefs[right]!.name : urlR.deletingPathExtension().lastPathComponent
+        let vaultFilter = StageVaultFilter.from(appState)
+
+        switch modality {
+        case .dualLUT:
+            DualLUTCompareStageView(
+                lutAId: idL,
+                lutAURL: urlL,
+                lutATitle: titleL,
+                lutBId: idR,
+                lutBURL: urlR,
+                lutBTitle: titleR,
+                libHandle: lib,
+                sharedRenderer: appState.lutLensState.existingRenderer,
+                isWritable: appState.isWritable,
+                readOnlyReason: appState.readOnlyReasonMessage,
+                journalDir: appState.journalDir,
+                writeQueue: appState.writeQueue,
+                vaultFilter: vaultFilter,
+                onToast: { msg, sev in appState.showToast(msg, severity: sev) }
+            )
+
+        case .audioAB:
+            let metaL = audioCardMetas[left]
+            let metaR = audioCardMetas[right]
+            AudioABCompareStageView(
+                trackA: AudioABCompareStageView.AudioTrackSpec(
+                    itemIdx: left,
+                    itemId: idL,
+                    title: titleL,
+                    url: urlL,
+                    bpm: metaL?.audioBpm,
+                    key: metaL?.audioKey,
+                    lufs: metaL?.audioLufs,
+                    ucs: metaL?.audioUcs
+                ),
+                trackB: AudioABCompareStageView.AudioTrackSpec(
+                    itemIdx: right,
+                    itemId: idR,
+                    title: titleR,
+                    url: urlR,
+                    bpm: metaR?.audioBpm,
+                    key: metaR?.audioKey,
+                    lufs: metaR?.audioLufs,
+                    ucs: metaR?.audioUcs
+                ),
+                libHandle: lib,
+                vaultFilter: vaultFilter,
+                onSwapTracks: { isSwapped.toggle() },
+                onReplaceTrackB: { match in
+                    rightCandidateOverride = match.itemIdx
+                }
+            )
+
+        case .fontPairing:
+            DualFontPairingStageView(
+                headingURL: urlL,
+                headingTitle: titleL,
+                bodyURL: urlR,
+                bodyTitle: titleR,
+                onSwapFonts: { isSwapped.toggle() },
+                onToast: { msg, sev in appState.showToast(msg, severity: sev) }
+            )
+
+        case .dual3DModel:
+            Dual3DModelCompareStageView(
+                modelAURL: urlL,
+                modelATitle: titleL,
+                modelBURL: urlR,
+                modelBTitle: titleR,
+                libHandle: lib,
+                vaultFilter: vaultFilter,
+                onSwapModels: { isSwapped.toggle() },
+                onToast: { msg, sev in appState.showToast(msg, severity: sev) }
+            )
+        }
+    }
+
     private func refreshBriefs() {
         guard let lib = appState.libHandle else { return }
         var map: [UInt32: ItemBrief] = [:]
         var eMap: [UInt32: ItemExifInfo] = [:]
         var aMap: [UInt32: ItemAIMetaInfo] = [:]
         var dMap: [UInt32: [String: Any]] = [:]
+        var audioMap: [UInt32: WallCardMeta] = [:]
         let allToLoad = Array(Set(effectiveIndices + visiblePaneIndices))
         for idx in allToLoad {
             if let b = lib.itemBrief(itemIdx: idx) { map[idx] = b }
@@ -1824,10 +2018,17 @@ struct CompareOverlayView: View {
             if let ai = lib.itemAIMeta(itemIdx: idx) { aMap[idx] = ai }
             if let det = lib.itemDetailDict(itemIdx: idx) { dMap[idx] = det }
         }
+        let slabMetas = lib.itemsCardMetaSlab(itemIndices: allToLoad, fieldsMask: CardMetaSlabMask.audioSummary)
+        for (offset, idx) in allToLoad.enumerated() where offset < slabMetas.count {
+            if let meta = slabMetas[offset] {
+                audioMap[idx] = meta
+            }
+        }
         briefs = map
         exifs = eMap
         aiMetas = aMap
         detailDicts = dMap
+        audioCardMetas = audioMap
     }
 
     private nonisolated static func decodeCompareImage(origPath: String?, thumbPath: String?, fullRes: Bool) -> NSImage? {
@@ -2307,7 +2508,7 @@ struct SurveyOverlayView: View {
                             .padding(.horizontal, 20)
                             .padding(.bottom, 16)
                         }
-                        .onChange(of: activeIdx) { _, next in
+                        .troveOnChange(of: activeIdx) { _, next in
                             if let next {
                                 troveWithAnimation(enabled: appState.displayOptions.enableAnimations, reduceMotion: reduceMotion, .easeOut(duration: 0.14)) {
                                     proxy.scrollTo(next, anchor: .center)
@@ -2326,7 +2527,7 @@ struct SurveyOverlayView: View {
         .environment(\.colorScheme, effectiveStageColorScheme)
         .focusable()
         .focused($isFocused)
-        .focusEffectDisabled()
+        .troveFocusEffectDisabled()
         .onAppear {
             isFocused = true
             if visibleIndices.isEmpty { visibleIndices = itemIndices }
@@ -2334,60 +2535,60 @@ struct SurveyOverlayView: View {
             refreshBriefs()
             loadThumbs()
         }
-        .onChange(of: filterMode) { _, _ in
+        .troveOnChange(of: filterMode) { _, _ in
             let nextShown = filteredShown
             if activeIdx == nil || !nextShown.contains(activeIdx!) {
                 activeIdx = nextShown.first
             }
         }
-        .onChange(of: visibleIndices) { _, _ in
+        .troveOnChange(of: visibleIndices) { _, _ in
             let nextShown = filteredShown
             if activeIdx == nil || !nextShown.contains(activeIdx!) {
                 activeIdx = nextShown.first
             }
         }
-        .onChange(of: appState.layoutRevision) { _, _ in
+        .troveOnChange(of: appState.layoutRevision) { _, _ in
             refreshBriefs()
         }
         .onDisappear {
             loadTask?.cancel()
             loadTask = nil
         }
-        .onKeyPress(.escape) {
+        .troveOnKeyPress(.escape) {
             appState.surveyItemIndices = nil
             return .handled
         }
-        .onKeyPress(.return) {
+        .troveOnKeyPress(.return) {
             if let cur = activeIdx ?? shown.first {
                 appState.openLightbox(itemIdx: cur)
                 return .handled
             }
             return .ignored
         }
-        .onKeyPress(.space) {
+        .troveOnKeyPress(.space) {
             if let cur = activeIdx ?? shown.first {
                 appState.openLightbox(itemIdx: cur)
                 return .handled
             }
             return .ignored
         }
-        .onKeyPress(.leftArrow) {
+        .troveOnKeyPress(.leftArrow) {
             moveSurveyFocus(dx: -1, dy: 0, in: shown, cols: cols)
             return .handled
         }
-        .onKeyPress(.rightArrow) {
+        .troveOnKeyPress(.rightArrow) {
             moveSurveyFocus(dx: 1, dy: 0, in: shown, cols: cols)
             return .handled
         }
-        .onKeyPress(.upArrow) {
+        .troveOnKeyPress(.upArrow) {
             moveSurveyFocus(dx: 0, dy: -1, in: shown, cols: cols)
             return .handled
         }
-        .onKeyPress(.downArrow) {
+        .troveOnKeyPress(.downArrow) {
             moveSurveyFocus(dx: 0, dy: 1, in: shown, cols: cols)
             return .handled
         }
-        .onKeyPress(.delete) {
+        .troveOnKeyPress(.delete) {
             if let cur = activeIdx {
                 if visibleIndices.isEmpty { visibleIndices = itemIndices }
                 let oldPos = visibleIndices.firstIndex(of: cur) ?? 0
@@ -2401,7 +2602,7 @@ struct SurveyOverlayView: View {
             }
             return .handled
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "012345pPxXuUcC")) { press in
+        .troveOnKeyPress(characters: CharacterSet(charactersIn: "012345pPxXuUcC")) { press in
             let ch = press.characters.lowercased()
             if ch == "c" {
                 if shown.count >= 2 {

@@ -72,6 +72,11 @@ final class IngestManager: ObservableObject {
     private weak var boundLib: TroveLibraryHandle?
     private var boundLibraryPath: String = ""
     private var defaultFolderIdByLibraryKey: [String: String] = [:]
+    private var watchRulesByLibraryKey: [String: [WatchFolderRule]] = [:]
+    private var watchEnabledByLibraryKey: [String: Bool] = [:]
+    private var legacyUnscopedWatchRules: [WatchFolderRule] = []
+    private var legacyGlobalWatchEnabled: Bool = false
+    private var hasMigratedLegacyGlobalWatch: Bool = false
     private var recentIngestLibraryPathByRecordId: [String: String] = [:]
 
     #if TROVE_VERIFY
@@ -103,9 +108,128 @@ final class IngestManager: ObservableObject {
         var defaultFolderIdByLibraryKey: [String: String] = [:]
     }
 
+    /// Per-library wire/disk wrapper around `WatchFolderRule` carrying `"libraryId"` (`TrovePaths.libraryKey`)
+    /// matching Rust `trove-ingest::watch::WatchRule` (with aliases `"library_id"`, `"libraryKey"`, `"library_key"`).
+    private struct PersistedWatchRuleRecord: Codable {
+        var id: String
+        var dir: String
+        var enabled: Bool
+        var mode: WatchImportMode
+        var folderId: String?
+        var preserveSubdirs: Bool
+        var autoTags: [String]
+        var importExisting: Bool
+        var libraryId: String?
+
+        init(rule: WatchFolderRule, libraryId: String?) {
+            self.id = rule.id
+            self.dir = rule.dir
+            self.enabled = rule.enabled
+            self.mode = rule.mode
+            self.folderId = rule.folderId
+            self.preserveSubdirs = rule.preserveSubdirs
+            self.autoTags = rule.autoTags
+            self.importExisting = rule.importExisting
+            self.libraryId = libraryId.flatMap { $0.isEmpty ? nil : $0 }
+        }
+
+        var asWatchFolderRule: WatchFolderRule {
+            WatchFolderRule(
+                id: id,
+                dir: dir,
+                enabled: enabled,
+                mode: mode,
+                folderId: folderId,
+                preserveSubdirs: preserveSubdirs,
+                autoTags: autoTags,
+                importExisting: importExisting
+            )
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case id, dir, enabled, mode, folderId, preserveSubdirs, autoTags, importExisting
+            case libraryId, library_id, libraryKey, library_key
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+            self.dir = (try? c.decode(String.self, forKey: .dir)) ?? ""
+            self.enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
+            self.mode = (try? c.decode(WatchImportMode.self, forKey: .mode)) ?? .copy
+            self.folderId = try? c.decodeIfPresent(String.self, forKey: .folderId)
+            self.preserveSubdirs = (try? c.decode(Bool.self, forKey: .preserveSubdirs)) ?? true
+            self.autoTags = (try? c.decode([String].self, forKey: .autoTags)) ?? []
+            self.importExisting = (try? c.decode(Bool.self, forKey: .importExisting)) ?? false
+            let rawLib = (try? c.decodeIfPresent(String.self, forKey: .libraryId))
+                ?? (try? c.decodeIfPresent(String.self, forKey: .library_id))
+                ?? (try? c.decodeIfPresent(String.self, forKey: .libraryKey))
+                ?? (try? c.decodeIfPresent(String.self, forKey: .library_key))
+            let trimmed = rawLib?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.libraryId = (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(id, forKey: .id)
+            try c.encode(dir, forKey: .dir)
+            try c.encode(enabled, forKey: .enabled)
+            try c.encode(mode, forKey: .mode)
+            try c.encodeIfPresent(folderId, forKey: .folderId)
+            try c.encode(preserveSubdirs, forKey: .preserveSubdirs)
+            try c.encode(autoTags, forKey: .autoTags)
+            try c.encode(importExisting, forKey: .importExisting)
+            if let libId = libraryId, !libId.isEmpty {
+                try c.encode(libId, forKey: .libraryId)
+            }
+        }
+    }
+
+    /// Unified `watch-rules.json` schema shared with Rust `WatchEngine::save_config_file()`:
+    /// carries all libraries' rules (each tagged with `"libraryId"`) plus `enabledByLibraryKey`
+    /// so Swift and Rust never overwrite each other's per-library rules on library switch.
     private struct PersistedWatchRulesFile: Codable {
         var enabled: Bool = false
-        var rules: [WatchFolderRule] = []
+        var enabledByLibraryKey: [String: Bool]? = nil
+        var collectDefaultFolderId: String? = nil
+        var collectDefaultTags: [String]? = nil
+        var rules: [PersistedWatchRuleRecord] = []
+        var rulesByLibraryKey: [String: [WatchFolderRule]]? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case enabled
+            case enabledByLibraryKey
+            case collectDefaultFolderId
+            case collectDefaultTags
+            case rules
+            case rulesByLibraryKey
+        }
+
+        init(
+            enabled: Bool = false,
+            enabledByLibraryKey: [String: Bool]? = nil,
+            collectDefaultFolderId: String? = nil,
+            collectDefaultTags: [String]? = nil,
+            rules: [PersistedWatchRuleRecord] = [],
+            rulesByLibraryKey: [String: [WatchFolderRule]]? = nil
+        ) {
+            self.enabled = enabled
+            self.enabledByLibraryKey = enabledByLibraryKey
+            self.collectDefaultFolderId = collectDefaultFolderId
+            self.collectDefaultTags = collectDefaultTags
+            self.rules = rules
+            self.rulesByLibraryKey = rulesByLibraryKey
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? false
+            self.enabledByLibraryKey = try? c.decodeIfPresent([String: Bool].self, forKey: .enabledByLibraryKey)
+            self.collectDefaultFolderId = try? c.decodeIfPresent(String.self, forKey: .collectDefaultFolderId)
+            self.collectDefaultTags = try? c.decodeIfPresent([String].self, forKey: .collectDefaultTags)
+            self.rules = (try? c.decode([PersistedWatchRuleRecord].self, forKey: .rules)) ?? []
+            self.rulesByLibraryKey = try? c.decodeIfPresent([String: [WatchFolderRule]].self, forKey: .rulesByLibraryKey)
+        }
     }
 
     init() {
@@ -149,10 +273,97 @@ final class IngestManager: ObservableObject {
         return savedFolder
     }
 
+    private func activeLibraryKey(for pathOverride: String? = nil) -> String? {
+        let path: String = {
+            if let p = pathOverride, !p.isEmpty { return p }
+            if let activePath = activeBridgeAppState?.libraryPath, !activePath.isEmpty {
+                return activePath
+            }
+            return boundLibraryPath
+        }()
+        guard !path.isEmpty else { return nil }
+        return TrovePaths.libraryKey(for: URL(fileURLWithPath: path))
+    }
+
+    /// Loads per-library watch rules for `libraryPath`, safely migrating any legacy v0.9.0
+    /// unscoped global `watch-rules.json` rules once onto the first bound library so switching
+    /// libraries never leaks rules across libraries.
+    private func reloadWatchStateForLibrary(path libraryPath: String) {
+        guard let key = activeLibraryKey(for: libraryPath) else {
+            watchEnabled = false
+            watchRules = []
+            return
+        }
+
+        var didMigrateLegacy = false
+        if !legacyUnscopedWatchRules.isEmpty {
+            var existing = watchRulesByLibraryKey[key] ?? []
+            var seenIds = Set(existing.map(\.id))
+            var seenDirs = Set(existing.map {
+                ImportPipelineController.canonicalNormalizedPath(URL(fileURLWithPath: $0.dir))
+            })
+            for rule in legacyUnscopedWatchRules {
+                let canonDir = ImportPipelineController.canonicalNormalizedPath(URL(fileURLWithPath: rule.dir))
+                if seenIds.insert(rule.id).inserted && seenDirs.insert(canonDir).inserted {
+                    existing.append(rule)
+                }
+            }
+            watchRulesByLibraryKey[key] = existing
+            if watchEnabledByLibraryKey[key] == nil {
+                watchEnabledByLibraryKey[key] = legacyGlobalWatchEnabled
+            }
+            legacyUnscopedWatchRules.removeAll()
+            legacyGlobalWatchEnabled = false
+            hasMigratedLegacyGlobalWatch = true
+            didMigrateLegacy = true
+        } else if !hasMigratedLegacyGlobalWatch && legacyGlobalWatchEnabled {
+            if watchEnabledByLibraryKey[key] == nil {
+                watchEnabledByLibraryKey[key] = true
+            }
+            legacyGlobalWatchEnabled = false
+            hasMigratedLegacyGlobalWatch = true
+            didMigrateLegacy = true
+        }
+
+        watchRules = watchRulesByLibraryKey[key] ?? []
+        watchEnabled = watchEnabledByLibraryKey[key] ?? false
+        if didMigrateLegacy {
+            saveWatchRules()
+        }
+    }
+
+    private func commitCurrentLibraryWatchState() {
+        if let key = activeLibraryKey() {
+            if watchRules.isEmpty {
+                watchRulesByLibraryKey.removeValue(forKey: key)
+            } else {
+                watchRulesByLibraryKey[key] = watchRules
+            }
+            watchEnabledByLibraryKey[key] = watchEnabled
+        } else {
+            legacyUnscopedWatchRules = watchRules
+            legacyGlobalWatchEnabled = watchEnabled
+        }
+    }
+
+    private func allPersistedWatchRuleRecords() -> [PersistedWatchRuleRecord] {
+        var out: [PersistedWatchRuleRecord] = []
+        for key in watchRulesByLibraryKey.keys.sorted() {
+            guard let rules = watchRulesByLibraryKey[key] else { continue }
+            for r in rules {
+                out.append(PersistedWatchRuleRecord(rule: r, libraryId: key))
+            }
+        }
+        for r in legacyUnscopedWatchRules {
+            out.append(PersistedWatchRuleRecord(rule: r, libraryId: nil))
+        }
+        return out
+    }
+
     /// Rebinds the single shared `127.0.0.1:8770` HTTP runtime and MCP semantic bridge
     /// to whichever window is currently focused, without restarting the listening TCP socket.
-    /// Also reloads the active library's `defaultFolderId` and syncs `collect_defaults` to Rust
-    /// so browser captures never target a stale folder ID from another window.
+    /// Also reloads the active library's `defaultFolderId` and per-library watch rules, then syncs
+    /// to Rust so browser captures and FSEvents watchers never target another window's library.
     func rebindActiveWindow(appState active: AppState) {
         guard isPrimaryHTTPPortOwner else { return }
         let lib = active.libHandle
@@ -164,6 +375,9 @@ final class IngestManager: ObservableObject {
         activeBridgeAppState = active
         boundLib = lib
         boundLibraryPath = nextPath
+        if libraryChanged {
+            reloadWatchStateForLibrary(path: nextPath)
+        }
         if folderChanged {
             defaultFolderId = nextDefaultFolder
         }
@@ -185,6 +399,7 @@ final class IngestManager: ObservableObject {
         boundLib = handle
         boundLibraryPath = libraryPath
         defaultFolderId = resolvedDefaultFolderId(forLibraryPath: libraryPath, folders: appState?.flatFolders)
+        reloadWatchStateForLibrary(path: libraryPath)
 
         // Secondary windows never spin up a duplicate HTTP loopback server or competing FSEventStream.
         guard isPrimaryHTTPPortOwner else { return }
@@ -718,6 +933,7 @@ final class IngestManager: ObservableObject {
 
     func setWatchEnabled(_ enabled: Bool) {
         watchEnabled = enabled
+        commitCurrentLibraryWatchState()
         saveWatchRules()
         syncWatchAndCollectConfigToRust()
     }
@@ -793,6 +1009,7 @@ final class IngestManager: ObservableObject {
             if autoEnableIfDisabled && !watchEnabled {
                 watchEnabled = true
             }
+            commitCurrentLibraryWatchState()
             saveWatchRules()
             syncWatchAndCollectConfigToRust()
             return .success(rule)
@@ -802,12 +1019,14 @@ final class IngestManager: ObservableObject {
     func updateWatchRule(_ updated: WatchFolderRule) {
         guard let idx = watchRules.firstIndex(where: { $0.id == updated.id }) else { return }
         watchRules[idx] = updated
+        commitCurrentLibraryWatchState()
         saveWatchRules()
         syncWatchAndCollectConfigToRust()
     }
 
     func removeWatchRule(id: String) {
         watchRules.removeAll { $0.id == id }
+        commitCurrentLibraryWatchState()
         saveWatchRules()
         syncWatchAndCollectConfigToRust()
     }
@@ -816,6 +1035,7 @@ final class IngestManager: ObservableObject {
     func configureWatchRules(enabled: Bool, rules: [WatchFolderRule]) -> [String: Any]? {
         watchEnabled = enabled
         watchRules = rules
+        commitCurrentLibraryWatchState()
         saveWatchRules()
         return syncWatchAndCollectConfigToRust()
     }
@@ -869,9 +1089,10 @@ final class IngestManager: ObservableObject {
     @discardableResult
     private func syncWatchAndCollectConfigToRust() -> [String: Any]? {
         guard let rt = runtime else { return nil }
+        let allRecords = allPersistedWatchRuleRecords()
         var rulesPayload: [[String: Any]] = []
-        rulesPayload.reserveCapacity(watchRules.count)
-        for r in watchRules {
+        rulesPayload.reserveCapacity(allRecords.count)
+        for r in allRecords {
             var obj: [String: Any] = [
                 "id": r.id,
                 "dir": r.dir,
@@ -884,10 +1105,14 @@ final class IngestManager: ObservableObject {
             if let fid = r.folderId, !fid.isEmpty {
                 obj["folderId"] = fid
             }
+            if let libId = r.libraryId, !libId.isEmpty {
+                obj["libraryId"] = libId
+            }
             rulesPayload.append(obj)
         }
         var cfg: [String: Any] = [
             "enabled": watchEnabled,
+            "enabledByLibraryKey": watchEnabledByLibraryKey,
             "rules": rulesPayload,
         ]
         if let dfid = defaultFolderId, !dfid.isEmpty {
@@ -1374,8 +1599,36 @@ final class IngestManager: ObservableObject {
         if let data = try? Data(contentsOf: TrovePaths.watchRulesFile()),
            let wf = try? decoder.decode(PersistedWatchRulesFile.self, from: data)
         {
-            self.watchEnabled = wf.enabled
-            self.watchRules = wf.rules
+            var scopedRules: [String: [WatchFolderRule]] = [:]
+            var unscopedRules: [WatchFolderRule] = []
+            for rec in wf.rules {
+                let rule = rec.asWatchFolderRule
+                if let libId = rec.libraryId, !libId.isEmpty {
+                    scopedRules[libId, default: []].append(rule)
+                } else {
+                    unscopedRules.append(rule)
+                }
+            }
+            if let byKey = wf.rulesByLibraryKey {
+                for (rawKey, rules) in byKey {
+                    let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !key.isEmpty else { continue }
+                    var existing = scopedRules[key] ?? []
+                    var seenIds = Set(existing.map(\.id))
+                    for r in rules where seenIds.insert(r.id).inserted {
+                        existing.append(r)
+                    }
+                    scopedRules[key] = existing
+                }
+            }
+            self.watchRulesByLibraryKey = scopedRules
+            self.watchEnabledByLibraryKey = wf.enabledByLibraryKey ?? [:]
+            self.legacyUnscopedWatchRules = unscopedRules
+            let hasPerLibraryData = !self.watchRulesByLibraryKey.isEmpty || !self.watchEnabledByLibraryKey.isEmpty
+            self.hasMigratedLegacyGlobalWatch = hasPerLibraryData
+            self.legacyGlobalWatchEnabled = hasPerLibraryData ? false : wf.enabled
+            self.watchEnabled = self.legacyGlobalWatchEnabled
+            self.watchRules = unscopedRules
         }
     }
 
@@ -1395,7 +1648,14 @@ final class IngestManager: ObservableObject {
     }
 
     private func saveWatchRules() {
-        let doc = PersistedWatchRulesFile(enabled: watchEnabled, rules: watchRules)
+        let doc = PersistedWatchRulesFile(
+            enabled: watchEnabled,
+            enabledByLibraryKey: watchEnabledByLibraryKey,
+            collectDefaultFolderId: defaultFolderId,
+            collectDefaultTags: defaultTags,
+            rules: allPersistedWatchRuleRecords(),
+            rulesByLibraryKey: nil
+        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(doc) {

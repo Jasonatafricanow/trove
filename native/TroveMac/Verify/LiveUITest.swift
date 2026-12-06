@@ -95,6 +95,7 @@ private func findToolbarSegmentedControl(in view: NSView) -> NSView? {
     return search(view, predicate: matchesViewModeToolbarFallbackView)
 }
 
+#if TROVE_SDK_26
 @available(macOS 26.0, *)
 private func findGlassEffectViews(in view: NSView) -> [NSGlassEffectView] {
     var out: [NSGlassEffectView] = []
@@ -106,6 +107,7 @@ private func findGlassEffectViews(in view: NSView) -> [NSGlassEffectView] {
     }
     return out
 }
+#endif
 
 @MainActor
 private func captureWindowPNG(
@@ -179,7 +181,10 @@ private func captureWindowPNG(
         rep.draw(in: botRect, from: botRect, operation: .sourceOver, fraction: 1.0, respectFlipped: false, hints: nil)
         cg.restoreGState()
 
+        var drewNativeGlassOverlay = false
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
+            drewNativeGlassOverlay = true
             for g in findGlassEffectViews(in: rootView) {
                 guard !g.isHiddenOrHasHiddenAncestor, g.alphaValue > 0.05 else { continue }
                 let gRect = g.convert(g.bounds, to: rootView)
@@ -194,7 +199,9 @@ private func captureWindowPNG(
                 rep.draw(in: drawRect, from: drawRect, operation: .sourceOver, fraction: 1.0, respectFlipped: false, hints: nil)
                 cg.restoreGState()
             }
-        } else if showFilterBar {
+        }
+        #endif
+        if !drewNativeGlassOverlay && showFilterBar {
             let filterStrip = CGRect(
                 x: wallRect.minX,
                 y: wallRect.maxY - topCut - 46.0,
@@ -965,6 +972,7 @@ func runLiveUITest(outDir: String, appState st: AppState) async {
     try? await Task.sleep(nanoseconds: 450_000_000)
     let filterTopOpenShiftPt = Double(wallScrollY0 - wall.currentScrollY)
     let filterTopBaseInsetDeltaOpen = abs(Double(wall.topContentInset - wallTopInset0))
+    #if TROVE_SDK_26
     var filterGlassCount = 0
     var filterGlassHeight = 0.0
     if #available(macOS 26.0, *), let rv = rootView {
@@ -979,6 +987,10 @@ func runLiveUITest(outDir: String, appState st: AppState) async {
         filterGlassCount = glasses.count
         filterGlassHeight = glasses.map { Double($0.bounds.height) }.max() ?? 0.0
     }
+    #else
+    let filterGlassCount = 0
+    let filterGlassHeight = 0.0
+    #endif
     let titlebarSeparatorNone = (win.titlebarSeparatorStyle == .none)
     captures["02_filter_open"] = captureWindowPNG(window: win, wall: wall, showFilterBar: st.showFilterBar, to: "\(outDir)/02_filter_open.png")
 
@@ -1238,9 +1250,11 @@ func runLiveUITest(outDir: String, appState st: AppState) async {
             && filterTopBaseInsetDeltaOpen <= 0.5
             && filterTopOpenShiftPt >= 30.0
             && filterTopCloseDeltaPt <= 1.0
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
             return baseOk && titlebarSeparatorNone && filterGlassCount >= 2 && (30.0...38.0).contains(filterGlassHeight)
         }
+        #endif
         return baseOk
     }()
     let zoomOk = zSorted.count >= 12 && zoomDLPauses == 0

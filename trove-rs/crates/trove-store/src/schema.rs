@@ -539,12 +539,19 @@ SELECT
     COALESCE((
         SELECT group_concat(t.name, ' ')
         FROM asset_tags at JOIN tags t ON t.id = at.tag_id
-        WHERE at.asset_id = a.id AND at.is_shadow = 0
+        WHERE at.asset_id = a.id
     ), ''),
-    COALESCE((
-        SELECT trim(COALESCE(ai.prompt, '') || ' ' || COALESCE(ai.negative_prompt, '') || ' ' || COALESCE(ai.model_name, '') || ' ' || COALESCE(ai.generator, '') || ' ' || COALESCE(ai.seed, '') || ' ' || COALESCE(ai.sampler, ''))
-        FROM asset_ai_meta ai WHERE ai.asset_id = a.id
-    ), ''),
+    trim(
+        COALESCE((
+            SELECT trim(COALESCE(ai.prompt, '') || ' ' || COALESCE(ai.negative_prompt, '') || ' ' || COALESCE(ai.model_name, '') || ' ' || COALESCE(ai.generator, '') || ' ' || COALESCE(ai.seed, '') || ' ' || COALESCE(ai.sampler, ''))
+            FROM asset_ai_meta ai WHERE ai.asset_id = a.id
+        ), '')
+        || ' ' ||
+        COALESCE((
+            SELECT trim(COALESCE(ae.caption, '') || ' ' || COALESCE(ae.style, '') || ' ' || COALESCE(ae.lighting, '') || ' ' || COALESCE(ae.mood, ''))
+            FROM asset_ai_enrichment ae WHERE ae.asset_id = a.id
+        ), '')
+    ),
     COALESCE((
         SELECT trim(COALESCE(ex.camera, '') || ' ' || COALESCE(ex.lens, ''))
         FROM asset_exif ex WHERE ex.asset_id = a.id
@@ -581,12 +588,19 @@ SELECT
     COALESCE((
         SELECT group_concat(t.name, ' ')
         FROM asset_tags at JOIN tags t ON t.id = at.tag_id
-        WHERE at.asset_id = a.id AND at.is_shadow = 0
+        WHERE at.asset_id = a.id
     ), ''),
-    COALESCE((
-        SELECT trim(COALESCE(ai.prompt, '') || ' ' || COALESCE(ai.negative_prompt, '') || ' ' || COALESCE(ai.model_name, '') || ' ' || COALESCE(ai.generator, '') || ' ' || COALESCE(ai.seed, '') || ' ' || COALESCE(ai.sampler, ''))
-        FROM asset_ai_meta ai WHERE ai.asset_id = a.id
-    ), ''),
+    trim(
+        COALESCE((
+            SELECT trim(COALESCE(ai.prompt, '') || ' ' || COALESCE(ai.negative_prompt, '') || ' ' || COALESCE(ai.model_name, '') || ' ' || COALESCE(ai.generator, '') || ' ' || COALESCE(ai.seed, '') || ' ' || COALESCE(ai.sampler, ''))
+            FROM asset_ai_meta ai WHERE ai.asset_id = a.id
+        ), '')
+        || ' ' ||
+        COALESCE((
+            SELECT trim(COALESCE(ae.caption, '') || ' ' || COALESCE(ae.style, '') || ' ' || COALESCE(ae.lighting, '') || ' ' || COALESCE(ae.mood, ''))
+            FROM asset_ai_enrichment ae WHERE ae.asset_id = a.id
+        ), '')
+    ),
     COALESCE((
         SELECT trim(COALESCE(ex.camera, '') || ' ' || COALESCE(ex.lens, ''))
         FROM asset_exif ex WHERE ex.asset_id = a.id

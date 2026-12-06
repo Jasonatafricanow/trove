@@ -243,7 +243,7 @@ pub fn preview_compound_reconcile(
     let (root_id_opt, dir_filter) = parse_reconcile_scope(kw)?;
     with_managed_store(lib, loaded_lib, |store| {
         let targets = store
-            .collect_reconcile_targets(root_id_opt.as_deref(), dir_filter.as_ref())
+            .collect_reconcile_targets_v2(root_id_opt.as_deref(), dir_filter.as_ref())
             .map_err(map_se)?;
         let mut root_ids: Vec<String> = Vec::with_capacity(targets.len());
         let mut dirs_scanned: usize = 0;
@@ -257,7 +257,7 @@ pub fn preview_compound_reconcile(
             dirs_scanned += dirs.len();
             let hints = store.load_compound_exif_hints(rid).map_err(map_se)?;
             let planned = store
-                .preview_compound_reconcile(rid, dirs, &hints)
+                .preview_compound_reconcile_v2(rid, dirs, &hints)
                 .map_err(map_se)?;
             for b in planned {
                 let mcount = b.members.len();
@@ -326,7 +326,7 @@ pub fn compound_reconcile(
         }
 
         let targets = store
-            .collect_reconcile_targets(root_id_opt.as_deref(), dir_filter.as_ref())
+            .collect_reconcile_targets_v2(root_id_opt.as_deref(), dir_filter.as_ref())
             .map_err(map_se)?;
         let mut root_ids: Vec<String> = Vec::with_capacity(targets.len());
         let mut dirs_scanned: usize = 0;

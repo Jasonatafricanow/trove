@@ -1,0 +1,733 @@
+name: Trove Release (macOS arm64 + x86_64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Force dry-run validation without signing, notarization, or publishing a GitHub Release'
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Mark GitHub Release as a pre-release'
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Optional version tag override for manual dispatch (e.g. v0.9.5)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: trove-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Fast Static & SSoT Preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run fast static & SSoT gate
+        run: ./tools/gate.sh fast
+
+  release-macos-arm64:
+    name: Build, Sign, Notarize & Package (macOS 15 arm64)
+    needs: preflight
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.mode.outputs.tag }}
+      version: ${{ steps.mode.outputs.version }}
+      release_mode: ${{ steps.mode.outputs.release_mode }}
+      mode_reason: ${{ steps.mode.outputs.mode_reason }}
+      arm64_sha256: ${{ steps.verify_arm64.outputs.dmg_sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag, version, and credential mode
+        id: mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          HAS_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' }}
+          HAS_CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD != '' }}
+          HAS_IDENTITY: ${{ secrets.TROVE_CODESIGN_IDENTITY != '' }}
+          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
+          HAS_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
+          HAS_APP_PASS: ${{ secrets.APPLE_APP_PASSWORD != '' }}
+          HAS_APPCAST_KEY: ${{ secrets.TROVE_APPCAST_SIGN_KEY_PEM != '' }}
+          HAS_ICLOUD_PROFILE: ${{ secrets.TROVE_PROVISIONING_PROFILE_B64 != '' }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk '
+            /^\[workspace\.package\][[:space:]]*$/ { in_ws=1; next }
+            /^\[/ { in_ws=0 }
+            in_ws && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"/ {
+              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' trove-rs/Cargo.toml)"
+
+          if [ -n "${INPUT_RELEASE_TAG:-}" ]; then
+            TAG="$INPUT_RELEASE_TAG"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v${CARGO_VER}"
+          fi
+          VERSION="${TAG#v}"
+
+          MODE="release"
+          REASON=""
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            MODE="dry-run"
+            REASON="workflow_dispatch requested dry_run=true"
+          elif [ "$HAS_CERT_P12" != "true" ] || [ "$HAS_CERT_PASS" != "true" ] || [ "$HAS_IDENTITY" != "true" ] || [ "$HAS_APPLE_ID" != "true" ] || [ "$HAS_TEAM_ID" != "true" ] || [ "$HAS_APP_PASS" != "true" ]; then
+            MODE="dry-run"
+            REASON="Missing one or more required Apple Developer ID / notarization GitHub Secrets; safely downgraded to dry-run validation"
+          fi
+
+          if [ "$MODE" = "release" ] && [ "$VERSION" != "$CARGO_VER" ]; then
+            echo "Error: Release tag version (${VERSION}) does not match trove-rs/Cargo.toml (${CARGO_VER}). Run tools/sync_version.py before tagging." >&2
+            exit 1
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "cargo_version=${CARGO_VER}"
+            echo "release_mode=${MODE}"
+            echo "mode_reason=${REASON}"
+            echo "has_appcast_key=${HAS_APPCAST_KEY}"
+            echo "has_icloud_profile=${HAS_ICLOUD_PROFILE}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release tag=${TAG} version=${VERSION} mode=${MODE}"
+          if [ -n "$REASON" ]; then
+            echo "::warning::${REASON}"
+          fi
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & release build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            trove-rs/target/
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('trove-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-cargo-
+
+      - name: Run Rust workspace tests & build release binaries (trove-ffi, trove CLI, trove-mcp, trove-server)
+        run: |
+          set -euo pipefail
+          cd trove-rs
+          cargo test --workspace
+          cargo build --release -p trove-ffi -p trove-migrate -p trove-mcp -p trove-server
+
+      - name: Build production TroveNative.app (with bundled trove CLI, NSServices, CoreSpotlight & .dSYM)
+        env:
+          RELEASE_MODE: ${{ steps.mode.outputs.release_mode }}
+          TROVE_APPCAST_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast.json
+          TROVE_UPDATE_PUBKEY: ${{ secrets.TROVE_UPDATE_PUBKEY }}
+          TROVE_REQUIRE_BUNDLED_CLI: '1'
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_MODE" = "release" ]; then
+            ./tools/build_native_mac_app.sh --skip-rust --skip-sign
+          else
+            ./tools/build_native_mac_app.sh --skip-rust
+          fi
+
+      - name: Enforce SSoT, 0 verify symbols, pure Apple frameworks & bundled CLI hygiene
+        run: python3 -X utf8 tools/check_ssot.py --strict --require-app
+
+      - name: Archive TroveNative.app.dSYM (.dSYM.tar.zst + SHA-256)
+        env:
+          VERSION: ${{ steps.mode.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          if ! command -v zstd >/dev/null 2>&1; then
+            brew install zstd
+          fi
+          DSYM_SRC="dist/TroveNative.app.dSYM"
+          if [ ! -d "$DSYM_SRC" ]; then
+            echo "Error: Missing expected symbol bundle at $DSYM_SRC" >&2
+            exit 1
+          fi
+          DSYM_OUT="dist/release/Trove-${VERSION}-arm64.dSYM.tar.zst"
+          tar -C dist -cf - TroveNative.app.dSYM | zstd -T0 -19 -f -o "$DSYM_OUT"
+          DSYM_SHA="$(shasum -a 256 "$DSYM_OUT" | awk '{print $1}' | tr 'A-F' 'a-f')"
+          printf '%s  %s\n' "$DSYM_SHA" "$(basename "$DSYM_OUT")" > "${DSYM_OUT}.sha256"
+          echo "Archived dSYM: $DSYM_OUT ($DSYM_SHA)"
+
+      - name: Import Apple Developer ID certificate & optional release signing materials
+        if: steps.mode.outputs.release_mode == 'release'
+        env:
+          CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          PROVISION_B64: ${{ secrets.TROVE_PROVISIONING_PROFILE_B64 }}
+          APPCAST_KEY_PEM: ${{ secrets.TROVE_APPCAST_SIGN_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          SEC_DIR="${RUNNER_TEMP}/trove-signing"
+          mkdir -p "$SEC_DIR"
+          chmod 700 "$SEC_DIR"
+
+          KEYCHAIN_PATH="${SEC_DIR}/trove-release.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -base64 32)"
+          CERT_FILE="${SEC_DIR}/developer_id.p12"
+
+          printf '%s' "$CERT_P12_B64" | base64 --decode > "$CERT_FILE"
+          chmod 600 "$CERT_FILE"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_FILE" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_FILE"
+
+          {
+            echo "TROVE_CI_KEYCHAIN=${KEYCHAIN_PATH}"
+            echo "TROVE_CI_SEC_DIR=${SEC_DIR}"
+          } >> "$GITHUB_ENV"
+
+          if [ -n "${PROVISION_B64:-}" ]; then
+            PROF_FILE="${SEC_DIR}/trove.provisionprofile"
+            printf '%s' "$PROVISION_B64" | base64 --decode > "$PROF_FILE"
+            chmod 600 "$PROF_FILE"
+            echo "TROVE_PROVISIONING_PROFILE=${PROF_FILE}" >> "$GITHUB_ENV"
+          fi
+
+          if [ -n "${APPCAST_KEY_PEM:-}" ]; then
+            KEY_FILE="${SEC_DIR}/appcast_sign_key.pem"
+            if printf '%s' "$APPCAST_KEY_PEM" | grep -q "BEGIN .*PRIVATE KEY"; then
+              printf '%s\n' "$APPCAST_KEY_PEM" > "$KEY_FILE"
+            else
+              printf '%s' "$APPCAST_KEY_PEM" | base64 --decode > "$KEY_FILE"
+            fi
+            chmod 600 "$KEY_FILE"
+            echo "TROVE_APPCAST_SIGN_KEY=${KEY_FILE}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Sign, Notarize, Package DMG, Sign Appcast v2 & Stamp Homebrew Cask
+        if: steps.mode.outputs.release_mode == 'release'
+        env:
+          VERSION: ${{ steps.mode.outputs.version }}
+          TROVE_CODESIGN_IDENTITY: ${{ secrets.TROVE_CODESIGN_IDENTITY }}
+          TROVE_APPLE_ID: ${{ secrets.APPLE_ID }}
+          TROVE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TROVE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          TROVE_RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases
+        run: |
+          set -euo pipefail
+          ./tools/release_mac_dmg.sh \
+            --skip-build \
+            --dmg-style headless \
+            --version "$VERSION" \
+            --release-base-url "$TROVE_RELEASE_BASE_URL" \
+            --out dist/release
+
+      - name: Run Safe Dry-Run Release Pipeline Validation (missing secrets or dry_run=true)
+        if: steps.mode.outputs.release_mode != 'release'
+        env:
+          VERSION: ${{ steps.mode.outputs.version }}
+          TROVE_RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases
+        run: |
+          set -euo pipefail
+          ./tools/release_mac_dmg.sh \
+            --dry-run \
+            --skip-build \
+            --dmg-style headless \
+            --version "$VERSION" \
+            --release-base-url "$TROVE_RELEASE_BASE_URL" \
+            --out dist/release
+
+      - name: Validate generated appcast.json v2, SHA-256 & Homebrew Cask syntax
+        id: verify_arm64
+        env:
+          RELEASE_MODE: ${{ steps.mode.outputs.release_mode }}
+          VERSION: ${{ steps.mode.outputs.version }}
+        run: |
+          set -euo pipefail
+          ruby -c dist/release/trove.rb
+          grep -Fq 'binary "#{appdir}/Trove.app/Contents/MacOS/trove"' dist/release/trove.rb
+          DMG_SHA="$(python3 -X utf8 - dist/release/appcast.json "$VERSION" <<'PY'
+          import json, pathlib, sys
+          doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert doc["schemaVersion"] == 2, f"unexpected schemaVersion: {doc.get('schemaVersion')}"
+          assert doc["latest"]["version"] == sys.argv[2], f"version mismatch: {doc['latest'].get('version')}"
+          assert doc["latest"]["arch"] == "arm64", f"unexpected arch: {doc['latest'].get('arch')}"
+          assert len(doc["latest"]["sha256"]) == 64
+          print(doc["latest"]["sha256"])
+          PY
+          )"
+          echo "dmg_sha256=${DMG_SHA}" >> "$GITHUB_OUTPUT"
+          echo "appcast.json v2 verified: version=${VERSION} arch=arm64 sha256=${DMG_SHA}"
+          if [ "$RELEASE_MODE" = "release" ]; then
+            (cd dist/release && shasum -a 256 -c "Trove-${VERSION}-arm64.dmg.sha256")
+          fi
+          (cd dist/release && shasum -a 256 -c "Trove-${VERSION}-arm64.dSYM.tar.zst.sha256")
+
+      - name: Cleanup ephemeral signing keychain & secret files
+        if: always()
+        run: |
+          if [ -n "${TROVE_CI_KEYCHAIN:-}" ] && [ -f "$TROVE_CI_KEYCHAIN" ]; then
+            security delete-keychain "$TROVE_CI_KEYCHAIN" 2>/dev/null || true
+          fi
+          if [ -n "${TROVE_CI_SEC_DIR:-}" ] && [ -d "$TROVE_CI_SEC_DIR" ]; then
+            rm -rf "$TROVE_CI_SEC_DIR"
+          fi
+
+      - name: Upload arm64 release artifacts (DMG / dSYM / Appcast v2)
+        uses: actions/upload-artifact@v4
+        with:
+          name: trove-release-${{ steps.mode.outputs.version }}-arm64-${{ steps.mode.outputs.release_mode }}
+          path: dist/release/
+          if-no-files-found: error
+
+  release-macos-x86_64:
+    name: Build, Sign, Notarize & Package (macOS 13+ x86_64 Legacy Intel)
+    needs: preflight
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      x86_64_sha256: ${{ steps.verify_x86_64.outputs.dmg_sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Rosetta 2 is available
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
+
+      - name: Resolve release tag, version, and credential mode
+        id: mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          HAS_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' }}
+          HAS_CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD != '' }}
+          HAS_IDENTITY: ${{ secrets.TROVE_CODESIGN_IDENTITY != '' }}
+          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
+          HAS_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
+          HAS_APP_PASS: ${{ secrets.APPLE_APP_PASSWORD != '' }}
+          HAS_APPCAST_KEY: ${{ secrets.TROVE_APPCAST_SIGN_KEY_PEM != '' }}
+          HAS_ICLOUD_PROFILE: ${{ secrets.TROVE_PROVISIONING_PROFILE_B64 != '' }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk '
+            /^\[workspace\.package\][[:space:]]*$/ { in_ws=1; next }
+            /^\[/ { in_ws=0 }
+            in_ws && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"/ {
+              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' trove-rs/Cargo.toml)"
+
+          if [ -n "${INPUT_RELEASE_TAG:-}" ]; then
+            TAG="$INPUT_RELEASE_TAG"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v${CARGO_VER}"
+          fi
+          VERSION="${TAG#v}"
+
+          MODE="release"
+          REASON=""
+          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+            MODE="dry-run"
+            REASON="workflow_dispatch requested dry_run=true"
+          elif [ "$HAS_CERT_P12" != "true" ] || [ "$HAS_CERT_PASS" != "true" ] || [ "$HAS_IDENTITY" != "true" ] || [ "$HAS_APPLE_ID" != "true" ] || [ "$HAS_TEAM_ID" != "true" ] || [ "$HAS_APP_PASS" != "true" ]; then
+            MODE="dry-run"
+            REASON="Missing one or more required Apple Developer ID / notarization GitHub Secrets; safely downgraded to dry-run validation"
+          fi
+
+          if [ "$MODE" = "release" ] && [ "$VERSION" != "$CARGO_VER" ]; then
+            echo "Error: Release tag version (${VERSION}) does not match trove-rs/Cargo.toml (${CARGO_VER}). Run tools/sync_version.py before tagging." >&2
+            exit 1
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "cargo_version=${CARGO_VER}"
+            echo "release_mode=${MODE}"
+            echo "mode_reason=${REASON}"
+            echo "has_appcast_key=${HAS_APPCAST_KEY}"
+            echo "has_icloud_profile=${HAS_ICLOUD_PROFILE}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release (x86_64) tag=${TAG} version=${VERSION} mode=${MODE}"
+
+      - name: Setup Rust stable toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry & x86_64 release build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            trove-rs/target/
+          key: ${{ runner.os }}-release-x86_64-cargo-${{ hashFiles('trove-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-x86_64-cargo-
+
+      - name: Run Rust x86_64 tests & build release binaries (trove-ffi, trove CLI)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          LIBSQLITE3_SYS_USE_PKG_CONFIG: '0'
+          RUSTFLAGS: '-C target-feature=+sse4.2,+popcnt'
+        run: |
+          set -euo pipefail
+          cd trove-rs
+          cargo test --workspace --target x86_64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin -p trove-ffi
+          cargo build --release --target x86_64-apple-darwin -p trove-migrate --bin trove
+
+      - name: Build production legacy Intel TroveNative.app (x86_64 macOS 13.0 + .dSYM)
+        env:
+          RELEASE_MODE: ${{ steps.mode.outputs.release_mode }}
+          TROVE_APPCAST_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast-x86_64.json
+          TROVE_UPDATE_PUBKEY: ${{ secrets.TROVE_UPDATE_PUBKEY }}
+          TROVE_REQUIRE_BUNDLED_CLI: '1'
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_MODE" = "release" ]; then
+            ./tools/build_native_mac_app.sh --legacy-intel --skip-rust --skip-sign
+          else
+            ./tools/build_native_mac_app.sh --legacy-intel --skip-rust
+          fi
+
+      - name: Enforce SSoT, 0 verify symbols, pure Apple frameworks & bundled CLI hygiene (x86_64)
+        run: python3 -X utf8 tools/check_ssot.py --strict --require-app --app dist/x86_64/TroveNative.app
+
+      - name: Archive x86_64 TroveNative.app.dSYM (.dSYM.tar.zst + SHA-256)
+        env:
+          VERSION: ${{ steps.mode.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release-x86_64
+          if ! command -v zstd >/dev/null 2>&1; then
+            brew install zstd
+          fi
+          DSYM_SRC="dist/x86_64/TroveNative.app.dSYM"
+          if [ ! -d "$DSYM_SRC" ]; then
+            echo "Error: Missing expected symbol bundle at $DSYM_SRC" >&2
+            exit 1
+          fi
+          DSYM_OUT="dist/release-x86_64/Trove-${VERSION}-x86_64.dSYM.tar.zst"
+          tar -C dist/x86_64 -cf - TroveNative.app.dSYM | zstd -T0 -19 -f -o "$DSYM_OUT"
+          DSYM_SHA="$(shasum -a 256 "$DSYM_OUT" | awk '{print $1}' | tr 'A-F' 'a-f')"
+          printf '%s  %s\n' "$DSYM_SHA" "$(basename "$DSYM_OUT")" > "${DSYM_OUT}.sha256"
+          echo "Archived x86_64 dSYM: $DSYM_OUT ($DSYM_SHA)"
+
+      - name: Import Apple Developer ID certificate & optional release signing materials
+        if: steps.mode.outputs.release_mode == 'release'
+        env:
+          CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          PROVISION_B64: ${{ secrets.TROVE_PROVISIONING_PROFILE_B64 }}
+          APPCAST_KEY_PEM: ${{ secrets.TROVE_APPCAST_SIGN_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          SEC_DIR="${RUNNER_TEMP}/trove-signing-x86_64"
+          mkdir -p "$SEC_DIR"
+          chmod 700 "$SEC_DIR"
+
+          KEYCHAIN_PATH="${SEC_DIR}/trove-release.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -base64 32)"
+          CERT_FILE="${SEC_DIR}/developer_id.p12"
+
+          printf '%s' "$CERT_P12_B64" | base64 --decode > "$CERT_FILE"
+          chmod 600 "$CERT_FILE"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_FILE" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_FILE"
+
+          {
+            echo "TROVE_CI_KEYCHAIN=${KEYCHAIN_PATH}"
+            echo "TROVE_CI_SEC_DIR=${SEC_DIR}"
+          } >> "$GITHUB_ENV"
+
+          if [ -n "${PROVISION_B64:-}" ]; then
+            PROF_FILE="${SEC_DIR}/trove.provisionprofile"
+            printf '%s' "$PROVISION_B64" | base64 --decode > "$PROF_FILE"
+            chmod 600 "$PROF_FILE"
+            echo "TROVE_PROVISIONING_PROFILE=${PROF_FILE}" >> "$GITHUB_ENV"
+          fi
+
+          if [ -n "${APPCAST_KEY_PEM:-}" ]; then
+            KEY_FILE="${SEC_DIR}/appcast_sign_key.pem"
+            if printf '%s' "$APPCAST_KEY_PEM" | grep -q "BEGIN .*PRIVATE KEY"; then
+              printf '%s\n' "$APPCAST_KEY_PEM" > "$KEY_FILE"
+            else
+              printf '%s' "$APPCAST_KEY_PEM" | base64 --decode > "$KEY_FILE"
+            fi
+            chmod 600 "$KEY_FILE"
+            echo "TROVE_APPCAST_SIGN_KEY=${KEY_FILE}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Sign, Notarize, Package x86_64 DMG & Sign appcast-x86_64.json v2
+        if: steps.mode.outputs.release_mode == 'release'
+        env:
+          VERSION: ${{ steps.mode.outputs.version }}
+          TROVE_CODESIGN_IDENTITY: ${{ secrets.TROVE_CODESIGN_IDENTITY }}
+          TROVE_APPLE_ID: ${{ secrets.APPLE_ID }}
+          TROVE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TROVE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          TROVE_RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases
+          TROVE_APPCAST_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast-x86_64.json
+        run: |
+          set -euo pipefail
+          ./tools/release_mac_dmg.sh \
+            --skip-build \
+            --app dist/x86_64/TroveNative.app \
+            --dmg-style headless \
+            --version "$VERSION" \
+            --release-base-url "$TROVE_RELEASE_BASE_URL" \
+            --appcast-url "$TROVE_APPCAST_URL" \
+            --out dist/release-x86_64
+
+      - name: Run Safe Dry-Run x86_64 Release Pipeline Validation (missing secrets or dry_run=true)
+        if: steps.mode.outputs.release_mode != 'release'
+        env:
+          VERSION: ${{ steps.mode.outputs.version }}
+          TROVE_RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases
+          TROVE_APPCAST_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast-x86_64.json
+        run: |
+          set -euo pipefail
+          ./tools/release_mac_dmg.sh \
+            --dry-run \
+            --skip-build \
+            --app dist/x86_64/TroveNative.app \
+            --dmg-style headless \
+            --version "$VERSION" \
+            --release-base-url "$TROVE_RELEASE_BASE_URL" \
+            --appcast-url "$TROVE_APPCAST_URL" \
+            --out dist/release-x86_64
+
+      - name: Validate generated appcast-x86_64.json v2, SHA-256 & Homebrew Cask syntax
+        id: verify_x86_64
+        env:
+          RELEASE_MODE: ${{ steps.mode.outputs.release_mode }}
+          VERSION: ${{ steps.mode.outputs.version }}
+        run: |
+          set -euo pipefail
+          ruby -c dist/release-x86_64/trove.rb
+          grep -Fq 'binary "#{appdir}/Trove.app/Contents/MacOS/trove"' dist/release-x86_64/trove.rb
+          DMG_SHA="$(python3 -X utf8 - dist/release-x86_64/appcast-x86_64.json "$VERSION" <<'PY'
+          import json, pathlib, sys
+          doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert doc["schemaVersion"] == 2, f"unexpected schemaVersion: {doc.get('schemaVersion')}"
+          assert doc["latest"]["version"] == sys.argv[2], f"version mismatch: {doc['latest'].get('version')}"
+          assert doc["latest"]["arch"] == "x86_64", f"unexpected arch: {doc['latest'].get('arch')}"
+          assert doc["latest"]["minimumSystemVersion"] == "13.0", f"unexpected minOS: {doc['latest'].get('minimumSystemVersion')}"
+          assert len(doc["latest"]["sha256"]) == 64
+          print(doc["latest"]["sha256"])
+          PY
+          )"
+          echo "dmg_sha256=${DMG_SHA}" >> "$GITHUB_OUTPUT"
+          echo "appcast-x86_64.json v2 verified: version=${VERSION} arch=x86_64 minOS=13.0 sha256=${DMG_SHA}"
+          if [ "$RELEASE_MODE" = "release" ]; then
+            (cd dist/release-x86_64 && shasum -a 256 -c "Trove-${VERSION}-x86_64.dmg.sha256")
+          fi
+          (cd dist/release-x86_64 && shasum -a 256 -c "Trove-${VERSION}-x86_64.dSYM.tar.zst.sha256")
+
+      - name: Cleanup ephemeral signing keychain & secret files
+        if: always()
+        run: |
+          if [ -n "${TROVE_CI_KEYCHAIN:-}" ] && [ -f "$TROVE_CI_KEYCHAIN" ]; then
+            security delete-keychain "$TROVE_CI_KEYCHAIN" 2>/dev/null || true
+          fi
+          if [ -n "${TROVE_CI_SEC_DIR:-}" ] && [ -d "$TROVE_CI_SEC_DIR" ]; then
+            rm -rf "$TROVE_CI_SEC_DIR"
+          fi
+
+      - name: Upload x86_64 release artifacts (DMG / dSYM / Appcast v2)
+        uses: actions/upload-artifact@v4
+        with:
+          name: trove-release-${{ steps.mode.outputs.version }}-x86_64-${{ steps.mode.outputs.release_mode }}
+          path: dist/release-x86_64/
+          if-no-files-found: error
+
+  publish-release:
+    name: Assemble Dual-Arch Cask, Publish GitHub Release & Sync Tap
+    needs: [release-macos-arm64, release-macos-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download arm64 release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: trove-release-${{ needs.release-macos-arm64.outputs.version }}-arm64-${{ needs.release-macos-arm64.outputs.release_mode }}
+          path: dist/release-combined
+
+      - name: Download x86_64 release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: trove-release-${{ needs.release-macos-arm64.outputs.version }}-x86_64-${{ needs.release-macos-arm64.outputs.release_mode }}
+          path: dist/release-combined
+
+      - name: Stamp dual-arch Homebrew Cask (arm64 + x86_64 SHA-256)
+        env:
+          VERSION: ${{ needs.release-macos-arm64.outputs.version }}
+          ARM64_SHA256: ${{ needs.release-macos-arm64.outputs.arm64_sha256 }}
+          X86_64_SHA256: ${{ needs.release-macos-x86_64.outputs.x86_64_sha256 }}
+          TROVE_RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases
+        run: |
+          set -euo pipefail
+          ./tools/release_mac_dmg.sh \
+            --stamp-cask-only \
+            --version "$VERSION" \
+            --release-base-url "$TROVE_RELEASE_BASE_URL" \
+            --arm64-sha256 "$ARM64_SHA256" \
+            --x86_64-sha256 "$X86_64_SHA256" \
+            --out dist/release-combined
+          grep -Fq "$ARM64_SHA256" dist/release-combined/trove.rb
+          grep -Fq "$X86_64_SHA256" dist/release-combined/trove.rb
+          ! grep -Fq "REPLACE_WITH_" dist/release-combined/trove.rb
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/release-combined/trove.rb
+          fi
+
+      - name: Upload combined dual-arch Homebrew Cask artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trove-release-${{ needs.release-macos-arm64.outputs.version }}-cask-${{ needs.release-macos-arm64.outputs.release_mode }}
+          path: dist/release-combined/trove.rb
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.release-macos-arm64.outputs.release_mode == 'release' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-macos-arm64.outputs.tag }}
+          VERSION: ${{ needs.release-macos-arm64.outputs.version }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=""
+          case "$TAG" in
+            *-alpha*|*-beta*|*-rc*) EXTRA_FLAGS="--prerelease" ;;
+          esac
+          if [ "${IS_PRERELEASE:-false}" = "true" ]; then
+            EXTRA_FLAGS="--prerelease"
+          fi
+
+          ASSETS=(
+            "dist/release-combined/Trove-${VERSION}-arm64.dmg"
+            "dist/release-combined/Trove-${VERSION}-arm64.dmg.sha256"
+            "dist/release-combined/Trove-${VERSION}-arm64.dSYM.tar.zst"
+            "dist/release-combined/Trove-${VERSION}-arm64.dSYM.tar.zst.sha256"
+            "dist/release-combined/appcast.json"
+            "dist/release-combined/Trove-${VERSION}-x86_64.dmg"
+            "dist/release-combined/Trove-${VERSION}-x86_64.dmg.sha256"
+            "dist/release-combined/Trove-${VERSION}-x86_64.dSYM.tar.zst"
+            "dist/release-combined/Trove-${VERSION}-x86_64.dSYM.tar.zst.sha256"
+            "dist/release-combined/appcast-x86_64.json"
+            "dist/release-combined/trove.rb"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            # shellcheck disable=SC2086
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "Trove ${TAG}" \
+              --generate-notes \
+              $EXTRA_FLAGS
+          fi
+
+      - name: Sync stamped dual-arch Homebrew Cask to tap repository (optional)
+        if: needs.release-macos-arm64.outputs.release_mode == 'release' && startsWith(github.ref, 'refs/tags/v') && vars.HOMEBREW_TAP_REPO != '' && secrets.HOMEBREW_TAP_TOKEN != ''
+        env:
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ needs.release-macos-arm64.outputs.tag }}
+          VERSION: ${{ needs.release-macos-arm64.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAP_DIR="${RUNNER_TEMP}/homebrew-tap"
+          rm -rf "$TAP_DIR"
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" "$TAP_DIR"
+          mkdir -p "${TAP_DIR}/Casks"
+          cp dist/release-combined/trove.rb "${TAP_DIR}/Casks/trove.rb"
+          cd "$TAP_DIR"
+          if ! git diff --quiet -- Casks/trove.rb || [ -n "$(git status --porcelain -- Casks/trove.rb)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Casks/trove.rb
+            git commit -m "trove ${VERSION} (${TAG})"
+            git push origin HEAD
+          fi
+          rm -rf "$TAP_DIR"
+
+      - name: Write release workflow summary
+        if: always()
+        env:
+          TAG: ${{ needs.release-macos-arm64.outputs.tag }}
+          VERSION: ${{ needs.release-macos-arm64.outputs.version }}
+          RELEASE_MODE: ${{ needs.release-macos-arm64.outputs.release_mode }}
+          MODE_REASON: ${{ needs.release-macos-arm64.outputs.mode_reason }}
+        run: |
+          {
+            echo "## Trove Release Summary (${TAG})"
+            echo "- **Version**: \`${VERSION}\`"
+            echo "- **Mode**: \`${RELEASE_MODE}\`"
+            echo "- **Targets**: \`arm64\` (macOS 15.0+, \`appcast.json\`) & \`x86_64\` (macOS 13.0+ legacy Intel, \`appcast-x86_64.json\`)"
+            if [ -n "${MODE_REASON:-}" ]; then
+              echo "- **Note**: ${MODE_REASON}"
+            fi
+            echo "- **Artifacts**:"
+            for f in dist/release-combined/*; do
+              [ -f "$f" ] || continue
+              echo "  - \`$(basename "$f")\` ($(du -sh "$f" | awk '{print $1}'))"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

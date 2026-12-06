@@ -7,7 +7,6 @@
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -38,10 +37,10 @@ use crate::{
     move_path_no_overwrite_exdev, now_ms, path_is_inside, stat_dev_ino_mtime_ns, Store,
     StoreError, StoreMode, StoreResult,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use trove_types::{
     classify_ext_v3, classify_virtual_payload_kind, norm_ext, trait_bits, AssetRepresentation,
-    CompoundKind,
+    AssetSubtype, CompoundKind,
 };
 
 /// Outcome of any ACID batch mutation in `trove-store`.
@@ -3631,11 +3630,14 @@ impl Store {
     /// - `ocr.merge` / `ocr.merge_empty` / `ocr.clear`
     /// - `doc.import_v7` (bulk import of a `V7LibraryMetadataDoc` JSON document)
     /// - `library.set_sync_safe_mode` / `library.set_xmp_mode` / `library.ensure_fts_index`
-    pub fn workflow_mutate_json(
+    /// Execute a structured v7/v0.9.5 workflow JSON mutation directly against SQLite,
+    /// returning both `MutationReport` and optional op-specific extra result JSON
+    /// (e.g. `{"upserted": Int}`, `{"written": Int}`, `{"created": Int, "skipped": Int}`).
+    pub fn workflow_mutate_with_result_json(
         &mut self,
         op: &str,
         payload_json: &str,
-    ) -> StoreResult<MutationReport> {
+    ) -> StoreResult<(MutationReport, Option<Value>)> {
         self.ensure_not_conflicted()?;
         let op_norm = op.trim().to_ascii_lowercase();
         let payload: Value = if payload_json.trim().is_empty() {
@@ -3652,6 +3654,7 @@ impl Store {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let mut extra_result: Option<Value> = None;
         let res: StoreResult<MutationReport> = match op_norm.as_str() {
             // --- Triage (writes undo_log!) ---
             "triage.set" | "set_triage" => {
@@ -3710,14 +3713,14 @@ impl Store {
                     }
                 }
                 if patches.is_empty() {
-                    return Ok(MutationReport {
+                    return Ok((MutationReport {
                         seq: 0,
                         op: "triage.set".into(),
                         label: custom_label.unwrap_or("设置审片标记").into(),
                         touched_asset_ids: Vec::new(),
                         touched_folder_ids: Vec::new(),
                         history: self.history_state()?,
-                    });
+                    }, None));
                 }
                 let lbl = custom_label.unwrap_or("设置审片标记");
                 let mut rep = self.update_assets_batch(&patches, lbl)?;
@@ -4983,12 +4986,29 @@ impl Store {
             }
             "asset_quality.upsert" | "quality.upsert" => {
                 let now = now_ms();
-                let aid = require_str(obj, &["assetId", "itemId", "id"])?;
-                let aesthetic = obj.get("aestheticScore").and_then(|v| v.as_f64());
-                let is_util = obj.get("isUtility").and_then(|v| v.as_bool()).unwrap_or(false);
-                let blur = obj.get("blurScore").and_then(|v| v.as_f64());
-                let eyes_closed = obj.get("eyesClosed").and_then(|v| v.as_bool()).unwrap_or(false);
-                let sharp = obj.get("sharpScore").and_then(|v| v.as_f64());
+                let aid = require_str(obj, &["assetId", "asset_id", "itemId", "id"])?;
+                let aesthetic = obj
+                    .get("aestheticScore")
+                    .or_else(|| obj.get("aesthetic_score"))
+                    .and_then(|v| v.as_f64());
+                let is_util = obj
+                    .get("isUtility")
+                    .or_else(|| obj.get("is_utility"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let blur = obj
+                    .get("blurScore")
+                    .or_else(|| obj.get("blur_score"))
+                    .and_then(|v| v.as_f64());
+                let eyes_closed = obj
+                    .get("eyesClosed")
+                    .or_else(|| obj.get("eyes_closed"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let sharp = obj
+                    .get("sharpScore")
+                    .or_else(|| obj.get("sharp_score"))
+                    .and_then(|v| v.as_f64());
                 self.conn.prepare_cached(
                     "INSERT INTO asset_quality (asset_id, aesthetic_score, is_utility, blur_score, eyes_closed, sharp_score, updated_at_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -5000,6 +5020,7 @@ impl Store {
                         sharp_score = excluded.sharp_score,
                         updated_at_ms = excluded.updated_at_ms",
                 )?.execute(params![aid, aesthetic, if is_util { 1i64 } else { 0 }, blur, if eyes_closed { 1i64 } else { 0 }, sharp, now])?;
+                self.note_local_write_committed(now);
                 self.no_undo_report(
                     "asset_quality.upsert",
                     custom_label.unwrap_or("写入美学质量评分"),
@@ -5007,33 +5028,40 @@ impl Store {
                     Vec::new(),
                 )
             }
+            "asset_quality.batch_upsert" | "quality.batch_upsert" => {
+                let items = obj
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        StoreError::InvalidArgument(
+                            "asset_quality.batch_upsert requires `items` array".into(),
+                        )
+                    })?;
+                let (upserted, report) =
+                    self.batch_upsert_asset_quality_from_json(items, custom_label)?;
+                extra_result = Some(json!({ "upserted": upserted }));
+                Ok(report)
+            }
             "asset_ai_enrichment.upsert" | "ai_enrichment.upsert" => {
-                let now = now_ms();
-                let aid = require_str(obj, &["assetId", "itemId", "id"])?;
-                let caption = obj.get("caption").and_then(|v| v.as_str()).unwrap_or("");
-                let style = obj.get("style").and_then(|v| v.as_str()).unwrap_or("");
-                let lighting = obj.get("lighting").and_then(|v| v.as_str()).unwrap_or("");
-                let mood = obj.get("mood").and_then(|v| v.as_str()).unwrap_or("");
-                let shadow_tags_json = obj.get("shadowTags").and_then(|v| serde_json::to_string(v).ok());
-                let model_id = obj.get("modelId").and_then(|v| v.as_str());
-                self.conn.prepare_cached(
-                    "INSERT INTO asset_ai_enrichment (asset_id, caption, style, lighting, mood, shadow_tags_json, model_id, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(asset_id) DO UPDATE SET
-                        caption = excluded.caption,
-                        style = excluded.style,
-                        lighting = excluded.lighting,
-                        mood = excluded.mood,
-                        shadow_tags_json = excluded.shadow_tags_json,
-                        model_id = excluded.model_id,
-                        updated_at_ms = excluded.updated_at_ms",
-                )?.execute(params![aid, caption, style, lighting, mood, shadow_tags_json, model_id, now])?;
-                self.no_undo_report(
-                    "asset_ai_enrichment.upsert",
-                    custom_label.unwrap_or("写入多模态理解元数据"),
-                    vec![aid],
-                    Vec::new(),
-                )
+                let single = Value::Object(obj.clone());
+                let (_, mut report) =
+                    self.batch_upsert_asset_ai_enrichment_from_json(&[single], custom_label)?;
+                report.op = "asset_ai_enrichment.upsert".into();
+                Ok(report)
+            }
+            "asset_ai_enrichment.batch_upsert" | "ai_enrichment.batch_upsert" => {
+                let items = obj
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        StoreError::InvalidArgument(
+                            "asset_ai_enrichment.batch_upsert requires `items` array".into(),
+                        )
+                    })?;
+                let (upserted, report) =
+                    self.batch_upsert_asset_ai_enrichment_from_json(items, custom_label)?;
+                extra_result = Some(json!({ "upserted": upserted }));
+                Ok(report)
             }
             "video_keyframes.replace" => {
                 let aid = require_str(obj, &["assetId", "itemId", "id"])?;
@@ -5194,35 +5222,97 @@ impl Store {
                 row.updated_at_ms = now;
                 self.upsert_asset_domain_meta(&row, custom_label.unwrap_or("更新域元数据"))
             }
-            "text_chunks.replace" => {
-                let aid = require_str(obj, &["assetId", "itemId", "id"])?;
+            "asset_text.replace" | "text_chunks.replace" => {
+                let aid = require_str(obj, &["assetId", "asset_id", "itemId", "id"])?;
                 let source_kind = require_str(obj, &["sourceKind", "source_kind"])?;
+                validate_text_source_kind(&source_kind)?;
+                let default_lang = obj
+                    .get("lang")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let now = now_ms();
                 let mut chunks = Vec::new();
                 if let Some(arr) = obj.get("chunks").and_then(|v| v.as_array()) {
                     for (idx, item) in arr.iter().enumerate() {
-                        let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let text = item
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let chunk_lang = item
+                            .get("lang")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| default_lang.clone());
                         chunks.push(AssetTextChunkRow {
                             asset_id: aid.clone(),
                             source_kind: source_kind.clone(),
-                            chunk_index: item.get("chunkIndex").and_then(|v| v.as_i64()).unwrap_or(idx as i64),
-                            ts_start_sec: item.get("tsStartSec").and_then(|v| v.as_f64()),
-                            ts_end_sec: item.get("tsEndSec").and_then(|v| v.as_f64()),
-                            lang: item.get("lang").and_then(|v| v.as_str()).map(str::to_string),
+                            chunk_index: item
+                                .get("chunkIndex")
+                                .or_else(|| item.get("chunk_index"))
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(idx as i64),
+                            ts_start_sec: item
+                                .get("tsStartSec")
+                                .or_else(|| item.get("ts_start_sec"))
+                                .and_then(|v| v.as_f64()),
+                            ts_end_sec: item
+                                .get("tsEndSec")
+                                .or_else(|| item.get("ts_end_sec"))
+                                .and_then(|v| v.as_f64()),
+                            lang: chunk_lang,
                             text,
                             updated_at_ms: now,
                         });
                     }
                 }
+                let written = chunks.len();
                 self.replace_asset_text_chunks(&aid, &source_kind, &chunks)?;
+                extra_result = Some(json!({ "written": written }));
                 Ok(MutationReport {
                     seq: 0,
-                    op: "text_chunks.replace".into(),
+                    op: if op_norm == "asset_text.replace" {
+                        "asset_text.replace".into()
+                    } else {
+                        "text_chunks.replace".into()
+                    },
                     label: custom_label.unwrap_or("保存文本分块").into(),
                     touched_asset_ids: vec![aid],
                     touched_folder_ids: Vec::new(),
                     history: self.history_state()?,
                 })
+            }
+            "aigc_links.reconcile" | "aigc.reconcile_links" => {
+                let asset_ids_opt: Option<Vec<String>> = obj
+                    .get("assetIds")
+                    .or_else(|| obj.get("asset_ids"))
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    });
+                let dry_run = obj
+                    .get("dryRun")
+                    .or_else(|| obj.get("dry_run"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let (rep, report) = self.reconcile_aigc_links(
+                    asset_ids_opt.as_deref(),
+                    dry_run,
+                    custom_label,
+                )?;
+                extra_result = Some(json!({
+                    "created": rep.created,
+                    "skipped": rep.skipped,
+                }));
+                Ok(report)
             }
             "font.set_activated" | "font.activate" | "font.deactivate" => {
                 let now = now_ms();
@@ -5402,7 +5492,679 @@ impl Store {
         if res.is_ok() {
             self.record_last_writer_best_effort(now_ms());
         }
-        res
+        res.map(|rep| (rep, extra_result))
+    }
+
+    /// Execute a structured v7/v0.9.5 workflow JSON mutation directly against SQLite.
+    /// Backward-compatible wrapper over `workflow_mutate_with_result_json`.
+    pub fn workflow_mutate_json(
+        &mut self,
+        op: &str,
+        payload_json: &str,
+    ) -> StoreResult<MutationReport> {
+        self.workflow_mutate_with_result_json(op, payload_json)
+            .map(|(rep, _)| rep)
+    }
+
+    /// Batch upsert Vision quality scores (`asset_quality`) in a single transaction without `undo_log`.
+    /// Omitted keys preserve existing DB column values; unknown `assetId`s are skipped cleanly.
+    pub fn batch_upsert_asset_quality_from_json(
+        &mut self,
+        items: &[Value],
+        custom_label: Option<&str>,
+    ) -> StoreResult<(usize, MutationReport)> {
+        self.ensure_not_conflicted()?;
+        let now = now_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut upserted = 0usize;
+        let mut touched: Vec<String> = Vec::new();
+        let mut seen_touched: HashSet<String> = HashSet::new();
+        {
+            let mut exists_stmt = tx.prepare_cached("SELECT 1 FROM assets WHERE id = ?1")?;
+            let mut prev_stmt = tx.prepare_cached(
+                "SELECT aesthetic_score, is_utility, blur_score, eyes_closed, sharp_score \
+                 FROM asset_quality WHERE asset_id = ?1",
+            )?;
+            let mut upsert_stmt = tx.prepare_cached(
+                "INSERT INTO asset_quality (asset_id, aesthetic_score, is_utility, blur_score, eyes_closed, sharp_score, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(asset_id) DO UPDATE SET
+                    aesthetic_score = excluded.aesthetic_score,
+                    is_utility = excluded.is_utility,
+                    blur_score = excluded.blur_score,
+                    eyes_closed = excluded.eyes_closed,
+                    sharp_score = excluded.sharp_score,
+                    updated_at_ms = excluded.updated_at_ms",
+            )?;
+
+            for item in items {
+                let Some(io) = item.as_object() else {
+                    continue;
+                };
+                let Some(aid) = ["assetId", "asset_id", "itemId", "id"]
+                    .iter()
+                    .find_map(|k| io.get(*k).and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let exists: bool = exists_stmt
+                    .query_row(params![aid], |_| Ok(true))
+                    .optional()?
+                    .unwrap_or(false);
+                if !exists {
+                    continue;
+                }
+                let (mut aesthetic, mut is_util, mut blur, mut eyes_closed, mut sharp): (
+                    Option<f64>,
+                    bool,
+                    Option<f64>,
+                    bool,
+                    Option<f64>,
+                ) = prev_stmt
+                    .query_row(params![aid], |r| {
+                        Ok((
+                            r.get::<_, Option<f64>>(0)?,
+                            r.get::<_, i64>(1)? != 0,
+                            r.get::<_, Option<f64>>(2)?,
+                            r.get::<_, i64>(3)? != 0,
+                            r.get::<_, Option<f64>>(4)?,
+                        ))
+                    })
+                    .optional()?
+                    .unwrap_or((None, false, None, false, None));
+
+                if let Some(v) = io.get("aestheticScore").or_else(|| io.get("aesthetic_score")) {
+                    aesthetic = v.as_f64().filter(|x| x.is_finite());
+                }
+                if let Some(v) = io.get("isUtility").or_else(|| io.get("is_utility")) {
+                    if let Some(b) = v.as_bool() {
+                        is_util = b;
+                    }
+                }
+                if let Some(v) = io.get("blurScore").or_else(|| io.get("blur_score")) {
+                    blur = v.as_f64().filter(|x| x.is_finite());
+                }
+                if let Some(v) = io.get("eyesClosed").or_else(|| io.get("eyes_closed")) {
+                    if let Some(b) = v.as_bool() {
+                        eyes_closed = b;
+                    }
+                }
+                if let Some(v) = io.get("sharpScore").or_else(|| io.get("sharp_score")) {
+                    sharp = v.as_f64().filter(|x| x.is_finite());
+                }
+
+                upsert_stmt.execute(params![
+                    aid,
+                    aesthetic,
+                    if is_util { 1i64 } else { 0 },
+                    blur,
+                    if eyes_closed { 1i64 } else { 0 },
+                    sharp,
+                    now
+                ])?;
+                upserted += 1;
+                if seen_touched.insert(aid.to_string()) {
+                    touched.push(aid.to_string());
+                }
+            }
+        }
+        tx.commit()?;
+        if upserted > 0 {
+            self.note_local_write_committed(now);
+        }
+        let report = self.no_undo_report(
+            "asset_quality.batch_upsert",
+            custom_label.unwrap_or("批量写入美学质量评分"),
+            touched,
+            Vec::new(),
+        )?;
+        Ok((upserted, report))
+    }
+
+    /// Batch upsert VLM enrichment metadata (`asset_ai_enrichment`) in a single transaction
+    /// without `undo_log`, synchronizing `shadowTags` into `asset_tags(is_shadow=1)` and
+    /// incrementally updating FTS5 (`fts_assets`) when enabled.
+    pub fn batch_upsert_asset_ai_enrichment_from_json(
+        &mut self,
+        items: &[Value],
+        custom_label: Option<&str>,
+    ) -> StoreResult<(usize, MutationReport)> {
+        self.ensure_not_conflicted()?;
+        let now = now_ms();
+        let fts_enabled = self.fts_enabled;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut upserted = 0usize;
+        let mut touched: Vec<String> = Vec::new();
+        let mut seen_touched: HashSet<String> = HashSet::new();
+        let mut tag_cache: HashMap<String, i64> = HashMap::new();
+        {
+            let mut exists_stmt = tx.prepare_cached("SELECT 1 FROM assets WHERE id = ?1")?;
+            let mut prev_stmt = tx.prepare_cached(
+                "SELECT caption, style, lighting, mood, shadow_tags_json, model_id \
+                 FROM asset_ai_enrichment WHERE asset_id = ?1",
+            )?;
+            let mut upsert_stmt = tx.prepare_cached(
+                "INSERT INTO asset_ai_enrichment (asset_id, caption, style, lighting, mood, shadow_tags_json, model_id, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(asset_id) DO UPDATE SET
+                    caption = excluded.caption,
+                    style = excluded.style,
+                    lighting = excluded.lighting,
+                    mood = excluded.mood,
+                    shadow_tags_json = excluded.shadow_tags_json,
+                    model_id = excluded.model_id,
+                    updated_at_ms = excluded.updated_at_ms",
+            )?;
+
+            for item in items {
+                let Some(io) = item.as_object() else {
+                    continue;
+                };
+                let Some(aid) = ["assetId", "asset_id", "itemId", "id"]
+                    .iter()
+                    .find_map(|k| io.get(*k).and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let exists: bool = exists_stmt
+                    .query_row(params![aid], |_| Ok(true))
+                    .optional()?
+                    .unwrap_or(false);
+                if !exists {
+                    continue;
+                }
+                let (mut caption, mut style, mut lighting, mut mood, mut shadow_tags_json, mut model_id): (
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                ) = prev_stmt
+                    .query_row(params![aid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    })
+                    .optional()?
+                    .unwrap_or_default();
+
+                if let Some(v) = io.get("caption") {
+                    caption = v.as_str().unwrap_or("").to_string();
+                }
+                if let Some(v) = io.get("style") {
+                    style = v.as_str().unwrap_or("").to_string();
+                }
+                if let Some(v) = io.get("lighting") {
+                    lighting = v.as_str().unwrap_or("").to_string();
+                }
+                if let Some(v) = io.get("mood") {
+                    mood = v.as_str().unwrap_or("").to_string();
+                }
+                if let Some(v) = io.get("modelId").or_else(|| io.get("model_id")) {
+                    model_id = v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                }
+                let mut shadow_tags_to_sync: Option<Vec<String>> = None;
+                if let Some(v) = io.get("shadowTags").or_else(|| io.get("shadow_tags")) {
+                    let parsed_tags: Vec<String> = v
+                        .as_array()
+                        .map(|arr| {
+                            let mut out_t = Vec::new();
+                            let mut seen_t = HashSet::new();
+                            for tv in arr {
+                                if let Some(s) = tv.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    if seen_t.insert(s.to_lowercase()) {
+                                        out_t.push(s.to_string());
+                                    }
+                                }
+                            }
+                            out_t
+                        })
+                        .unwrap_or_default();
+                    shadow_tags_json = serde_json::to_string(&parsed_tags).ok();
+                    shadow_tags_to_sync = Some(parsed_tags);
+                }
+
+                upsert_stmt.execute(params![
+                    aid,
+                    caption,
+                    style,
+                    lighting,
+                    mood,
+                    shadow_tags_json,
+                    model_id,
+                    now
+                ])?;
+                if let Some(ref stags) = shadow_tags_to_sync {
+                    replace_asset_tags_cached(&tx, aid, stags, true, now, &mut tag_cache)?;
+                }
+                upserted += 1;
+                if seen_touched.insert(aid.to_string()) {
+                    touched.push(aid.to_string());
+                }
+            }
+        }
+        if !touched.is_empty() {
+            Self::sync_fts_for_asset_ids_in_tx(&tx, fts_enabled, &touched)?;
+        }
+        tx.commit()?;
+        if upserted > 0 {
+            self.note_local_write_committed(now);
+        }
+        let report = self.no_undo_report(
+            "asset_ai_enrichment.batch_upsert",
+            custom_label.unwrap_or("批量写入多模态理解元数据"),
+            touched,
+            Vec::new(),
+        )?;
+        Ok((upserted, report))
+    }
+
+    /// Automatically reconcile AIGC lineage links (`model_sample`, `workflow_output`, `prompt_output`)
+    /// by matching `asset_ai_meta` against `.safetensors`/model weights, ComfyUI workflows, and
+    /// `.prompt`/`prompt_template` assets. Never creates self-links; supports `assetIds` scope and `dryRun`.
+    pub fn reconcile_aigc_links(
+        &mut self,
+        asset_ids: Option<&[String]>,
+        dry_run: bool,
+        custom_label: Option<&str>,
+    ) -> StoreResult<(AigcLinksReconcileReport, MutationReport)> {
+        self.ensure_not_conflicted()?;
+        let scope_filter: Option<HashSet<&str>> = asset_ids
+            .filter(|s| !s.is_empty())
+            .map(|s| s.iter().map(String::as_str).collect());
+
+        // 1. Collect candidate model assets (.safetensors/.ckpt/.pt/.pth/.gguf/.bin or AiModelWeight)
+        let mut model_by_stem: HashMap<String, Vec<String>> = HashMap::new();
+        let mut model_by_hash: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.id, a.name, a.rel_path, a.ext, a.content_sha256, dm.meta_json
+                 FROM assets a
+                 LEFT JOIN asset_domain_meta dm ON dm.asset_id = a.id
+                 WHERE a.is_deleted = 0
+                   AND (lower(a.ext) IN ('safetensors','ckpt','pt','pth','gguf','bin')
+                        OR a.subtype = ?1)",
+            )?;
+            let mut rows = stmt.query(params![AssetSubtype::AigcModel as i64])?;
+            while let Some(r) = rows.next()? {
+                let aid: String = r.get(0)?;
+                let name: String = r.get(1)?;
+                let rel_path: String = r.get(2)?;
+                let sha_blob: Option<Vec<u8>> = r.get(4)?;
+                let meta_json: Option<String> = r.get(5)?;
+
+                let mut stems = HashSet::new();
+                if let Some(st) = normalize_model_stem(&name) {
+                    stems.insert(st);
+                }
+                if let Some(st) = normalize_model_stem_from_rel_path(&rel_path, &aid) {
+                    stems.insert(st);
+                }
+                for st in stems {
+                    model_by_stem.entry(st).or_default().push(aid.clone());
+                }
+                if let Some(blob) = sha_blob {
+                    if blob.len() >= 5 {
+                        let hex_full = bytes_to_hex_lower(&blob);
+                        let prefix10 = &hex_full[..10.min(hex_full.len())];
+                        model_by_hash
+                            .entry(prefix10.to_string())
+                            .or_default()
+                            .push(aid.clone());
+                        if hex_full.len() >= 8 {
+                            model_by_hash
+                                .entry(hex_full[..8].to_string())
+                                .or_default()
+                                .push(aid.clone());
+                        }
+                    }
+                }
+                if let Some(mj) = meta_json.as_deref() {
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(mj) {
+                        for hk in ["autov2", "autoV2", "sha256", "modelHash", "hash"] {
+                            if let Some(h) = map.get(hk).and_then(Value::as_str) {
+                                let hl = h.trim().to_ascii_lowercase();
+                                if hl.len() >= 8 {
+                                    model_by_hash
+                                        .entry(hl[..10.min(hl.len())].to_string())
+                                        .or_default()
+                                        .push(aid.clone());
+                                    model_by_hash
+                                        .entry(hl[..8].to_string())
+                                        .or_default()
+                                        .push(aid.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for v in model_by_stem.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        for v in model_by_hash.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+
+        // 2. Collect candidate workflow assets (comfy_workflow payloads or ComfyWorkflow subtype)
+        struct WorkflowCand {
+            id: String,
+            canonical_json: Option<String>,
+            class_types: Vec<String>,
+            name_low: String,
+        }
+        let mut workflow_cands: Vec<WorkflowCand> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.id, a.name, p.body_json, p.body_text,
+                        (SELECT group_concat(tc.text, '\n') FROM asset_text_content tc WHERE tc.asset_id = a.id)
+                 FROM assets a
+                 LEFT JOIN asset_payloads p ON p.asset_id = a.id
+                 WHERE a.is_deleted = 0
+                   AND (p.payload_kind = 'comfy_workflow' OR a.subtype = ?1)",
+            )?;
+            let mut rows = stmt.query(params![AssetSubtype::WorkflowGraph as i64])?;
+            while let Some(r) = rows.next()? {
+                let aid: String = r.get(0)?;
+                let name: String = r.get(1)?;
+                let body_json: Option<String> = r.get(2)?;
+                let body_text: Option<String> = r.get(3)?;
+                let text_body: Option<String> = r.get(4)?;
+                let raw_wf = body_json
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| body_text.filter(|s| !s.trim().is_empty()))
+                    .or_else(|| text_body.filter(|s| !s.trim().is_empty()));
+                let (canon, class_types) = raw_wf
+                    .as_deref()
+                    .map(parse_workflow_signature)
+                    .unwrap_or((None, Vec::new()));
+                workflow_cands.push(WorkflowCand {
+                    id: aid,
+                    canonical_json: canon,
+                    class_types,
+                    name_low: name.trim().to_lowercase(),
+                });
+            }
+        }
+
+        // 3. Collect candidate prompt assets (.prompt files or prompt_template payloads)
+        struct PromptCand {
+            id: String,
+            norm_body: String,
+            template_literals: Vec<String>,
+        }
+        let mut prompt_cands: Vec<PromptCand> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.id, a.ext, a.annotation, p.body_text,
+                        (SELECT group_concat(tc.text, ' ') FROM asset_text_content tc WHERE tc.asset_id = a.id)
+                 FROM assets a
+                 LEFT JOIN asset_payloads p ON p.asset_id = a.id
+                 WHERE a.is_deleted = 0
+                   AND (lower(a.ext) = 'prompt'
+                        OR p.payload_kind = 'prompt_template'
+                        OR a.subtype = ?1)",
+            )?;
+            let mut rows = stmt.query(params![AssetSubtype::PromptTemplate as i64])?;
+            while let Some(r) = rows.next()? {
+                let aid: String = r.get(0)?;
+                let annotation: String = r.get(2)?;
+                let body_text: Option<String> = r.get(3)?;
+                let text_content: Option<String> = r.get(4)?;
+                let raw = body_text
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| text_content.filter(|s| !s.trim().is_empty()))
+                    .unwrap_or(annotation);
+                let norm = normalize_prompt_text(&raw);
+                if norm.chars().count() < 8 {
+                    continue;
+                }
+                let template_literals = extract_prompt_template_literals(&raw);
+                prompt_cands.push(PromptCand {
+                    id: aid,
+                    norm_body: norm,
+                    template_literals,
+                });
+            }
+        }
+
+        // 4. Scan generated assets with `asset_ai_meta` and compute deterministic planned links
+        let mut planned: BTreeMap<(String, String, &'static str), String> = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT ai.asset_id, ai.prompt, ai.model_name, ai.model_hash, ai.loras_json, ai.workflow_json
+                 FROM asset_ai_meta ai
+                 JOIN assets a ON a.id = ai.asset_id
+                 WHERE a.is_deleted = 0",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let gen_id: String = r.get(0)?;
+                let prompt: String = r.get(1)?;
+                let model_name: Option<String> = r.get(2)?;
+                let model_hash: Option<String> = r.get(3)?;
+                let loras_json: Option<String> = r.get(4)?;
+                let workflow_json: Option<String> = r.get(5)?;
+
+                // 4a. model_sample via model_name
+                if let Some(mn) = model_name.as_deref() {
+                    if let Some(st) = normalize_model_stem(mn) {
+                        if let Some(mids) = model_by_stem.get(&st) {
+                            for mid in mids {
+                                if mid != &gen_id {
+                                    planned
+                                        .entry((mid.clone(), gen_id.clone(), "model_sample"))
+                                        .or_insert_with(|| {
+                                            json!({"auto": true, "matchedBy": "model_name", "token": st}).to_string()
+                                        });
+                                }
+                            }
+                        }
+                    }
+                }
+                // 4b. model_sample via model_hash (AutoV2 10-hex or 8-hex prefix)
+                if let Some(mh) = model_hash.as_deref() {
+                    let hl = mh.trim().to_ascii_lowercase();
+                    if hl.len() >= 8 {
+                        let key10 = &hl[..10.min(hl.len())];
+                        let hit_ids = model_by_hash
+                            .get(key10)
+                            .or_else(|| model_by_hash.get(&hl[..8]));
+                        if let Some(mids) = hit_ids {
+                            for mid in mids {
+                                if mid != &gen_id {
+                                    planned
+                                        .entry((mid.clone(), gen_id.clone(), "model_sample"))
+                                        .or_insert_with(|| {
+                                            json!({"auto": true, "matchedBy": "model_hash", "token": key10}).to_string()
+                                        });
+                                }
+                            }
+                        }
+                    }
+                }
+                // 4c. model_sample via LoRA entries
+                if let Some(lj) = loras_json.as_deref() {
+                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(lj) {
+                        for lv in arr {
+                            let Some(lstr) = lv.as_str() else { continue };
+                            let base = lstr.split(':').next().unwrap_or(lstr);
+                            if let Some(st) = normalize_model_stem(base) {
+                                if let Some(mids) = model_by_stem.get(&st) {
+                                    for mid in mids {
+                                        if mid != &gen_id {
+                                            planned
+                                                .entry((mid.clone(), gen_id.clone(), "model_sample"))
+                                                .or_insert_with(|| {
+                                                    json!({"auto": true, "matchedBy": "lora", "token": st}).to_string()
+                                                });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // 4d. workflow_output via workflow_json
+                if !workflow_cands.is_empty() {
+                    if let Some(wf_raw) = workflow_json.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let (gen_canon, gen_classes) = parse_workflow_signature(wf_raw);
+                        for wc in &workflow_cands {
+                            if wc.id == gen_id {
+                                continue;
+                            }
+                            let exact_match = gen_canon.is_some()
+                                && wc.canonical_json.is_some()
+                                && gen_canon == wc.canonical_json;
+                            let graph_match = !exact_match
+                                && gen_classes.len() >= 3
+                                && gen_classes == wc.class_types;
+                            let name_ref_match = !exact_match
+                                && !graph_match
+                                && wc.name_low.len() >= 4
+                                && wf_raw.to_lowercase().contains(&wc.name_low);
+                            if exact_match || graph_match || name_ref_match {
+                                let matched_by = if exact_match {
+                                    "workflow_exact"
+                                } else if graph_match {
+                                    "workflow_graph"
+                                } else {
+                                    "workflow_name"
+                                };
+                                planned
+                                    .entry((wc.id.clone(), gen_id.clone(), "workflow_output"))
+                                    .or_insert_with(|| {
+                                        json!({"auto": true, "matchedBy": matched_by}).to_string()
+                                    });
+                            }
+                        }
+                    }
+                }
+                // 4e. prompt_output via prompt text / template matching
+                if !prompt_cands.is_empty() {
+                    let norm_gen = normalize_prompt_text(&prompt);
+                    if norm_gen.chars().count() >= 8 {
+                        for pc in &prompt_cands {
+                            if pc.id == gen_id {
+                                continue;
+                            }
+                            let matched_by = if norm_gen == pc.norm_body {
+                                Some("prompt_exact")
+                            } else if !pc.template_literals.is_empty()
+                                && prompt_matches_template(&norm_gen, &pc.template_literals)
+                            {
+                                Some("prompt_template")
+                            } else if (pc.norm_body.chars().count() >= 16
+                                && norm_gen.contains(&pc.norm_body))
+                                || (norm_gen.chars().count() >= 16
+                                    && pc.norm_body.contains(&norm_gen))
+                            {
+                                Some("prompt_substring")
+                            } else {
+                                None
+                            };
+                            if let Some(mb) = matched_by {
+                                planned
+                                    .entry((pc.id.clone(), gen_id.clone(), "prompt_output"))
+                                    .or_insert_with(|| {
+                                        json!({"auto": true, "matchedBy": mb}).to_string()
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply optional `assetIds` scope filter
+        if let Some(ref scope) = scope_filter {
+            planned.retain(|(src, dst, _), _| {
+                scope.contains(src.as_str()) || scope.contains(dst.as_str())
+            });
+        }
+
+        // 5. Diff against existing `asset_links` and insert if !dry_run
+        let now = now_ms();
+        let mut created = 0usize;
+        let mut skipped = 0usize;
+        let mut touched_set: BTreeSet<String> = BTreeSet::new();
+
+        if dry_run {
+            let mut exists_stmt = self.conn.prepare_cached(
+                "SELECT 1 FROM asset_links WHERE src_asset_id = ?1 AND dst_asset_id = ?2 AND link_kind = ?3",
+            )?;
+            for (src, dst, kind) in planned.keys() {
+                let exists: bool = exists_stmt
+                    .query_row(params![src, dst, kind], |_| Ok(true))
+                    .optional()?
+                    .unwrap_or(false);
+                if exists {
+                    skipped += 1;
+                } else {
+                    created += 1;
+                }
+            }
+        } else {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut exists_stmt = tx.prepare_cached(
+                    "SELECT 1 FROM asset_links WHERE src_asset_id = ?1 AND dst_asset_id = ?2 AND link_kind = ?3",
+                )?;
+                let mut ins_stmt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO asset_links (src_asset_id, dst_asset_id, link_kind, meta_json, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for ((src, dst, kind), meta_json) in &planned {
+                    let exists: bool = exists_stmt
+                        .query_row(params![src, dst, kind], |_| Ok(true))
+                        .optional()?
+                        .unwrap_or(false);
+                    if exists {
+                        skipped += 1;
+                    } else {
+                        let changed = ins_stmt.execute(params![src, dst, kind, meta_json, now])?;
+                        if changed > 0 {
+                            created += 1;
+                            touched_set.insert(src.clone());
+                            touched_set.insert(dst.clone());
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                }
+            }
+            tx.commit()?;
+            if created > 0 {
+                self.note_local_write_committed(now);
+            }
+        }
+
+        let report = self.no_undo_report(
+            "aigc_links.reconcile",
+            custom_label.unwrap_or("自动关联 AIGC 资产血缘"),
+            touched_set.into_iter().collect(),
+            Vec::new(),
+        )?;
+        Ok((AigcLinksReconcileReport { created, skipped }, report))
     }
 
     /// Persist bounded `(source_cdn_url, asset_id)` ledger into `workflow_kv`
@@ -6476,6 +7238,20 @@ impl Store {
                     ])?;
                 }
             }
+            if source_kind == "transcript" {
+                let bit = trait_bits::HAS_TRANSCRIPT as i64;
+                if chunks.is_empty() {
+                    tx.prepare_cached(
+                        "UPDATE assets SET traits = COALESCE(traits, 0) & ?1 WHERE id = ?2",
+                    )?
+                    .execute(params![!bit, asset_id])?;
+                } else {
+                    tx.prepare_cached(
+                        "UPDATE assets SET traits = COALESCE(traits, 0) | ?1 WHERE id = ?2",
+                    )?
+                    .execute(params![bit, asset_id])?;
+                }
+            }
             Self::sync_fts_for_asset_ids_in_tx(tx, fts_enabled, &[asset_id.to_string()])?;
             Ok(())
         })
@@ -6601,6 +7377,211 @@ fn validate_payload_kind(kind: &str) -> StoreResult<()> {
             "unsupported payload_kind: {kind}"
         )))
     }
+}
+
+/// Outcome summary of `Store::reconcile_aigc_links` / `mutate("aigc_links.reconcile")`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AigcLinksReconcileReport {
+    pub created: usize,
+    pub skipped: usize,
+}
+
+fn validate_text_source_kind(kind: &str) -> StoreResult<()> {
+    const ALLOWED: &[&str] = &[
+        "body",
+        "code",
+        "doc_page",
+        "transcript",
+        "web_text",
+        "subtitle",
+        "archive_names",
+    ];
+    if ALLOWED.contains(&kind) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidArgument(format!(
+            "unsupported text sourceKind: {kind}"
+        )))
+    }
+}
+
+fn normalize_model_stem(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last_seg = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    let mut low = last_seg.to_lowercase();
+    for suf in [
+        ".safetensors",
+        ".ckpt",
+        ".pt",
+        ".pth",
+        ".gguf",
+        ".bin",
+        ".onnx",
+    ] {
+        if let Some(stripped) = low.strip_suffix(suf) {
+            low = stripped.to_string();
+            break;
+        }
+    }
+    let clean = low.trim();
+    if clean.len() < 2 {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn normalize_model_stem_from_rel_path(rel_path: &str, asset_id: &str) -> Option<String> {
+    let fname = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    let prefix = format!("{asset_id}__");
+    let stripped = fname.strip_prefix(&prefix).unwrap_or(fname);
+    normalize_model_stem(stripped)
+}
+
+fn bytes_to_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn canonicalize_json_value(v: &Value, depth: usize) -> Value {
+    if depth >= 24 {
+        return v.clone();
+    }
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for k in keys {
+                out.insert(k.clone(), canonicalize_json_value(&map[k], depth + 1));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|x| canonicalize_json_value(x, depth + 1))
+                .collect(),
+        ),
+        _ => v.clone(),
+    }
+}
+
+fn parse_workflow_signature(raw: &str) -> (Option<String>, Vec<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return (None, Vec::new());
+    };
+    let canon = serde_json::to_string(&canonicalize_json_value(&val, 0)).ok();
+    let mut classes = Vec::new();
+    if let Some(obj) = val.as_object() {
+        if let Some(nodes) = obj.get("nodes").and_then(Value::as_array) {
+            for n in nodes {
+                if let Some(ct) = n
+                    .get("type")
+                    .or_else(|| n.get("class_type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    classes.push(ct.to_ascii_lowercase());
+                }
+            }
+        } else {
+            for v in obj.values() {
+                if let Some(ct) = v
+                    .get("class_type")
+                    .or_else(|| v.get("type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    classes.push(ct.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    classes.sort();
+    (canon, classes)
+}
+
+fn normalize_prompt_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(4096));
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn extract_prompt_template_literals(raw: &str) -> Vec<String> {
+    if !raw.contains("{{") || !raw.contains("}}") {
+        return Vec::new();
+    }
+    let mut lits = Vec::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("{{") {
+        let before = normalize_prompt_text(&rest[..start]);
+        if before.chars().count() >= 4 {
+            lits.push(before);
+        }
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            rest = "";
+            break;
+        };
+        rest = &after[end + 2..];
+    }
+    if !rest.is_empty() {
+        let tail = normalize_prompt_text(rest);
+        if tail.chars().count() >= 4 {
+            lits.push(tail);
+        }
+    }
+    let total_chars: usize = lits.iter().map(|s| s.chars().count()).sum();
+    if total_chars < 12 {
+        Vec::new()
+    } else {
+        lits
+    }
+}
+
+fn prompt_matches_template(norm_gen: &str, literals: &[String]) -> bool {
+    if literals.is_empty() {
+        return false;
+    }
+    let mut cursor = norm_gen;
+    for lit in literals {
+        let Some(pos) = cursor.find(lit.as_str()) else {
+            return false;
+        };
+        cursor = &cursor[pos + lit.len()..];
+    }
+    true
 }
 
 fn validate_link_kind(kind: &str) -> StoreResult<()> {
@@ -8276,6 +9257,370 @@ mod tests {
         assert_eq!(g2_after.v3_ext.as_ref().unwrap().domain, 7);
         assert_eq!(g2_after.v3_ext.as_ref().unwrap().subtype, 33);
         assert_eq!(g2_after.members.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave2_batch_quality_ai_enrichment_text_chunks_fts5_and_ondemand_reads() {
+        let base = temp_dir("w2_store_batch_fts");
+        let lib_dir = base.join("W2.trovelib");
+        let mut store = Store::create_managed(&lib_dir, "W2").unwrap();
+
+        let a1 = AssetUpsert {
+            asset: make_asset("A1", "shot", "jpg", 1_700_000_000_000),
+            folder_ids: vec![],
+            tags: vec!["portrait".into()],
+            shadow_tags: vec![],
+            exif: None,
+            ai_meta: None,
+            ocr: None,
+            person_ids: vec![],
+        };
+        let a2 = AssetUpsert {
+            asset: make_asset("A2", "clip", "mp4", 1_700_000_001_000),
+            folder_ids: vec![],
+            tags: vec![],
+            shadow_tags: vec![],
+            exif: None,
+            ai_meta: None,
+            ocr: None,
+            person_ids: vec![],
+        };
+        store.upsert_assets_batch(&[a1, a2], "seed").unwrap();
+        assert!(store.ensure_fts_index().unwrap());
+
+        let undo_before = store.history_state().unwrap().cursor;
+
+        // 1. asset_quality.batch_upsert (camelCase + snake_case + partial update + unknown ID skip + no undo_log)
+        let (rep_q1, extra_q1) = store
+            .workflow_mutate_with_result_json(
+                "asset_quality.batch_upsert",
+                &json!({
+                    "items": [
+                        { "assetId": "A1", "aestheticScore": 0.88, "isUtility": false, "blurScore": 0.12, "eyesClosed": true, "sharpScore": 0.91 },
+                        { "asset_id": "A2", "aesthetic_score": 0.42, "is_utility": true, "blur_score": 0.78, "eyes_closed": false, "sharp_score": 0.19 },
+                        { "assetId": "MISSING_ID", "aestheticScore": 0.99 }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(extra_q1.unwrap()["upserted"], json!(2));
+        assert_eq!(rep_q1.touched_asset_ids, vec!["A1", "A2"]);
+        assert_eq!(store.history_state().unwrap().cursor, undo_before);
+
+        // Partial update on A1 preserves aestheticScore & eyesClosed while updating blurScore
+        let (_, extra_q2) = store
+            .workflow_mutate_with_result_json(
+                "asset_quality.batch_upsert",
+                &json!({
+                    "items": [{ "assetId": "A1", "blurScore": 0.08 }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(extra_q2.unwrap()["upserted"], json!(1));
+        let qmap = store.load_all_asset_quality().unwrap();
+        let qa1 = qmap.get("A1").unwrap();
+        assert!((qa1.aesthetic_score.unwrap() - 0.88).abs() < 1e-4);
+        assert!((qa1.blur_score.unwrap() - 0.08).abs() < 1e-4);
+        assert!(qa1.eyes_closed);
+        assert!(!qa1.is_utility);
+        assert!(qmap.get("A2").unwrap().is_utility);
+
+        // 2. asset_ai_enrichment.batch_upsert syncs asset_tags(is_shadow=1) AND FTS5
+        let (rep_ai, extra_ai) = store
+            .workflow_mutate_with_result_json(
+                "asset_ai_enrichment.batch_upsert",
+                &json!({
+                    "items": [
+                        {
+                            "assetId": "A1",
+                            "caption": "Cyberpunk neon alley rain reflections",
+                            "style": "cinematic_noir",
+                            "lighting": "volumetric_rim",
+                            "mood": "melancholic",
+                            "shadowTags": ["霓虹雨夜", "cyberstreet"],
+                            "modelId": "qwen2.5-vl-7b"
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(extra_ai.unwrap()["upserted"], json!(1));
+        assert_eq!(rep_ai.touched_asset_ids, vec!["A1"]);
+        assert_eq!(store.history_state().unwrap().cursor, undo_before);
+
+        let stags = store.load_all_shadow_tags().unwrap();
+        assert_eq!(stags.get("A1").unwrap().len(), 2);
+        // FTS5 hits VLM caption, style, lighting, mood AND shadow tags!
+        assert_eq!(
+            store.fts_search_ids(&["volumetric_rim"]).unwrap().unwrap(),
+            vec!["A1".to_string()]
+        );
+        assert_eq!(
+            store.fts_search_ids(&["cyberstreet"]).unwrap().unwrap(),
+            vec!["A1".to_string()]
+        );
+        assert_eq!(
+            store.fts_search_ids(&["霓虹雨夜"]).unwrap().unwrap(),
+            vec!["A1".to_string()]
+        );
+
+        // 3. asset_text.replace preserves tsStartSec/tsEndSec + default lang + syncs FTS5
+        let (_, extra_txt) = store
+            .workflow_mutate_with_result_json(
+                "asset_text.replace",
+                &json!({
+                    "assetId": "A2",
+                    "sourceKind": "transcript",
+                    "lang": "zh-Hans",
+                    "chunks": [
+                        { "chunkIndex": 0, "tsStartSec": 1.5, "tsEndSec": 4.25, "text": "大家好欢迎来到调色教程" },
+                        { "chunkIndex": 1, "tsStartSec": 5.0, "tsEndSec": 9.5, "text": "cinematic color grading pipeline" }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(extra_txt.unwrap()["written"], json!(2));
+        let chunks = store.load_asset_text_chunks("A2", Some("transcript")).unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].ts_start_sec, Some(1.5));
+        assert_eq!(chunks[0].ts_end_sec, Some(4.25));
+        assert_eq!(chunks[0].lang.as_deref(), Some("zh-Hans"));
+        assert_eq!(
+            store.fts_search_ids(&["grading"]).unwrap().unwrap(),
+            vec!["A2".to_string()]
+        );
+        assert!(store
+            .workflow_mutate_with_result_json(
+                "asset_text.replace",
+                &json!({"assetId": "A2", "sourceKind": "invalid_kind", "chunks": []}).to_string()
+            )
+            .is_err());
+
+        // 4. On-demand video_keyframes:<assetId>
+        store
+            .workflow_mutate_json(
+                "video_keyframes.replace",
+                &json!({
+                    "assetId": "A2",
+                    "frames": [
+                        { "frameIdx": 0, "tsSec": 0.5, "thumbRelPath": "kf/0.jpg", "extra": {"shot": 1} },
+                        { "frameIdx": 1, "tsSec": 3.25, "thumbRelPath": "kf/1.jpg" }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let kf_res = store.workflow_get_json("video_keyframes:A2").unwrap();
+        assert_eq!(kf_res["assetId"], json!("A2"));
+        let frames = kf_res["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["tsSec"], json!(0.5));
+        assert_eq!(frames[0]["extra"]["shot"], json!(1));
+        assert_eq!(frames[1]["frameIdx"], json!(1));
+
+        // 5. On-demand c2pa:<assetId> (with meta_json["c2pa"] and without)
+        let c2pa_none = store.workflow_get_json("c2pa:A1").unwrap();
+        assert_eq!(c2pa_none["hasC2pa"], json!(false));
+        assert_eq!(c2pa_none["verifiedChain"], json!(false));
+        assert_eq!(c2pa_none["actions"], json!([]));
+
+        store
+            .workflow_mutate_json(
+                "domain_meta.upsert",
+                &json!({
+                    "assetId": "A1",
+                    "metaJsonPatch": {
+                        "c2pa": {
+                            "hasC2pa": true,
+                            "issuer": "Leica Camera AG",
+                            "digitalSourceType": "camera",
+                            "claimGenerator": "Leica M11-P 2.1",
+                            "actions": ["c2pa.created"],
+                            "signedAt": "2026-05-01T10:20:30Z",
+                            "verifiedChain": true
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let c2pa_hit = store.workflow_get_json("c2pa:A1").unwrap();
+        assert_eq!(c2pa_hit["assetId"], json!("A1"));
+        assert_eq!(c2pa_hit["hasC2pa"], json!(true));
+        assert_eq!(c2pa_hit["issuer"], json!("Leica Camera AG"));
+        assert_eq!(c2pa_hit["digitalSourceType"], json!("camera"));
+        assert_eq!(c2pa_hit["claimGenerator"], json!("Leica M11-P 2.1"));
+        assert_eq!(c2pa_hit["actions"], json!(["c2pa.created"]));
+        assert_eq!(c2pa_hit["signedAt"], json!("2026-05-01T10:20:30Z"));
+        assert_eq!(c2pa_hit["verifiedChain"], json!(true));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave2_aigc_links_reconcile_models_workflows_prompts_dry_run_and_rev_link_summaries() {
+        let base = temp_dir("w2_aigc_links");
+        let lib_dir = base.join("Aigc.trovelib");
+        let mut store = Store::create_managed(&lib_dir, "Aigc").unwrap();
+
+        let mut model_row = make_asset("MOD1", "flux1_dev_fp8", "safetensors", 1_700_000_000_000);
+        model_row.content_sha256 = Some(vec![0xAB, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78, 0x90]);
+
+        let lora_row = make_asset("LORA1", "cinematic_v2", "safetensors", 1_700_000_000_100);
+        let prompt_file = make_asset("PRM1", "Hero Prompt", "prompt", 1_700_000_000_200);
+
+        let wf_json = r#"{"1":{"class_type":"CheckpointLoaderSimple"},"2":{"class_type":"KSampler"},"3":{"class_type":"VAEDecode"}}"#;
+        let gen1 = AssetUpsert {
+            asset: make_asset("GEN1", "out1", "png", 1_700_000_000_300),
+            folder_ids: vec![],
+            tags: vec![],
+            shadow_tags: vec![],
+            exif: None,
+            ai_meta: Some(AssetAiMetaRow {
+                asset_id: "GEN1".into(),
+                generator: Some("ComfyUI".into()),
+                prompt: "a futuristic neon cyberpunk samurai standing in rain, ultra detailed 8k".into(),
+                negative_prompt: String::new(),
+                model_name: Some("checkpoints/flux1_dev_fp8.safetensors".into()),
+                model_hash: Some("abcdef1234".into()),
+                sampler: Some("euler".into()),
+                scheduler: None,
+                seed: Some("42".into()),
+                steps: Some(28),
+                cfg_scale: Some(7.0),
+                loras_json: Some(r#"["cinematic_v2:0.75"]"#.into()),
+                workflow_json: Some(wf_json.into()),
+                raw_params_text: None,
+            }),
+            ocr: None,
+            person_ids: vec![],
+        };
+
+        store
+            .upsert_assets_batch(
+                &[
+                    AssetUpsert {
+                        asset: model_row,
+                        folder_ids: vec![],
+                        tags: vec![],
+                        shadow_tags: vec![],
+                        exif: None,
+                        ai_meta: None,
+                        ocr: None,
+                        person_ids: vec![],
+                    },
+                    AssetUpsert {
+                        asset: lora_row,
+                        folder_ids: vec![],
+                        tags: vec![],
+                        shadow_tags: vec![],
+                        exif: None,
+                        ai_meta: None,
+                        ocr: None,
+                        person_ids: vec![],
+                    },
+                    AssetUpsert {
+                        asset: prompt_file,
+                        folder_ids: vec![],
+                        tags: vec![],
+                        shadow_tags: vec![],
+                        exif: None,
+                        ai_meta: None,
+                        ocr: None,
+                        person_ids: vec![],
+                    },
+                    gen1,
+                ],
+                "seed aigc",
+            )
+            .unwrap();
+
+        // Populate .prompt file text chunk (template with {{var}})
+        store
+            .workflow_mutate_json(
+                "asset_text.replace",
+                &json!({
+                    "assetId": "PRM1",
+                    "sourceKind": "body",
+                    "chunks": [{ "chunkIndex": 0, "text": "a futuristic {{style}} samurai standing in rain, ultra detailed 8k" }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // Create a virtual ComfyUI workflow asset with differently formatted JSON
+        let (wf_id, _) = store
+            .create_virtual_asset(
+                VirtualAssetCreate {
+                    id: Some("WF1".into()),
+                    name: "Flux Studio Graph".into(),
+                    ext: Some("json".into()),
+                    payload_kind: "comfy_workflow".into(),
+                    mime: Some("application/json".into()),
+                    body_text: String::new(),
+                    body_json: Some(r#"{ "3": { "class_type": "VAEDecode" }, "1": { "class_type": "CheckpointLoaderSimple" }, "2": { "class_type": "KSampler" } }"#.into()),
+                    preview_text: Some("Flux Studio".into()),
+                    ..Default::default()
+                },
+                "create workflow",
+            )
+            .unwrap();
+        assert_eq!(wf_id, "WF1");
+
+        // Dry run predicts 4 links: MOD1->GEN1, LORA1->GEN1, WF1->GEN1, PRM1->GEN1
+        let (dry_rep, dry_extra) = store
+            .workflow_mutate_with_result_json(
+                "aigc_links.reconcile",
+                &json!({ "dryRun": true }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(dry_extra.unwrap(), json!({ "created": 4, "skipped": 0 }));
+        assert!(dry_rep.touched_asset_ids.is_empty());
+        assert!(store.load_asset_links("GEN1").unwrap().is_empty());
+
+        // Real run creates all 4 links
+        let (real_rep, real_extra) = store
+            .workflow_mutate_with_result_json("aigc_links.reconcile", "{}")
+            .unwrap();
+        assert_eq!(real_extra.unwrap(), json!({ "created": 4, "skipped": 0 }));
+        assert!(real_rep.touched_asset_ids.contains(&"GEN1".to_string()));
+        assert!(real_rep.touched_asset_ids.contains(&"MOD1".to_string()));
+
+        // Re-running is idempotent: 0 created, 4 skipped
+        let (_, again_extra) = store
+            .workflow_mutate_with_result_json("aigc_links.reconcile", "{}")
+            .unwrap();
+        assert_eq!(again_extra.unwrap(), json!({ "created": 0, "skipped": 4 }));
+
+        // Verify rev_link_summaries (add a revision member on GEN1 as well)
+        store
+            .conn()
+            .execute(
+                "INSERT INTO asset_members (id, parent_asset_id, root_id, rel_path, role, sort_order, ext, size_bytes)
+                 VALUES ('REV1', 'GEN1', 'managed', '04/GEN1__rev1__out1.png', 'revision', 1, 'png', 123)",
+                [],
+            )
+            .unwrap();
+        let all_rl = store.load_all_rev_link_summaries().unwrap();
+        let g1_rl = all_rl.get("GEN1").unwrap();
+        assert_eq!(g1_rl.rev_count, 1);
+        assert_eq!(g1_rl.link_count, 4);
+        let expect_mask = crate::read::link_kind_to_bit("model_sample")
+            | crate::read::link_kind_to_bit("workflow_output")
+            | crate::read::link_kind_to_bit("prompt_output");
+        assert_eq!(g1_rl.link_kinds_mask, expect_mask);
+
+        let by_ids = store
+            .load_rev_link_summaries_by_ids(&["GEN1".into(), "MOD1".into()])
+            .unwrap();
+        assert_eq!(by_ids.get("GEN1"), Some(g1_rl));
+        assert_eq!(by_ids.get("MOD1").unwrap().link_count, 1);
 
         let _ = fs::remove_dir_all(&base);
     }

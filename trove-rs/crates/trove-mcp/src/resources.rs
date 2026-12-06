@@ -1,15 +1,21 @@
-//! MCP 2.0 Resources (`resources/list`, `resources/templates/list`, `resources/read`)
-//! and Curation Prompts (`prompts/list`, `prompts/get`).
+//! MCP 2.5 Resources (`resources/list`, `resources/templates/list`, `resources/read`),
+//! Curation Prompts (`prompts/list`, `prompts/get`), and `completion/complete` argument completions.
 
+use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use trove_conditions::spec::PROPERTY_ORDER;
 
 use crate::privacy::check_visible_item;
 use crate::thumb::{load_item_thumbnail_base64, DEFAULT_THUMB_MAX_PX};
 use crate::tools_read::{
     build_library_summary_value, load_full_ai_meta_json, load_mcp_safe_moodboards,
-    load_mcp_safe_prompts, tool_compound_members,
+    load_mcp_safe_prompts, load_video_bookmarks_for_visible_item, tool_compound_members,
 };
 use crate::Session;
+
+const MAX_RESOURCE_FULL_TEXT_CHARS: usize = 150_000;
+const MAX_COMPLETION_VALUES: usize = 100;
 
 fn json_resource_content(uri: &str, body: &Value) -> Value {
     let text = serde_json::to_string_pretty(body).unwrap_or_else(|_| "{}".into());
@@ -75,6 +81,18 @@ pub(crate) fn build_resource_templates_list() -> Value {
             "uriTemplate": "trove://item/{id}/transcript",
             "name": "音视频转写与字幕分段（Transcript / Subtitles）",
             "description": "读取指定资产的带时间戳转写文本或字幕分段（遵守 NO_MCP 隔离）",
+            "mimeType": "application/json",
+        },
+        {
+            "uriTemplate": "trove://item/{id}/text",
+            "name": "资产全文 / OCR / 转写聚合（Full Text）",
+            "description": "读取指定资产的 OCR、文档/代码/网页正文、转写字幕与虚拟载荷全文聚合（遵守 NO_MCP 隔离）",
+            "mimeType": "application/json",
+        },
+        {
+            "uriTemplate": "trove://item/{id}/bookmarks",
+            "name": "视频时间戳书签（Video Bookmarks）",
+            "description": "读取指定视频/音频资产的全部时间戳书签与注释（遵守 NO_MCP 隔离）",
             "mimeType": "application/json",
         }
     ])
@@ -158,6 +176,93 @@ pub(crate) fn read_resource(sess: &mut Session, uri: &str) -> Result<Value, (i64
                 "segmentCount": segments.len(),
                 "segments": segments,
             });
+            return Ok(json_resource_content(trimmed, &body));
+        }
+        if let Some(iid) = rest.strip_suffix("/text") {
+            let lib = sess.lib_mut().map_err(|e| (-32603, e))?;
+            let (_, rec) = check_visible_item(lib, iid).map_err(|e| (-32002, e))?;
+            let mut ocr_text: Option<String> = lib
+                .ocr_by_id
+                .get(&rec.id)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mut ocr_lang: Option<String> = None;
+            let mut chunks_json: Vec<Value> = Vec::new();
+            let mut payload_text: Option<String> = None;
+            let mut parts: Vec<String> = Vec::new();
+
+            if let Some(ref mtx) = lib.store {
+                if let Ok(guard) = mtx.lock() {
+                    if let Ok(Some((txt, lang))) = guard
+                        .conn()
+                        .query_row(
+                            "SELECT text, lang FROM asset_ocr WHERE asset_id = ?1",
+                            rusqlite::params![&rec.id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .optional()
+                    {
+                        let t = txt.trim();
+                        if !t.is_empty() {
+                            ocr_text = Some(t.to_string());
+                        }
+                        ocr_lang = lang;
+                    }
+                    if let Ok(chunks) = guard.load_asset_text_chunks(&rec.id, None) {
+                        for ch in chunks {
+                            if !ch.text.trim().is_empty() {
+                                parts.push(ch.text.clone());
+                            }
+                            chunks_json.push(json!({
+                                "sourceKind": ch.source_kind,
+                                "chunkIndex": ch.chunk_index,
+                                "tsStartSec": ch.ts_start_sec,
+                                "tsEndSec": ch.ts_end_sec,
+                                "lang": ch.lang,
+                                "text": ch.text,
+                            }));
+                        }
+                    }
+                    if let Ok(Some(pay)) = guard.load_asset_payload(&rec.id) {
+                        let bt = pay.body_text.trim();
+                        if !bt.is_empty() {
+                            payload_text = Some(bt.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(ref pt) = payload_text {
+                parts.push(pt.clone());
+            }
+            if let Some(ref ot) = ocr_text {
+                parts.push(ot.clone());
+            }
+            let joined = parts.join("\n\n");
+            let truncated = joined.chars().count() > MAX_RESOURCE_FULL_TEXT_CHARS;
+            let full_text: String = if truncated {
+                joined.chars().take(MAX_RESOURCE_FULL_TEXT_CHARS).collect()
+            } else {
+                joined
+            };
+            let body = json!({
+                "id": rec.id,
+                "name": rec.name,
+                "hasText": !full_text.is_empty(),
+                "truncated": truncated,
+                "ocrText": ocr_text,
+                "ocrLang": ocr_lang,
+                "payloadText": payload_text,
+                "chunkCount": chunks_json.len(),
+                "chunks": chunks_json,
+                "fullText": full_text,
+            });
+            return Ok(json_resource_content(trimmed, &body));
+        }
+        if let Some(iid) = rest.strip_suffix("/bookmarks") {
+            let state_dir = sess.effective_state_dir();
+            let lib = sess.lib_mut().map_err(|e| (-32603, e))?;
+            let (_, rec) = check_visible_item(lib, iid).map_err(|e| (-32002, e))?;
+            let body = load_video_bookmarks_for_visible_item(lib, &state_dir, rec);
             return Ok(json_resource_content(trimmed, &body));
         }
         if let Some(iid) = rest.strip_suffix("/thumb") {
@@ -313,4 +418,204 @@ pub(crate) fn get_prompt(name: &str, args: &Map<String, Value>) -> Result<Value,
         }
         _ => Err((-32602, format!("未知提示词模板：{name:?}"))),
     }
+}
+
+/// Filter and rank completion candidates (prefix match first, then substring match),
+/// preserving original priority order within each bucket, capped at `MAX_COMPLETION_VALUES`.
+fn rank_completions(candidates: Vec<String>, prefix: &str) -> (Vec<String>, usize, bool) {
+    let q = prefix.trim().to_lowercase();
+    let mut seen = HashSet::with_capacity(candidates.len());
+    let mut prefix_hits = Vec::new();
+    let mut sub_hits = Vec::new();
+
+    for c in candidates {
+        let trimmed = c.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_lowercase();
+        if !seen.insert(low.clone()) {
+            continue;
+        }
+        if q.is_empty() || low.starts_with(&q) {
+            prefix_hits.push(trimmed.to_string());
+        } else if low.contains(&q) {
+            sub_hits.push(trimmed.to_string());
+        }
+    }
+    prefix_hits.extend(sub_hits);
+    let total = prefix_hits.len();
+    let has_more = total > MAX_COMPLETION_VALUES;
+    prefix_hits.truncate(MAX_COMPLETION_VALUES);
+    (prefix_hits, total, has_more)
+}
+
+/// MCP 2.5 `completion/complete` handler (tags, folders, condition fields, visible item IDs,
+/// domains, formats, extensions, AIGC generators/models — strictly NO_MCP filtered).
+pub(crate) fn complete_argument(
+    sess: &mut Session,
+    params: &Map<String, Value>,
+) -> Result<Value, (i64, String)> {
+    let ref_obj = params
+        .get("ref")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| (-32602, "completion/complete 缺少 ref 对象".to_string()))?;
+    let ref_type = ref_obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (-32602, "completion/complete 缺少 ref.type".to_string()))?;
+    if !matches!(ref_type, "ref/prompt" | "ref/resource" | "ref/tool") {
+        return Err((-32602, format!("不支持的 ref.type：{ref_type:?}")));
+    }
+
+    let arg_obj = params
+        .get("argument")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| (-32602, "completion/complete 缺少 argument 对象".to_string()))?;
+    let arg_name = arg_obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (-32602, "completion/complete 缺少 argument.name".to_string()))?;
+    let arg_val = arg_obj
+        .get("value")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let lib = sess.lib_mut().map_err(|e| (-32603, e))?;
+    let arg_low = arg_name.to_ascii_lowercase();
+
+    let candidates: Vec<String> = match arg_low.as_str() {
+        "tag" | "tags" => {
+            let (tags_all, _) = lib.mcp_tags_summary();
+            tags_all
+                .into_iter()
+                .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        }
+        "folder" | "folders" | "folder_id" | "folderid" => {
+            let mut out = Vec::new();
+            for f in lib.mcp_visible_flat_folders() {
+                if arg_low == "folder_id" || arg_low == "folderid" {
+                    out.push(f.id);
+                } else {
+                    out.push(f.name);
+                    out.push(f.id);
+                }
+            }
+            out
+        }
+        "field" | "fields" | "property" | "prop" | "condition_field" => PROPERTY_ORDER
+            .iter()
+            .filter(|p| !p.unsupported)
+            .map(|p| p.name.to_string())
+            .collect(),
+        "id" | "item_id" | "itemid" | "asset_id" | "assetid" => {
+            let mut vis: Vec<(i64, String)> = lib
+                .records
+                .iter()
+                .filter(|r| !lib.is_rec_mcp_hidden(r) && !r.is_deleted)
+                .map(|r| (r.btime.unwrap_or(0), r.id.clone()))
+                .collect();
+            vis.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            vis.into_iter().map(|(_, id)| id).collect()
+        }
+        "ext" => {
+            let mut exts: Vec<(String, usize)> = lib.mcp_exts_counts().into_iter().collect();
+            exts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            exts.into_iter().map(|(e, _)| e).collect()
+        }
+        "domain" => vec![
+            "visual_2d",
+            "motion_video",
+            "audio_sound",
+            "spatial_3d",
+            "creative_ai",
+            "typography",
+            "text_code",
+            "web_archive",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        "representation" => vec!["atomic", "compound", "virtual", "reference"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        "sort" => vec![
+            "btime_desc",
+            "btime_asc",
+            "mtime_desc",
+            "mtime_asc",
+            "name_asc",
+            "name_desc",
+            "size_desc",
+            "size_asc",
+            "star_desc",
+            "star_asc",
+            "ext_asc",
+            "ext_desc",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        "triage" => vec!["pick", "reject", "none", "all"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        "format" => vec!["original", "jpeg", "png", "webp", "heic"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        "generator" => {
+            let mut gens = Vec::new();
+            for rec in &lib.records {
+                if lib.is_rec_mcp_hidden(rec) || rec.is_deleted {
+                    continue;
+                }
+                if let Some(ref ai) = rec.ai_meta {
+                    if let Some(ref g) = ai.generator {
+                        if !g.trim().is_empty() {
+                            gens.push(g.trim().to_string());
+                        }
+                    }
+                }
+            }
+            gens
+        }
+        "model" => {
+            let mut models = Vec::new();
+            for rec in &lib.records {
+                if lib.is_rec_mcp_hidden(rec) || rec.is_deleted {
+                    continue;
+                }
+                if let Some(ref ai) = rec.ai_meta {
+                    if let Some(ref m) = ai.model_name {
+                        if !m.trim().is_empty() {
+                            models.push(m.trim().to_string());
+                        }
+                    }
+                    for lora in &ai.loras {
+                        if !lora.trim().is_empty() {
+                            models.push(lora.trim().to_string());
+                        }
+                    }
+                }
+            }
+            models
+        }
+        _ => Vec::new(),
+    };
+
+    let (values, total, has_more) = rank_completions(candidates, arg_val);
+    Ok(json!({
+        "completion": {
+            "values": values,
+            "total": total,
+            "hasMore": has_more,
+        }
+    }))
 }

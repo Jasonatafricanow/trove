@@ -135,6 +135,7 @@ impl PropDef {
         self
     }
 
+    #[allow(dead_code)]
     const fn unsupported(mut self) -> Self {
         self.unsupported = true;
         self
@@ -151,7 +152,7 @@ pub const PROPERTY_ORDER: &[PropDef] = &[
     PropDef::str_p("url", "链接", Some("url")),
     PropDef::str_p("annotation", "注释", Some("annotation")),
     PropDef::str_p("folderName", "文件夹名", None),
-    PropDef::str_p("comments", "评论", Some("comments")).unsupported(),
+    PropDef::str_p("comments", "评论", Some("comments")),
     PropDef::str_p("camera", "相机", Some("_exif_camera")),
     PropDef::str_p("lens", "镜头", Some("_exif_lens")),
     PropDef::str_p("colorSpace", "色彩空间", Some("_exif_colorSpace")),
@@ -263,6 +264,32 @@ pub const PROPERTY_ORDER: &[PropDef] = &[
     PropDef::num_p("videoBookmarks", "视频标记数", "_video_bookmarks"),
     PropDef::num_p("playCount", "观看次数", "_play_count"),
     PropDef::num_p("lastViewedDays", "距上次观看天数", "_last_viewed_days"),
+    // === v0.9.5 Vision Quality, VLM Enrichment, Lineage, Revisions & C2PA Condition Fields (+12 -> 82) ===
+    PropDef::num_p("aestheticScore", "美学评分", "_qual_aesthetic"),
+    PropDef::num_p("sharpScore", "清晰度", "_qual_sharp"),
+    PropDef::num_p("blurScore", "模糊度", "_qual_blur"),
+    PropDef::enum_p("eyesClosed", "闭眼检测", Some("_qual_eyes_closed"), &["true", "false"]),
+    PropDef::enum_p("isUtility", "工具/废片", Some("_qual_is_utility"), &["true", "false"]),
+    PropDef::str_p("vlmCaption", "AI 描述", Some("_vlm_caption")),
+    PropDef::str_p("vlmStyle", "AI 风格", Some("_vlm_style")),
+    PropDef::str_p("vlmLighting", "AI 光影", Some("_vlm_lighting")),
+    PropDef::str_p("vlmMood", "AI 氛围", Some("_vlm_mood")),
+    PropDef::set_p("linkKind", "关联类型", "_link_kinds").with_options(&[
+        "prompt_output",
+        "workflow_output",
+        "model_sample",
+        "book_excerpt",
+        "lut_reference",
+        "derived_from",
+        "related",
+    ]),
+    PropDef::num_p("revisionCount", "版本数量", "_rev_count"),
+    PropDef::enum_p(
+        "c2paSource",
+        "C2PA 来源",
+        Some("_c2pa_source"),
+        &["none", "camera", "ai_generated", "edited", "unknown"],
+    ),
 ];
 
 static PROP_MAP: LazyLock<HashMap<&'static str, &'static PropDef>> = LazyLock::new(|| {
@@ -385,6 +412,34 @@ pub fn option_label(prop: &str, value: &str) -> String {
             "false" => Some("静音 / 无音轨"),
             _ => None,
         },
+        "eyesClosed" => match value {
+            "true" => Some("闭眼"),
+            "false" => Some("未闭眼"),
+            _ => None,
+        },
+        "isUtility" => match value {
+            "true" => Some("工具 / 废片"),
+            "false" => Some("创意素材"),
+            _ => None,
+        },
+        "linkKind" => match value {
+            "prompt_output" => Some("提示词产出"),
+            "workflow_output" => Some("工作流产出"),
+            "model_sample" => Some("模型样例"),
+            "book_excerpt" => Some("书籍摘录"),
+            "lut_reference" => Some("LUT 参考"),
+            "derived_from" => Some("衍生来源"),
+            "related" => Some("相关资产"),
+            _ => None,
+        },
+        "c2paSource" => match value {
+            "none" => Some("无 C2PA"),
+            "camera" => Some("相机实拍"),
+            "ai_generated" => Some("AI 生成"),
+            "edited" => Some("后期编辑"),
+            "unknown" => Some("未知来源"),
+            _ => None,
+        },
         _ => None,
     };
     mapped.map(str::to_string).unwrap_or_else(|| value.to_string())
@@ -411,8 +466,19 @@ pub fn default_rule(prop_in: &str) -> Value {
         "resolutionTier" => json!({"property": prop, "method": "equal", "value": "4k"}),
         "videoBitrate" => json!({"property": prop, "method": ">=", "value": [50, 0], "unit": "mbps"}),
         "hasAudio" => json!({"property": prop, "method": "equal", "value": "true"}),
-        "videoBookmarks" | "playCount" => json!({"property": prop, "method": ">=", "value": [1, 0]}),
+        "videoBookmarks" | "playCount" | "revisionCount" => {
+            json!({"property": prop, "method": ">=", "value": [1, 0]})
+        }
         "lastViewedDays" => json!({"property": prop, "method": ">=", "value": [30, 0]}),
+        "aestheticScore" => json!({"property": prop, "method": ">=", "value": [0.7, 0]}),
+        "sharpScore" => json!({"property": prop, "method": ">=", "value": [0.6, 0]}),
+        "blurScore" => json!({"property": prop, "method": "<=", "value": [0.3, 0]}),
+        "eyesClosed" | "isUtility" => json!({"property": prop, "method": "equal", "value": "true"}),
+        "vlmCaption" | "vlmStyle" | "vlmLighting" | "vlmMood" => {
+            json!({"property": prop, "method": "contain", "value": ""})
+        }
+        "linkKind" => json!({"property": prop, "method": "union", "value": ["model_sample"]}),
+        "c2paSource" => json!({"property": prop, "method": "equal", "value": "camera"}),
         "iso" => json!({"property": prop, "method": ">", "value": [100, 0]}),
         "aperture" => json!({"property": prop, "method": ">", "value": [3.5, 0]}),
         "focalLength" => json!({"property": prop, "method": ">", "value": [20.0, 0]}),
@@ -428,6 +494,11 @@ pub fn default_rule(prop_in: &str) -> Value {
             PropKind::Date => json!({"property": prop, "method": "within", "value": [30]}),
             PropKind::Set => json!({"property": prop, "method": "intersection", "value": []}),
             PropKind::Number => json!({"property": prop, "method": ">", "value": [0, 0]}),
+            PropKind::Enum => json!({
+                "property": prop,
+                "method": d.methods.first().copied().unwrap_or("equal"),
+                "value": d.options.first().copied().unwrap_or(""),
+            }),
             _ => json!({"property": prop, "method": "contain", "value": ""}),
         },
     }

@@ -39,7 +39,7 @@ struct AIStudioSheet: View {
             SmartCullingEngine.shared.ensureLoaded(for: appState.libraryPath)
             LocalVLMHub.shared.ensureLoaded(for: appState.libraryPath)
         }
-        .onChange(of: appState.libraryPath) { _, nextPath in
+        .troveOnChange(of: appState.libraryPath) { _, nextPath in
             SmartCullingEngine.shared.ensureLoaded(for: nextPath)
             LocalVLMHub.shared.ensureLoaded(for: nextPath)
         }
@@ -86,6 +86,10 @@ private struct AIStudioOverviewTab: View {
     @ObservedObject private var culling: SmartCullingEngine
     @ObservedObject private var vlm: LocalVLMHub
     @ObservedObject private var bgQueue: BackgroundAIQueue
+    @ObservedObject private var transcription: MediaTranscriptionManager
+
+    @ViewState private var activeCopilotWorkflow: VLMWorkflowKind? = nil
+    @ViewState private var isReconcilingAIGC: Bool = false
 
     init(appState: AppState, onDismiss: @escaping () -> Void) {
         self.appState = appState
@@ -97,6 +101,7 @@ private struct AIStudioOverviewTab: View {
         self._culling = ObservedObject(wrappedValue: SmartCullingEngine.shared)
         self._vlm = ObservedObject(wrappedValue: LocalVLMHub.shared)
         self._bgQueue = ObservedObject(wrappedValue: appState.backgroundAIQueue)
+        self._transcription = ObservedObject(wrappedValue: MediaTranscriptionManager.shared)
     }
 
     private enum PrimaryCTA {
@@ -146,7 +151,7 @@ private struct AIStudioOverviewTab: View {
         if missing.count >= AIModelManager.recommendedPackIds.count {
             return TroveL10n.t(
                 "aistudio.cold.desc_all",
-                fallback: "一键安装语义搜图与人物识别推荐模型，全部离线运行于 Apple 芯片。"
+                fallback: "一键安装语义搜图与人物识别推荐模型，全部在本机 Mac 上离线运行。"
             )
         }
         let names = missing
@@ -169,6 +174,10 @@ private struct AIStudioOverviewTab: View {
                                 .padding(.vertical, 12)
                             AISurfaceDivider()
                             ocrOverviewRow
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+                            AISurfaceDivider()
+                            transcriptionAndLineageRow
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 12)
                         }
@@ -204,6 +213,9 @@ private struct AIStudioOverviewTab: View {
             .padding(20)
         }
         .troveSoftTopScrollEdge()
+        .sheet(item: $activeCopilotWorkflow) { wf in
+            VLMWorkflowSheet(appState: appState, initialWorkflow: wf)
+        }
     }
 
     // MARK: - Top Contextual Area (Mutually Exclusive)
@@ -317,12 +329,17 @@ private struct AIStudioOverviewTab: View {
                     .frame(width: 22)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(TroveL10n.t("aistudio.sem.title", fallback: "画面语义搜图"))
-                        .font(.callout.weight(.medium))
+                    HStack(spacing: 6) {
+                        Text(TroveL10n.t("aistudio.sem.title", fallback: "画面语义搜图"))
+                            .font(.callout.weight(.medium))
+                        if semantic.isRustVecIndexActive || semantic.isRustKeyframeVecIndexActive {
+                            AIStatusBadge(TroveL10n.t("aistudio.badge.mmap_vec", fallback: "Rust mmap 向量分区"), style: .neutral)
+                        }
+                    }
 
                     Text(TroveL10n.t(
                         "aistudio.sem.desc",
-                        fallback: "支持图片、视频关键帧、PDF、PSD/RAW 与 3D 全模态语义，及 Scope 预过滤 RRF 混合检索"
+                        fallback: "支持图片、视频切点关键帧、PDF、PSD/RAW 与 3D 全模态语义，及正负向视觉配方检索"
                     ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -353,10 +370,18 @@ private struct AIStudioOverviewTab: View {
                                     forceRebuild: true
                                 )
                             }
-                            Button(TroveL10n.t("aistudio.sem.video_kf", fallback: "编码视频关键帧语义 (8–16 帧)…")) {
+                            Button(TroveL10n.t("aistudio.sem.video_kf", fallback: "编码视频切点关键帧语义…")) {
                                 semantic.indexVideoKeyframes(appState: appState, packId: models.activeSemanticPackId)
                             }
                             .disabled(semantic.isIndexingVideoKeyframes)
+                            Button(TroveL10n.t("aistudio.sem.video_kf_idle", fallback: "将已选/当前视图视频加入闲时切点队列")) {
+                                let ids = selectedOrViewItemIds(limit: 48)
+                                bgQueue.enqueueIdleVideoKeyframes(itemIds: ids, appState: appState)
+                                appState.showToast(
+                                    TroveL10n.f("aistudio.sem.video_kf_idle_toast", fallback: "已将 %d 项加入闲时切点关键帧队列", ids.count)
+                                )
+                            }
+                            .disabled(selectedOrViewItemIds(limit: 48).isEmpty)
                         }
 
                         if hasLib && !isSynced {
@@ -642,6 +667,130 @@ private struct AIStudioOverviewTab: View {
         }
     }
 
+    // MARK: - Search Enhancement: Batch Transcription & AIGC Lineage Reconciliation
+
+    private var transcriptionAndLineageRow: some View {
+        let hasLib = appState.libHandle != nil
+        let isBatchRunning = transcription.isBatchTranscribing
+        let selectedCount = appState.selectedItemIndices.count
+
+        return HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "waveform.and.magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(isBatchRunning ? Color.accentColor : Color.secondary)
+                .frame(width: 22)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(TroveL10n.t("aistudio.tr.title", fallback: "端侧语音转写与 AIGC 血缘对账"))
+                        .font(.callout.weight(.medium))
+                    AIStatusBadge(TroveL10n.t("aistudio.badge.sqlite_fts", fallback: "时间码 FTS5 落库"), style: .neutral)
+                }
+
+                Text(TroveL10n.t(
+                    "aistudio.tr.desc",
+                    fallback: "支持音频与视频批量时间码转写直写 SQLite 全文索引，并自动关联提示词、工作流与生成产物血缘"
+                ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if isBatchRunning {
+                    Text(TroveL10n.f(
+                        "aistudio.tr.batch_progress",
+                        fallback: "正在批量转写 %d / %d（%@）",
+                        transcription.batchProcessedCount,
+                        transcription.batchTotalCount,
+                        transcription.batchCurrentTitle
+                    ))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                } else if bgQueue.lastAIGCLinksReconciledCount > 0 {
+                    Text(TroveL10n.f(
+                        "aistudio.aigc.reconciled_stat",
+                        fallback: "最近一次自动对账已新建 %d 条 AIGC 血缘链接",
+                        bgQueue.lastAIGCLinksReconciledCount
+                    ))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(TroveL10n.t("aistudio.tr.idle_hint", fallback: "可批量队列转写音视频，或触发全库 AIGC 血缘对账"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer(minLength: 10)
+
+            HStack(spacing: 8) {
+                if isBatchRunning {
+                    Button(TroveL10n.t("common.pause", fallback: "暂停")) {
+                        transcription.cancelBatchTranscription()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button(
+                        selectedCount > 0
+                            ? TroveL10n.f("aistudio.tr.batch_sel", fallback: "转写已选 (%d)", selectedCount)
+                            : TroveL10n.t("aistudio.tr.batch_view", fallback: "转写当前视图")
+                    ) {
+                        let targets = selectedOrViewItemIndices(limit: 48)
+                        transcription.enqueueBatchTranscription(itemIndices: targets, appState: appState)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!hasLib)
+                }
+
+                Button {
+                    isReconcilingAIGC = true
+                    Task {
+                        _ = await appState.reconcileAIGCLinks(dryRun: false, showToast: true)
+                        isReconcilingAIGC = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isReconcilingAIGC { ProgressView().controlSize(.mini) }
+                        Text(TroveL10n.t("aistudio.aigc.reconcile_btn", fallback: "血缘对账"))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!hasLib || !appState.isWritable || isReconcilingAIGC)
+                .help(
+                    !appState.isWritable && hasLib
+                        ? appState.readOnlyReasonMessage
+                        : TroveL10n.t("aistudio.aigc.reconcile_help", fallback: "扫描素材 AI 生成参数并自动补建 Prompt / 工作流 / 产物血缘链接")
+                )
+            }
+        }
+    }
+
+    private func selectedOrViewItemIndices(limit: Int) -> [UInt32] {
+        let selected = appState.orderedSelectedIndices()
+        if !selected.isEmpty {
+            return Array(selected.prefix(limit))
+        }
+        guard let qh = appState.queryHandle, qh.total > 0 else { return [] }
+        let cap = min(qh.total, limit)
+        var out: [UInt32] = []
+        out.reserveCapacity(cap)
+        for p in 0..<cap {
+            if let idx = qh.itemIdx(at: p) { out.append(idx) }
+        }
+        return out
+    }
+
+    private func selectedOrViewItemIds(limit: Int) -> [String] {
+        guard let lib = appState.libHandle else { return [] }
+        return selectedOrViewItemIndices(limit: limit).compactMap { idx in
+            guard let iid = lib.itemId(itemIdx: idx), !iid.isEmpty else { return nil }
+            return iid
+        }
+    }
+
     // MARK: - Smart Culling (0 MB Built-in)
 
     private var smartCullingOverviewRow: some View {
@@ -784,78 +933,132 @@ private struct AIStudioOverviewTab: View {
         let hasLib = appState.libHandle != nil
         let selectedCount = appState.selectedItemIndices.count
 
-        return HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "brain.head.profile")
-                .font(.system(size: 15, weight: .medium))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(vlm.isEnriching ? Color.accentColor : Color.secondary)
-                .frame(width: 22)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "brain.head.profile")
+                    .font(.system(size: 15, weight: .medium))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(vlm.isEnriching ? Color.accentColor : Color.secondary)
+                    .frame(width: 22)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(TroveL10n.t("aistudio.vlm.title", fallback: "端侧多模态 VLM 理解"))
-                        .font(.callout.weight(.medium))
-                    AIStatusBadge(vlm.backend.shortLabel, style: .accent)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(TroveL10n.t("aistudio.vlm.title", fallback: "端侧多模态 VLM 理解与创意副驾"))
+                            .font(.callout.weight(.medium))
+                        AIStatusBadge(vlm.backend.shortLabel, style: .accent)
+                    }
+
+                    #if arch(x86_64)
+                    Text(TroveL10n.t(
+                        "aistudio.vlm.desc_v2_intel",
+                        fallback: "直连本机 Ollama · LM Studio（127.0.0.1 回环），富化直写 SQLite 并驱动 4 条确定性创意流水线"
+                    ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    #else
+                    Text(TroveL10n.t(
+                        "aistudio.vlm.desc_v2",
+                        fallback: "直连本机 Ollama · LM Studio · mlx-vlm（127.0.0.1 回环），富化直写 SQLite 并驱动 4 条确定性创意流水线"
+                    ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    #endif
+
+                    Text(
+                        vlm.enrichedCount > 0
+                            ? TroveL10n.f(
+                                "aistudio.vlm.enriched",
+                                fallback: "已结构化理解 %@ 项素材（不污染手工标签）",
+                                TroveFormat.count(vlm.enrichedCount)
+                            )
+                            : TroveL10n.t("aistudio.vlm.privacy", fallback: "仅限本机回环与端侧推理，严守隐私边界")
+                    )
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
 
-                Text(TroveL10n.t(
-                    "aistudio.vlm.desc",
-                    fallback: "推荐直连本机 Ollama · LM Studio · mlx-vlm（127.0.0.1 回环），或使用 Apple FoundationModels 生成独立描述与 Shadow Tags"
-                ))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Spacer(minLength: 10)
 
-                Text(
-                    vlm.enrichedCount > 0
-                        ? TroveL10n.f(
-                            "aistudio.vlm.enriched",
-                            fallback: "已结构化理解 %@ 项素材（不污染手工标签）",
-                            TroveFormat.count(vlm.enrichedCount)
+                HStack(spacing: 8) {
+                    if vlm.isEnriching {
+                        Button(TroveL10n.t("common.pause", fallback: "暂停")) {
+                            vlm.cancelEnrichment()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button(
+                            selectedCount > 0
+                                ? TroveL10n.f("aistudio.vlm.enrich_sel", fallback: "理解已选 (%d)", selectedCount)
+                                : TroveL10n.t("aistudio.vlm.open_copilot", fallback: "创意副驾…")
+                        ) {
+                            if selectedCount > 0 {
+                                vlm.enrichItems(itemIndices: appState.orderedSelectedIndices(), appState: appState)
+                            } else {
+                                activeCopilotWorkflow = .smartQuery
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!hasLib)
+                        .accessibilityLabel(
+                            selectedCount > 0
+                                ? TroveL10n.t("aistudio.vlm.enrich_sel_a11y", fallback: "使用 Local VLM 分析当前选中的素材")
+                                : TroveL10n.t("aistudio.vlm.open_copilot_a11y", fallback: "打开端侧 VLM 创意副驾")
                         )
-                        : TroveL10n.t("aistudio.vlm.privacy", fallback: "仅限本机回环与端侧推理，严守隐私边界")
-                )
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 10)
-
-            HStack(spacing: 8) {
-                if vlm.isEnriching {
-                    Button(TroveL10n.t("common.pause", fallback: "暂停")) {
-                        vlm.cancelEnrichment()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                } else {
-                    Button(
-                        selectedCount > 0
-                            ? TroveL10n.f("aistudio.vlm.enrich_sel", fallback: "理解已选 (%d)", selectedCount)
-                            : TroveL10n.t("aistudio.vlm.config_btn", fallback: "配置引擎…")
-                    ) {
-                        if selectedCount > 0 {
-                            vlm.enrichItems(itemIndices: appState.orderedSelectedIndices(), appState: appState)
-                        } else {
+
+                    Menu {
+                        ForEach(VLMWorkflowKind.allCases) { wf in
+                            Button(wf.title) {
+                                activeCopilotWorkflow = wf
+                            }
+                            .disabled(!hasLib)
+                        }
+                        Divider()
+                        Button(TroveL10n.t("aistudio.vlm.idle_enqueue", fallback: "将已选/当前视图加入闲时 VLM 队列")) {
+                            let ids = selectedOrViewItemIds(limit: 32)
+                            bgQueue.enqueueIdleVLMEnrichment(itemIds: ids, appState: appState)
+                            appState.showToast(
+                                TroveL10n.f("aistudio.vlm.idle_enqueue_toast", fallback: "已将 %d 项加入闲时 VLM 富化队列", ids.count)
+                            )
+                        }
+                        .disabled(!hasLib || selectedOrViewItemIds(limit: 32).isEmpty)
+                        Button(TroveL10n.t("aistudio.vlm.config_btn", fallback: "配置引擎…")) {
                             appState.aiStudioTab = .settings
                         }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(width: 24, height: 24)
+                    .help(TroveL10n.t("aistudio.vlm.more_help", fallback: "更多端侧 VLM 与创意副驾选项"))
+                    .accessibilityLabel(TroveL10n.t("aistudio.vlm.more_help", fallback: "更多端侧 VLM 与创意副驾选项"))
+                }
+            }
+
+            // 4 deterministic VLM Creative Copilot workflows (strictly 127.0.0.1 loopback)
+            HStack(spacing: 6) {
+                ForEach(VLMWorkflowKind.allCases) { wf in
+                    Button {
+                        activeCopilotWorkflow = wf
+                    } label: {
+                        Label(wf.title, systemImage: wf.systemImage)
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(selectedCount > 0 && !hasLib)
-                    .accessibilityLabel(
-                        selectedCount > 0
-                            ? TroveL10n.t("aistudio.vlm.enrich_sel_a11y", fallback: "使用 Local VLM 分析当前选中的素材")
-                            : TroveL10n.t("aistudio.vlm.config_a11y", fallback: "前往配置 Local VLM 引擎")
-                    )
+                    .controlSize(.mini)
+                    .disabled(!hasLib)
+                    .help(wf.subtitle)
                 }
-
-                Button(TroveL10n.t("settings.window.title", fallback: "设置")) {
-                    appState.aiStudioTab = .settings
-                }
-                .buttonStyle(.borderless)
-                .font(.caption)
-                .foregroundStyle(.secondary)
             }
+            .padding(.leading, 34)
         }
     }
 
@@ -876,12 +1079,17 @@ private struct AIStudioOverviewTab: View {
                     .frame(width: 22)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(TroveL10n.t("aistudio.face.title", fallback: "人物识别与聚类"))
-                        .font(.callout.weight(.medium))
+                    HStack(spacing: 6) {
+                        Text(TroveL10n.t("aistudio.face.title", fallback: "人物识别与聚类"))
+                            .font(.callout.weight(.medium))
+                        if face.isRustFaceVecIndexActive {
+                            AIStatusBadge(TroveL10n.t("aistudio.badge.mmap_vec", fallback: "Rust mmap 向量分区"), style: .neutral)
+                        }
+                    }
 
                     Text(TroveL10n.t(
                         "aistudio.face.desc",
-                        fallback: "支持 RAW 与 500 张检查点续扫、稀疏近邻图聚类与正脸封面优选"
+                        fallback: "支持 RAW 与 500 张检查点续扫、Rust mmap 向量分区聚类与正脸封面优选"
                     ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1139,7 +1347,7 @@ private struct AIStudioOverviewTab: View {
                 .foregroundStyle(.tertiary)
             Text(TroveL10n.t(
                 "aistudio.privacy_note",
-                fallback: "所有智能分析均在本地 Apple 芯片上离线完成，严守文件夹隐私边界，不会上传任何素材，也不会修改原始资产文件。"
+                fallback: "所有智能分析均在本机 Mac 上离线完成，严守文件夹隐私边界，不会上传任何素材，也不会修改原始资产文件。"
             ))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1265,15 +1473,23 @@ private struct AIStudioModelsTab: View {
 
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
+                                        #if arch(x86_64)
                                         Text(TroveL10n.t(
-                                            "aistudio.models.vlm_rec_title",
+                                            "aistudio.models.vlm_rec_title_v2_intel",
+                                            fallback: "直连本机 Ollama（亦兼容 LM Studio）"
+                                        ))
+                                            .font(.callout.weight(.medium))
+                                        #else
+                                        Text(TroveL10n.t(
+                                            "aistudio.models.vlm_rec_title_v2",
                                             fallback: "直连本机 Ollama（亦兼容 LM Studio · mlx-vlm）"
                                         ))
                                             .font(.callout.weight(.medium))
+                                        #endif
                                         AIStatusBadge(TroveL10n.t("aistudio.badge.local_privacy", fallback: "100% 本地隐私"), style: .neutral)
                                     }
                                     Text(TroveL10n.t(
-                                        "aistudio.models.vlm_rec_desc",
+                                        "aistudio.models.vlm_rec_desc_v2",
                                         fallback: "在「设置与存储」即可直连本机 127.0.0.1:11434 Ollama 视觉模型（如 qwen2.5vl / qwen3-vl / gemma3 / llama3.2-vision），绝不上传云端。"
                                     ))
                                         .font(.caption)
@@ -1561,11 +1777,19 @@ private struct AIModelPackRow: View {
                     Text(TroveL10n.f("aistudio.pack.spec_license", fallback: "开源协议：%@", pack.licenseSummary))
                     Text(TroveL10n.f("aistudio.pack.spec_repo", fallback: "模型仓库：%@", pack.repoId))
                     Text(TroveL10n.f("aistudio.pack.spec_tech", fallback: "技术规格：%@", pack.technicalSpecsSummary))
+                    #if arch(x86_64)
+                    Text(
+                        pack.isLocalPrivacyOnly
+                            ? TroveL10n.t("aistudio.pack.spec_privacy_local_intel", fallback: "隐私属性：100% 本机 Mac 离线推理，无云端传输")
+                            : TroveL10n.t("aistudio.pack.spec_privacy_cloud", fallback: "隐私属性：可选云端")
+                    )
+                    #else
                     Text(
                         pack.isLocalPrivacyOnly
                             ? TroveL10n.t("aistudio.pack.spec_privacy_local", fallback: "隐私属性：100% 本机 Apple Silicon 离线推理，无云端传输")
                             : TroveL10n.t("aistudio.pack.spec_privacy_cloud", fallback: "隐私属性：可选云端")
                     )
+                    #endif
                     Text(
                         pack.hasPinnedSHA256
                             ? "完整性校验：已锁定 SHA-256 摘要强制比对"
@@ -1888,9 +2112,15 @@ private struct AIStudioSettingsTab: View {
                         VStack(alignment: .leading, spacing: 1.5) {
                             Text(TroveL10n.t("aistudio.sched.thermal_title", fallback: "高热状态 (.serious / .critical) 自动暂停后台 AI"))
                                 .font(.callout)
+                            #if arch(x86_64)
+                            Text(TroveL10n.t("aistudio.sched.thermal_desc_intel", fallback: "实时监听 Mac 温度状态，过热时自动暂停并在降温后恢复"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            #else
                             Text(TroveL10n.t("aistudio.sched.thermal_desc", fallback: "实时监听 Apple Silicon 温度状态，过热时自动暂停并在降温后恢复"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            #endif
                         }
                     }
                     .padding(.horizontal, 14)
@@ -1918,9 +2148,15 @@ private struct AIStudioSettingsTab: View {
                         VStack(alignment: .leading, spacing: 1.5) {
                             Text(TroveL10n.t("aistudio.sched.interact_title", fallback: "120Hz 滚动与缩放交互期间自动让路"))
                                 .font(.callout)
+                            #if arch(x86_64)
+                            Text(TroveL10n.t("aistudio.sched.interact_desc_intel", fallback: "交互期间自动降低后台 CoreML 并发，避免争抢 Metal 渲染队列"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            #else
                             Text(TroveL10n.t("aistudio.sched.interact_desc", fallback: "CoreML 优先调度至 ANE，避免争抢 Metal 渲染队列"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            #endif
                         }
                     }
                     .padding(.horizontal, 14)
@@ -1955,6 +2191,12 @@ private struct AIStudioSettingsTab: View {
                                     Toggle(TroveL10n.t("aistudio.sched.opt_cull", fallback: "AI 辅助审片"), isOn: $scheduler.autoEnqueueSmartCulling)
                                         .toggleStyle(.checkbox)
                                 }
+                                HStack(spacing: 16) {
+                                    Toggle(TroveL10n.t("aistudio.sched.opt_vidkf", fallback: "视频切点关键帧（闲时）"), isOn: $scheduler.autoEnqueueVideoKeyframes)
+                                        .toggleStyle(.checkbox)
+                                    Toggle(TroveL10n.t("aistudio.sched.opt_vlm", fallback: "Local VLM 理解（闲时）"), isOn: $scheduler.autoEnqueueLocalVLM)
+                                        .toggleStyle(.checkbox)
+                                }
                             }
                             .font(.caption)
                             .padding(.leading, 22)
@@ -1973,13 +2215,23 @@ private struct AIStudioSettingsTab: View {
         let isLoopbackSafe = LocalVLMHub.isStrictlyLoopbackURL(vlm.effectiveEndpoint)
 
         return VStack(alignment: .leading, spacing: 8) {
+            #if arch(x86_64)
             AISectionHeader(
                 TroveL10n.t("aistudio.vlmcfg.sec", fallback: "Local VLM 引擎配置"),
                 subtitle: TroveL10n.t(
-                    "aistudio.vlmcfg.sec_sub",
+                    "aistudio.vlmcfg.sec_sub_v2_intel",
+                    fallback: "聚焦本机 Ollama（127.0.0.1:11434），亦支持 LM Studio 回环服务，零云端上传（mlx-vlm 仅限 Apple Silicon）"
+                )
+            )
+            #else
+            AISectionHeader(
+                TroveL10n.t("aistudio.vlmcfg.sec", fallback: "Local VLM 引擎配置"),
+                subtitle: TroveL10n.t(
+                    "aistudio.vlmcfg.sec_sub_v2",
                     fallback: "聚焦本机 Ollama（127.0.0.1:11434），亦支持 LM Studio 与 mlx-vlm 回环服务，零云端上传"
                 )
             )
+            #endif
             AISurfaceCard(padded: false) {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .center, spacing: 12) {
@@ -1987,9 +2239,20 @@ private struct AIStudioSettingsTab: View {
                             .font(.callout)
                         Spacer(minLength: 8)
                         Picker(TroveL10n.t("aistudio.vlmcfg.backend", fallback: "推理后端"), selection: $vlm.backend) {
+                            #if arch(x86_64)
+                            ForEach(LocalVLMBackend.allCases.filter { $0 != .mlxVLM || vlm.backend == .mlxVLM }) { bk in
+                                if bk == .mlxVLM {
+                                    Text(TroveL10n.t("aistudio.vlmcfg.mlx_apple_silicon_only", fallback: "mlx-vlm（仅限 Apple Silicon）"))
+                                        .tag(bk)
+                                } else {
+                                    Text(bk.label).tag(bk)
+                                }
+                            }
+                            #else
                             ForEach(LocalVLMBackend.allCases) { bk in
                                 Text(bk.label).tag(bk)
                             }
+                            #endif
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
@@ -2073,7 +2336,11 @@ private struct AIStudioSettingsTab: View {
                             .controlSize(.small)
                             .fixedSize()
                             .disabled(vlm.isProbing)
+                            #if arch(x86_64)
+                            .accessibilityLabel(TroveL10n.t("aistudio.vlmcfg.probe_a11y_intel", fallback: "自动探测本机 Ollama 和 LM Studio 服务"))
+                            #else
                             .accessibilityLabel(TroveL10n.t("aistudio.vlmcfg.probe_a11y", fallback: "自动探测本机 Ollama、LM Studio 和 mlx-vlm 服务"))
+                            #endif
 
                             Button(TroveL10n.t("aistudio.vlmcfg.test", fallback: "测试连接")) {
                                 Task {

@@ -111,12 +111,16 @@ enum ClipboardService {
 
     @MainActor
     static func canCopy(from appState: AppState) -> Bool {
+        guard !PrivacyVaultController.shared.isPrivacyShieldActive else { return false }
         guard appState.libHandle != nil else { return false }
         return !appState.selectedItemIndices.isEmpty || appState.primarySelectedIndex != nil
     }
 
+    private static let maxPlainTextPasteBytes = 262_144
+
     @MainActor
     static func canPaste(from pasteboard: NSPasteboard = .general) -> Bool {
+        guard !PrivacyVaultController.shared.isPrivacyShieldActive else { return false }
         let types = Set(pasteboard.types ?? [])
         let directTypes: [NSPasteboard.PasteboardType] = [
             .fileURL, .png, heicType, jpegType, gifType, webpType, .tiff, svgType, .pdf, urlType,
@@ -126,6 +130,10 @@ enum ClipboardService {
         }
         if types.contains(.string), let str = pasteboard.string(forType: .string) {
             if extractSVGFromPlainText(str) != nil || extractValidRemoteHTTPURL(str) != nil {
+                return true
+            }
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed.utf8.count <= maxPlainTextPasteBytes {
                 return true
             }
         }
@@ -142,6 +150,9 @@ enum ClipboardService {
         pasteboard: NSPasteboard = .general,
         showToast: Bool = true
     ) -> ClipboardCopyResult {
+        guard !PrivacyVaultController.shared.isPrivacyShieldActive else {
+            return ClipboardCopyResult(copiedCount: 0, wroteImageRepresentation: false, wroteSVG: false, wrotePDF: false, message: nil)
+        }
         guard let lib = appState.libHandle else {
             return ClipboardCopyResult(copiedCount: 0, wroteImageRepresentation: false, wroteSVG: false, wrotePDF: false, message: nil)
         }
@@ -500,6 +511,7 @@ enum ClipboardService {
         targetFolderId: String? = nil,
         allowSelfDuplicate: Bool = false
     ) {
+        guard !PrivacyVaultController.shared.isPrivacyShieldActive else { return }
         Task { @MainActor [weak appState] in
             guard let appState else { return }
             _ = await paste(
@@ -521,6 +533,9 @@ enum ClipboardService {
         allowSelfDuplicate: Bool = false,
         showToast: Bool = true
     ) async -> ClipboardPasteResult {
+        guard !PrivacyVaultController.shared.isPrivacyShieldActive else {
+            return ClipboardPasteResult(handled: false, source: nil, importedCount: 0, skippedCount: 0, message: nil)
+        }
         guard let lib = appState.libHandle else {
             let msg = "请先打开资源库再粘贴导入"
             if showToast { appState.showToast(msg) }
@@ -787,9 +802,281 @@ enum ClipboardService {
             )
         }
 
-        let emptyMsg = "剪贴板中没有可导入的图片、文件或链接"
+        // === P5: Plain Text / AI Prompt / Code Snippet / Color Swatch / CSS Gradient (Virtual Asset, In-Place Zero Disk Pollution) ===
+        if let rawText = pasteboard.string(forType: .string) {
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed.utf8.count <= maxPlainTextPasteBytes {
+                if appState.libraryKind == .eagleLegacy {
+                    let msg = TroveL10n.t(
+                        "clipboard.paste.text_requires_v3",
+                        fallback: "轻量文本、Prompt 与色卡粘贴仅支持 Trove (.trovelib) 或原位文件夹库"
+                    )
+                    if showToast { appState.showToast(msg, severity: .info) }
+                    return ClipboardPasteResult(handled: false, source: nil, importedCount: 0, skippedCount: 0, message: msg)
+                }
+
+                let classified = classifyPlainTextPayload(trimmed)
+                let virtualFolders: [String] = {
+                    guard let fid = resolvedFolderId, !fid.isEmpty else { return [] }
+                    let isReadOnlyPhysicalInPlace = (appState.libraryKind == .inPlaceFolder)
+                        && (appState.flatFolders.first(where: { $0.id == fid })?.isPhysicalFS == true)
+                    return isReadOnlyPhysicalInPlace ? [] : [fid]
+                }()
+                let jdir = appState.journalDir
+
+                appState.libraryWatcher?.markSelfWrite()
+                let res = await Task.detached(priority: .userInitiated) {
+                    var bodyJson: [String: Any]? = nil
+                    if let hexes = classified.paletteHexes {
+                        bodyJson = ["colors": hexes]
+                    } else if let css = classified.gradientCSS {
+                        bodyJson = ["css": css]
+                    } else if let lang = classified.codeLang {
+                        bodyJson = ["lang": lang]
+                    }
+                    return lib.createVirtualAsset(
+                        kind: classified.kind,
+                        name: classified.name,
+                        bodyText: classified.bodyText,
+                        bodyJson: bodyJson,
+                        tags: [],
+                        folders: virtualFolders,
+                        url: nil,
+                        journalDir: jdir
+                    )
+                }.value
+                appState.libraryWatcher?.markSelfWrite()
+
+                let ok = FFIJSON.isSuccess(res)
+                let createdId = ((res?["data"] as? [String: Any])?["id"] as? String)
+                    ?? (res?["id"] as? String)
+                if ok && appState.libHandle === lib {
+                    let importedIds = createdId.map { [$0] } ?? []
+                    await appState.applyPostImportRefresh(lib: lib, importedIds: importedIds)
+                    let msg = TroveL10n.f(
+                        "clipboard.paste.virtual_created_fmt",
+                        fallback: "已保存剪贴板%@「%@」",
+                        classified.kind.displayName,
+                        classified.name
+                    )
+                    if showToast { appState.showToast(msg, severity: .success, undoable: true) }
+                    return ClipboardPasteResult(
+                        handled: true,
+                        source: nil,
+                        importedCount: 1,
+                        skippedCount: 0,
+                        message: msg
+                    )
+                } else {
+                    let errMsg = res.flatMap { FFIJSON.nonEmptyStr($0, "message") }
+                        ?? TroveLibraryHandle.lastError()?.displayText
+                        ?? TroveL10n.t("virtual.toast.create_failed", fallback: "创建轻量资产失败")
+                    if showToast { appState.showToast(errMsg, severity: .error) }
+                    return ClipboardPasteResult(
+                        handled: false,
+                        source: nil,
+                        importedCount: 0,
+                        skippedCount: 0,
+                        message: errMsg
+                    )
+                }
+            }
+        }
+
+        let emptyMsg = TroveL10n.t("clipboard.paste.empty", fallback: "剪贴板中没有可导入的图片、文件、链接或文本")
         if showToast { appState.showToast(emptyMsg) }
         return ClipboardPasteResult(handled: false, source: nil, importedCount: 0, skippedCount: 0, message: emptyMsg)
+    }
+
+    // MARK: - Plain-Text Clipboard Classification (Color Swatch / Gradient / AI Prompt / Code / Note)
+
+    private struct ClassifiedPlainTextPayload: Sendable {
+        let kind: VirtualPayloadKind
+        let name: String
+        let bodyText: String
+        let paletteHexes: [String]?
+        let gradientCSS: String?
+        let codeLang: String?
+    }
+
+    private nonisolated static func normalizeHexColorToken(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("#") else { return nil }
+        let hex = String(trimmed.dropFirst())
+        guard hex.count == 3 || hex.count == 6 else { return nil }
+        guard hex.unicodeScalars.allSatisfy({
+            ($0.value >= 48 && $0.value <= 57)
+                || ($0.value >= 65 && $0.value <= 70)
+                || ($0.value >= 97 && $0.value <= 102)
+        }) else { return nil }
+        if hex.count == 3 {
+            let expanded = hex.map { "\($0)\($0)" }.joined()
+            return "#\(expanded.uppercased())"
+        }
+        return "#\(hex.uppercased())"
+    }
+
+    private nonisolated static func titleFromFirstLine(_ text: String, fallback: String) -> String {
+        for rawLine in text.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("```") { continue }
+            while line.hasPrefix("#") {
+                line = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            if !line.isEmpty {
+                if line.count > 44 {
+                    return String(line.prefix(44)) + "…"
+                }
+                return line
+            }
+        }
+        return fallback
+    }
+
+    private nonisolated static func classifyPlainTextPayload(_ trimmed: String) -> ClassifiedPlainTextPayload {
+        // 1) Pure HEX color / color palette (1..32 hex tokens)
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;|/"))
+        let tokens = trimmed.components(separatedBy: separators).filter { !$0.isEmpty }
+        if !tokens.isEmpty && tokens.count <= 32 {
+            let normalized = tokens.compactMap { normalizeHexColorToken($0) }
+            if normalized.count == tokens.count {
+                let uniqueHexes = normalized.reduce(into: [String]()) { acc, h in
+                    if !acc.contains(h) { acc.append(h) }
+                }
+                let name = uniqueHexes.count == 1
+                    ? uniqueHexes[0]
+                    : TroveL10n.f("clipboard.paste.palette_name_fmt", fallback: "色板 (%lld 色)", uniqueHexes.count)
+                return ClassifiedPlainTextPayload(
+                    kind: .palette,
+                    name: name,
+                    bodyText: uniqueHexes.joined(separator: " "),
+                    paletteHexes: uniqueHexes,
+                    gradientCSS: nil,
+                    codeLang: nil
+                )
+            }
+        }
+
+        // 2) CSS Gradient expression
+        let lower = trimmed.lowercased()
+        if (lower.hasPrefix("linear-gradient(") || lower.hasPrefix("radial-gradient(") || lower.hasPrefix("conic-gradient("))
+            && lower.contains(")")
+            && trimmed.count <= 1024
+        {
+            return ClassifiedPlainTextPayload(
+                kind: .gradient,
+                name: TroveL10n.t("clipboard.paste.gradient_name", fallback: "CSS 渐变"),
+                bodyText: trimmed,
+                paletteHexes: nil,
+                gradientCSS: trimmed,
+                codeLang: nil
+            )
+        }
+
+        // 3) AI Prompt Template (Midjourney / SD / ComfyUI / {{variable}} template)
+        let hasTemplateVars = trimmed.contains("{{") && trimmed.contains("}}")
+        let promptMarkers = [
+            "--ar ", "--v ", "--style ", "--stylize", "--chaos ", "--no ", "--sref ", "--cref ",
+            "negative prompt:", "(masterpiece", "best quality,", "ultra-detailed,", "photorealistic,",
+        ]
+        if hasTemplateVars || promptMarkers.contains(where: { lower.contains($0) }) {
+            let name = titleFromFirstLine(
+                trimmed,
+                fallback: TroveL10n.t("clipboard.paste.prompt_name", fallback: "AI 提示词")
+            )
+            return ClassifiedPlainTextPayload(
+                kind: .promptTemplate,
+                name: name,
+                bodyText: trimmed,
+                paletteHexes: nil,
+                gradientCSS: nil,
+                codeLang: nil
+            )
+        }
+
+        // 4) Code Snippet (fenced block or strong multi-line code structure)
+        if trimmed.hasPrefix("```") {
+            let lines = trimmed.components(separatedBy: .newlines)
+            let fenceLang = lines.first.map {
+                String($0.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+            var bodyLines = Array(lines.dropFirst())
+            if let last = bodyLines.last?.trimmingCharacters(in: .whitespaces), last == "```" {
+                bodyLines.removeLast()
+            }
+            let unwrapped = bodyLines.joined(separator: "\n")
+            let name = titleFromFirstLine(
+                unwrapped,
+                fallback: TroveL10n.t("clipboard.paste.code_name", fallback: "代码片段")
+            )
+            return ClassifiedPlainTextPayload(
+                kind: .codeSnippet,
+                name: name,
+                bodyText: unwrapped.isEmpty ? trimmed : unwrapped,
+                paletteHexes: nil,
+                gradientCSS: nil,
+                codeLang: (fenceLang?.isEmpty == false) ? fenceLang : nil
+            )
+        }
+
+        let isMultiLine = trimmed.contains("\n")
+        let codeLangHint: String? = {
+            if trimmed.hasPrefix("#!/") { return "bash" }
+            if (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) {
+                if let d = trimmed.data(using: .utf8), (try? JSONSerialization.jsonObject(with: d)) != nil {
+                    return "json"
+                }
+            }
+            guard isMultiLine else { return nil }
+            if trimmed.contains("func ") && (trimmed.contains("->") || trimmed.contains("struct ") || trimmed.contains("import SwiftUI") || trimmed.contains("import Foundation")) {
+                return "swift"
+            }
+            if trimmed.contains("fn ") && (trimmed.contains("let mut ") || trimmed.contains("pub fn ") || trimmed.contains("impl ")) {
+                return "rust"
+            }
+            if trimmed.contains("def ") && (trimmed.contains(":") && (trimmed.contains("return ") || trimmed.contains("import "))) {
+                return "python"
+            }
+            if (trimmed.contains("const ") || trimmed.contains("function ") || trimmed.contains("export ")) && (trimmed.contains("=>") || trimmed.contains(";")) {
+                return trimmed.contains(": string") || trimmed.contains("interface ") ? "typescript" : "javascript"
+            }
+            if lower.contains("select ") && lower.contains(" from ") {
+                return "sql"
+            }
+            if trimmed.contains("{") && trimmed.contains("}") && trimmed.contains(";") {
+                return "text"
+            }
+            return nil
+        }()
+
+        if let codeLangHint {
+            let name = titleFromFirstLine(
+                trimmed,
+                fallback: TroveL10n.t("clipboard.paste.code_name", fallback: "代码片段")
+            )
+            return ClassifiedPlainTextPayload(
+                kind: .codeSnippet,
+                name: name,
+                bodyText: trimmed,
+                paletteHexes: nil,
+                gradientCSS: nil,
+                codeLang: codeLangHint == "text" ? nil : codeLangHint
+            )
+        }
+
+        // 5) Fallback Plain Text / Copywriting Note
+        let name = titleFromFirstLine(
+            trimmed,
+            fallback: TroveL10n.t("clipboard.paste.note_name", fallback: "剪贴板文本")
+        )
+        return ClassifiedPlainTextPayload(
+            kind: .markdownNote,
+            name: name,
+            bodyText: trimmed,
+            paletteHexes: nil,
+            gradientCSS: nil,
+            codeLang: nil
+        )
     }
 
     // MARK: - TIFF -> PNG Lossless Conversion (Preserving ICC Profile)

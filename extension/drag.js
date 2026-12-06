@@ -73,7 +73,7 @@
     const root = host.attachShadow({ mode: 'open' });
     root.innerHTML = '<style>' + CSS + '</style>' +
       '<div class="card" id="card">' +
-      '<div class="head"><span class="t"><span id="title">' + tr('dragTitle', 'Save to Trove') + '</span><span class="ver">v3</span><span class="dup" id="dupBadge">' + tr('dragInLibrary', 'In Library') + '</span></span><button class="x" id="close">\u00d7</button></div>' +
+      '<div class="head"><span class="t"><span id="title">' + tr('dragTitle', 'Save to Trove') + '</span><span class="ver">v4</span><span class="dup" id="dupBadge">' + tr('dragInLibrary', 'In Library') + '</span></span><button class="x" id="close">\u00d7</button></div>' +
       '<div class="drop" id="drop"><span id="droptext">' + tr('dragDropHere', 'Drop here to save') + '</span><span class="sub" id="lib">' + tr('dragDisconnected', 'Disconnected') + '</span></div>' +
       '<input id="tags" autocomplete="off" placeholder="' + tr('dragTagsPlaceholder', 'Tags (comma-separated, auto-complete)') + '">' +
       '<div class="list" id="list"></div>' +
@@ -270,6 +270,16 @@
         const cx = cv.getContext('2d');
         cx.scale(dpr, dpr);
         cx.drawImage(img, 0, 0, w, h);
+        cv.style.cssText = base + ';width:' + w + 'px;height:' + h + 'px';
+        ghost = cv;
+      } catch (e) { ghost = null; }
+    } else if (src && src.type === 'video-frame' && src.el && src.el.videoWidth > 0 && src.el.videoHeight > 0) {
+      try {
+        const w = 140;
+        const h = Math.max(1, Math.round(src.el.videoHeight * w / src.el.videoWidth));
+        const cv = document.createElement('canvas');
+        cv.width = w; cv.height = h;
+        cv.getContext('2d').drawImage(src.el, 0, 0, w, h);
         cv.style.cssText = base + ';width:' + w + 'px;height:' + h + 'px';
         ghost = cv;
       } catch (e) { ghost = null; }

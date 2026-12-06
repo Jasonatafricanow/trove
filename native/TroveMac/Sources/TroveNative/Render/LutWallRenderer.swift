@@ -49,6 +49,96 @@ enum LUTSourceKind: String, Equatable, Sendable {
     case adobeLook
 }
 
+/// Standard camera Log input color spaces for accurate 3D LUT color management.
+enum LUTInputColorSpace: Int32, CaseIterable, Identifiable, Hashable, Sendable {
+    case sRGB = 0
+    case sonySLog3 = 1
+    case canonCLog2 = 2
+    case appleLog = 3
+    case panasonicVLog = 4
+
+    var id: Int32 { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .sRGB: return "Rec.709 / sRGB"
+        case .sonySLog3: return "S-Log3"
+        case .canonCLog2: return "C-Log2"
+        case .appleLog: return "Apple Log"
+        case .panasonicVLog: return "V-Log"
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .sRGB: return TroveL10n.t("lut.log.srgb", fallback: "Rec.709 / sRGB（直通）")
+        case .sonySLog3: return "Sony S-Log3 / S-Gamut3.Cine"
+        case .canonCLog2: return "Canon C-Log2 / Cinema Gamut"
+        case .appleLog: return "Apple Log / Rec.2020"
+        case .panasonicVLog: return "Panasonic V-Log / V-Gamut"
+        }
+    }
+
+    /// Infers a likely camera Log input color space from a LUT's filename or TITLE metadata.
+    static func detectHint(from text: String) -> LUTInputColorSpace? {
+        let low = text.lowercased()
+        if low.contains("slog3") || low.contains("s-log3") || low.contains("s_log3") || low.contains("sgamut3") {
+            return .sonySLog3
+        }
+        if low.contains("clog2") || low.contains("c-log2") || low.contains("c_log2") || low.contains("canonlog2") {
+            return .canonCLog2
+        }
+        if low.contains("applelog") || low.contains("apple_log") || low.contains("apple-log") || low.contains("apple log") {
+            return .appleLog
+        }
+        if low.contains("vlog") || low.contains("v-log") || low.contains("v_log") || low.contains("vgamut") {
+            return .panasonicVLog
+        }
+        return nil
+    }
+}
+
+/// 3D LUT lattice interpolation algorithm (Tetrahedral default for cinema grading accuracy).
+enum LUTInterpolationMode: Int32, CaseIterable, Identifiable, Hashable, Sendable {
+    case tetrahedral = 0
+    case trilinear = 1
+
+    var id: Int32 { rawValue }
+
+    var label: String {
+        switch self {
+        case .tetrahedral: return TroveL10n.t("lut.interp.tetrahedral", fallback: "四面体插值")
+        case .trilinear: return TroveL10n.t("lut.interp.trilinear", fallback: "三线性插值")
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .tetrahedral: return "Tetra"
+        case .trilinear: return "Trilin"
+        }
+    }
+}
+
+/// Direction for camera Log color management relative to the 3D LUT.
+enum LUTLogPipelineDirection: Int32, CaseIterable, Identifiable, Hashable, Sendable {
+    /// Converts an sRGB/Rec.709 reference image into the selected Camera Log space before applying a Log-input LUT.
+    case encodeRefToLog = 0
+    /// Decodes a Log-encoded camera reference image to Rec.709/sRGB before applying a Rec.709 creative LUT.
+    case decodeLogRefToRec709 = 1
+
+    var id: Int32 { rawValue }
+
+    var label: String {
+        switch self {
+        case .encodeRefToLog:
+            return TroveL10n.t("lut.log_dir.encode_ref", fallback: "底图转 Log 输入")
+        case .decodeLogRefToRec709:
+            return TroveL10n.t("lut.log_dir.decode_ref", fallback: "Log 底图还原 Rec.709")
+        }
+    }
+}
+
 struct LUT3DAsset: Equatable, Sendable {
     let title: String
     let size: Int
@@ -136,7 +226,7 @@ enum LUT3DLoader {
         var halfs: [UInt16] = []
         var floats1D: [SIMD3<Float>] = []
         var parsedEntries = 0
-        let oneHalf = Float16(1.0).bitPattern
+        let oneHalf = TroveFloat16.toBits(1.0)
 
         for rawLine in cubeString.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -214,17 +304,17 @@ enum LUT3DLoader {
                 let cg = max(-1.0, min(8.0, g))
                 let cb = max(-1.0, min(8.0, b))
                 if size3D > 0 {
-                    halfs.append(Float16(cr).bitPattern)
-                    halfs.append(Float16(cg).bitPattern)
-                    halfs.append(Float16(cb).bitPattern)
+                    halfs.append(TroveFloat16.toBits(cr))
+                    halfs.append(TroveFloat16.toBits(cg))
+                    halfs.append(TroveFloat16.toBits(cb))
                     halfs.append(oneHalf)
                 } else if size1D > 0 {
                     floats1D.append(SIMD3<Float>(cr, cg, cb))
                 } else {
                     // Header might appear later or be absent; keep entries for fallback handling
-                    halfs.append(Float16(cr).bitPattern)
-                    halfs.append(Float16(cg).bitPattern)
-                    halfs.append(Float16(cb).bitPattern)
+                    halfs.append(TroveFloat16.toBits(cr))
+                    halfs.append(TroveFloat16.toBits(cg))
+                    halfs.append(TroveFloat16.toBits(cb))
                     halfs.append(oneHalf)
                     floats1D.append(SIMD3<Float>(cr, cg, cb))
                 }
@@ -284,11 +374,11 @@ enum LUT3DLoader {
 
             let denom = Float(outN - 1)
             for b in 0..<outN {
-                let outB = Float16(sampleChannel(Float(b) / denom, extract: \.z)).bitPattern
+                let outB = TroveFloat16.toBits(sampleChannel(Float(b) / denom, extract: \.z))
                 for g in 0..<outN {
-                    let outG = Float16(sampleChannel(Float(g) / denom, extract: \.y)).bitPattern
+                    let outG = TroveFloat16.toBits(sampleChannel(Float(g) / denom, extract: \.y))
                     for r in 0..<outN {
-                        let outR = Float16(sampleChannel(Float(r) / denom, extract: \.x)).bitPattern
+                        let outR = TroveFloat16.toBits(sampleChannel(Float(r) / denom, extract: \.x))
                         cubeHalfs.append(outR)
                         cubeHalfs.append(outG)
                         cubeHalfs.append(outB)
@@ -416,7 +506,7 @@ enum LUT3DLoader {
         // Transpose Autodesk `.3dl` B-fastest `(r * N + g) * N + b` -> Metal R-fastest `(b * N + g) * N + r`
         let total = size * size * size
         var halfs = [UInt16](repeating: 0, count: total * 4)
-        let oneHalf = Float16(1.0).bitPattern
+        let oneHalf = TroveFloat16.toBits(1.0)
 
         for r in 0..<size {
             for g in 0..<size {
@@ -424,9 +514,9 @@ enum LUT3DLoader {
                     let srcIdx = (r * size + g) * size + b
                     let v = triplets[srcIdx]
                     let dstOff = ((b * size + g) * size + r) * 4
-                    halfs[dstOff + 0] = Float16(max(-1.0, min(8.0, v.x * invScale))).bitPattern
-                    halfs[dstOff + 1] = Float16(max(-1.0, min(8.0, v.y * invScale))).bitPattern
-                    halfs[dstOff + 2] = Float16(max(-1.0, min(8.0, v.z * invScale))).bitPattern
+                    halfs[dstOff + 0] = TroveFloat16.toBits(max(-1.0, min(8.0, v.x * invScale)))
+                    halfs[dstOff + 1] = TroveFloat16.toBits(max(-1.0, min(8.0, v.y * invScale)))
+                    halfs[dstOff + 2] = TroveFloat16.toBits(max(-1.0, min(8.0, v.z * invScale)))
                     halfs[dstOff + 3] = oneHalf
                 }
             }
@@ -473,7 +563,7 @@ enum LUT3DLoader {
             throw LUT3DError.truncatedData(expected: expected, actual: 0)
         }
 
-        let oneHalf = Float16(1.0).bitPattern
+        let oneHalf = TroveFloat16.toBits(1.0)
         var halfs: [UInt16] = []
         halfs.reserveCapacity(expected * 4)
 
@@ -487,9 +577,9 @@ enum LUT3DLoader {
                 if let r = Float(tokens[idx]), let g = Float(tokens[idx + 1]), let b = Float(tokens[idx + 2]),
                    r.isFinite, g.isFinite, b.isFinite
                 {
-                    halfs.append(Float16(max(-1.0, min(8.0, r))).bitPattern)
-                    halfs.append(Float16(max(-1.0, min(8.0, g))).bitPattern)
-                    halfs.append(Float16(max(-1.0, min(8.0, b))).bitPattern)
+                    halfs.append(TroveFloat16.toBits(max(-1.0, min(8.0, r))))
+                    halfs.append(TroveFloat16.toBits(max(-1.0, min(8.0, g))))
+                    halfs.append(TroveFloat16.toBits(max(-1.0, min(8.0, b))))
                     halfs.append(oneHalf)
                     parsedEntries += 1
                     idx += 3
@@ -527,9 +617,9 @@ enum LUT3DLoader {
                 let cr = r.isFinite ? max(-1.0, min(8.0, r)) : 0.0
                 let cg = g.isFinite ? max(-1.0, min(8.0, g)) : 0.0
                 let cb = b.isFinite ? max(-1.0, min(8.0, b)) : 0.0
-                halfs.append(Float16(cr).bitPattern)
-                halfs.append(Float16(cg).bitPattern)
-                halfs.append(Float16(cb).bitPattern)
+                halfs.append(TroveFloat16.toBits(cr))
+                halfs.append(TroveFloat16.toBits(cg))
+                halfs.append(TroveFloat16.toBits(cb))
                 halfs.append(oneHalf)
             }
         }
@@ -575,9 +665,9 @@ enum LUT3DLoader {
                 for r in 0..<n {
                     let idR = Float(r) / denom
                     let off = ((b * n + g) * n + r) * 4
-                    let lutR = Float(Float16(bitPattern: pixels[off + 0]))
-                    let lutG = Float(Float16(bitPattern: pixels[off + 1]))
-                    let lutB = Float(Float16(bitPattern: pixels[off + 2]))
+                    let lutR = TroveFloat16.fromBits(pixels[off + 0])
+                    let lutG = TroveFloat16.fromBits(pixels[off + 1])
+                    let lutB = TroveFloat16.fromBits(pixels[off + 2])
                     let outR = idR + (lutR - idR) * t
                     let outG = idG + (lutG - idG) * t
                     let outB = idB + (lutB - idB) * t
@@ -758,14 +848,14 @@ enum LUT3DLoader {
         let clamped = max(2, min(65, n))
         var halfs: [UInt16] = []
         halfs.reserveCapacity(clamped * clamped * clamped * 4)
-        let oneHalf = Float16(1.0).bitPattern
+        let oneHalf = TroveFloat16.toBits(1.0)
         let denom = Float(clamped - 1)
         for b in 0..<clamped {
             for g in 0..<clamped {
                 for r in 0..<clamped {
-                    halfs.append(Float16(Float(r) / denom).bitPattern)
-                    halfs.append(Float16(Float(g) / denom).bitPattern)
-                    halfs.append(Float16(Float(b) / denom).bitPattern)
+                    halfs.append(TroveFloat16.toBits(Float(r) / denom))
+                    halfs.append(TroveFloat16.toBits(Float(g) / denom))
+                    halfs.append(TroveFloat16.toBits(Float(b) / denom))
                     halfs.append(oneHalf)
                 }
             }
@@ -783,7 +873,7 @@ enum LUT3DLoader {
         let n = 17
         var halfs: [UInt16] = []
         halfs.reserveCapacity(n * n * n * 4)
-        let oneHalf = Float16(1.0).bitPattern
+        let oneHalf = TroveFloat16.toBits(1.0)
         let denom = Float(n - 1)
         func curve(_ x: Float) -> Float {
             let s = max(0, min(1, (x - 0.07) / 0.86))
@@ -800,9 +890,9 @@ enum LUT3DLoader {
                     rv = max(0, min(1, luma + (rv - luma) * 1.16))
                     gv = max(0, min(1, luma + (gv - luma) * 1.16))
                     bv = max(0, min(1, luma + (bv - luma) * 1.16))
-                    halfs.append(Float16(rv).bitPattern)
-                    halfs.append(Float16(gv).bitPattern)
-                    halfs.append(Float16(bv).bitPattern)
+                    halfs.append(TroveFloat16.toBits(rv))
+                    halfs.append(TroveFloat16.toBits(gv))
+                    halfs.append(TroveFloat16.toBits(bv))
                     halfs.append(oneHalf)
                 }
             }
@@ -828,7 +918,7 @@ enum LUT3DLoader {
         desc.depth = n
         desc.mipmapLevelCount = 1
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         let bytesPerRow = n * 4 * MemoryLayout<UInt16>.stride
         let bytesPerImage = bytesPerRow * n
@@ -876,7 +966,7 @@ enum LUT3DLoader {
             mipmapped: false
         )
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         let bytesPerRow = stripW * 4 * MemoryLayout<UInt16>.stride
         strip.withUnsafeBytes { raw in
@@ -924,10 +1014,16 @@ final class LutWallRenderer: @unchecked Sendable {
         let lutPath: String
         let refKey: String
         let intensityPct: Int
+        let inputSpaceRaw: Int32
+        let interpolationRaw: Int32
+        let logDirectionRaw: Int32
     }
     private let tileCache = BoundedLRUCache<TileKey, MTLTexture>(maxCount: 64)
     private var latestTileByPath: [String: MTLTexture] = [:]
     private var tileInFlight: Set<TileKey> = []
+    private var activeInputColorSpace: LUTInputColorSpace = .sRGB
+    private var activeInterpolationMode: LUTInterpolationMode = .tetrahedral
+    private var activeLogDirection: LUTLogPipelineDirection = .encodeRefToLog
     private var offscreenQueue: MTLCommandQueue? = nil
     private var offscreenPipelineP3: MTLRenderPipelineState? = nil
     private var offscreenPipelineSRGBExport: MTLRenderPipelineState? = nil
@@ -1130,6 +1226,301 @@ final class LutWallRenderer: @unchecked Sendable {
         }
     }
 
+    // MARK: - Color Management Controls & Shared Tetrahedral + Camera Log MSL
+
+    var inputColorSpace: LUTInputColorSpace {
+        lock.withLock { activeInputColorSpace }
+    }
+
+    var interpolationMode: LUTInterpolationMode {
+        lock.withLock { activeInterpolationMode }
+    }
+
+    var logPipelineDirection: LUTLogPipelineDirection {
+        lock.withLock { activeLogDirection }
+    }
+
+    func setColorManagement(
+        inputSpace: LUTInputColorSpace,
+        interpolation: LUTInterpolationMode = .tetrahedral,
+        logDirection: LUTLogPipelineDirection = .encodeRefToLog
+    ) {
+        let changed: Bool = lock.withLock {
+            let diff = (activeInputColorSpace != inputSpace)
+                || (activeInterpolationMode != interpolation)
+                || (activeLogDirection != logDirection)
+            if diff {
+                activeInputColorSpace = inputSpace
+                activeInterpolationMode = interpolation
+                activeLogDirection = logDirection
+                referenceGeneration &+= 1
+                clearTileCacheLocked()
+            }
+            return diff
+        }
+        if changed {
+            tileRenderQueue.cancelAllOperations()
+        }
+    }
+
+    /// Reusable Metal Shading Language library implementing:
+    /// 1. Exact 6-tetrahedron 3D LUT interpolation (`sampleLUT3DTetrahedral`) + trilinear fallback
+    /// 2. Whitepaper-accurate Camera Log OETF/EOTF & wide-gamut matrices for Sony S-Log3, Canon C-Log2, Apple Log, Panasonic V-Log
+    static let tetrahedralAndLogMSL: String = """
+    // D65 Linear sRGB / Rec.709 -> Wide Camera Gamut 3x3 Matrices (column-major)
+    constant float3x3 kRec709ToSGamut3Cine = float3x3(
+        float3(0.5990839, 0.0956108, 0.0247228),
+        float3(0.2489255, 0.7773680, 0.0987696),
+        float3(0.1519906, 0.1270212, 0.8765076)
+    );
+    constant float3x3 kSGamut3CineToRec709 = float3x3(
+        float3( 1.7713010, -0.2141417, -0.0259112),
+        float3(-0.5621712,  1.3806730, -0.1419139),
+        float3(-0.2091298, -0.1665313,  1.1678251)
+    );
+
+    constant float3x3 kRec709ToCanonCinema = float3x3(
+        float3(0.5630100, 0.0674280, 0.0085160),
+        float3(0.3401470, 0.8588930, 0.0977270),
+        float3(0.0968430, 0.0736790, 0.8937570)
+    );
+    constant float3x3 kCanonCinemaToRec709 = float3x3(
+        float3( 1.8726658, -0.1460890, -0.0018508),
+        float3(-0.7330789,  1.2339447, -0.1277624),
+        float3(-0.1395869, -0.0878557,  1.1296132)
+    );
+
+    constant float3x3 kRec709ToRec2020 = float3x3(
+        float3(0.6274039, 0.0690973, 0.0163914),
+        float3(0.3292830, 0.9195404, 0.0880133),
+        float3(0.0433131, 0.0113623, 0.8955953)
+    );
+    constant float3x3 kRec2020ToRec709 = float3x3(
+        float3( 1.6604910, -0.1245505, -0.0181508),
+        float3(-0.5876411,  1.1328999, -0.1005789),
+        float3(-0.0728499, -0.0083494,  1.1187297)
+    );
+
+    constant float3x3 kRec709ToVGamut = float3x3(
+        float3(0.5944500, 0.0884760, 0.0258180),
+        float3(0.2966820, 0.8342480, 0.0928560),
+        float3(0.1088680, 0.0772760, 0.8813260)
+    );
+    constant float3x3 kVGamutToRec709 = float3x3(
+        float3( 1.7875186, -0.1862598, -0.0327615),
+        float3(-0.6305196,  1.2757438, -0.1157941),
+        float3(-0.1569990, -0.0894840,  1.1485556)
+    );
+
+    inline float3 lutSrgbToLinear(float3 c) {
+        float3 clamped = clamp(c, 0.0, 1.0);
+        float3 lo = clamped / 12.92;
+        float3 hi = pow((clamped + 0.055) / 1.055, float3(2.4));
+        return select(hi, lo, clamped <= 0.04045);
+    }
+
+    inline float3 lutLinearToSrgb(float3 c) {
+        float3 clamped = clamp(c, 0.0, 1.0);
+        float3 lo = clamped * 12.92;
+        float3 hi = 1.055 * pow(clamped, float3(1.0 / 2.4)) - 0.055;
+        return select(hi, lo, clamped <= 0.0031308);
+    }
+
+    inline float encodeSLog3(float x) {
+        if (x >= 0.01125) {
+            return (420.0 + log10(max(1e-6, (x + 0.01) / 0.19)) * 261.5) / 1023.0;
+        }
+        return (x * (171.2102946929 - 95.0) / 0.01125 + 95.0) / 1023.0;
+    }
+
+    inline float decodeSLog3(float y) {
+        float cut = 171.2102946929 / 1023.0;
+        if (y >= cut) {
+            return pow(10.0, (y * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01;
+        }
+        return (y * 1023.0 - 95.0) * 0.01125 / (171.2102946929 - 95.0);
+    }
+
+    inline float encodeCLog2(float x) {
+        const float c0 = 0.092864125;
+        const float c1 = 0.24136077;
+        const float c2 = 87.099375;
+        if (x >= 0.0) {
+            return c1 * log10(c2 * x + 1.0) + c0;
+        }
+        return -c1 * log10(-c2 * x + 1.0) + c0;
+    }
+
+    inline float decodeCLog2(float y) {
+        const float c0 = 0.092864125;
+        const float c1 = 0.24136077;
+        const float c2 = 87.099375;
+        if (y >= c0) {
+            return (pow(10.0, (y - c0) / c1) - 1.0) / c2;
+        }
+        return -(pow(10.0, (c0 - y) / c1) - 1.0) / c2;
+    }
+
+    inline float encodeAppleLog(float x) {
+        const float r0 = -0.05641088;
+        const float rt = 0.01;
+        const float c = 47.28711236;
+        const float beta = 0.00964052;
+        const float gamma = 0.08550479;
+        const float delta = 0.69336945;
+        if (x >= rt) {
+            return gamma * log2(max(1e-6, x + beta)) + delta;
+        }
+        if (x >= r0) {
+            float d = x - r0;
+            return c * d * d;
+        }
+        return 0.0;
+    }
+
+    inline float decodeAppleLog(float y) {
+        const float r0 = -0.05641088;
+        const float rt = 0.01;
+        const float c = 47.28711236;
+        const float beta = 0.00964052;
+        const float gamma = 0.08550479;
+        const float delta = 0.69336945;
+        const float pt = c * (rt - r0) * (rt - r0);
+        if (y >= pt) {
+            return pow(2.0, (y - delta) / gamma) - beta;
+        }
+        if (y >= 0.0) {
+            return sqrt(max(0.0, y / c)) + r0;
+        }
+        return r0;
+    }
+
+    inline float encodeVLog(float x) {
+        if (x < 0.01) {
+            return 5.6 * x + 0.125;
+        }
+        return 0.241514 * log10(max(1e-6, x + 0.00873)) + 0.598206;
+    }
+
+    inline float decodeVLog(float y) {
+        if (y < 0.181) {
+            return (y - 0.125) / 5.6;
+        }
+        return pow(10.0, (y - 0.598206) / 0.241514) - 0.00873;
+    }
+
+    inline float3 prepareLUTInputColor(float3 srgbInput, int inputSpaceCode, int logDirection) {
+        if (inputSpaceCode == 0) {
+            return srgbInput;
+        }
+        if (logDirection == 0) {
+            // Convert sRGB/Rec.709 reference image into scene-linear wide-gamut Camera Log for Log-input 3D LUTs
+            float3 lin709 = lutSrgbToLinear(srgbInput);
+            if (inputSpaceCode == 1) {
+                float3 cam = kRec709ToSGamut3Cine * lin709;
+                return clamp(float3(encodeSLog3(cam.r), encodeSLog3(cam.g), encodeSLog3(cam.b)), 0.0, 1.0);
+            } else if (inputSpaceCode == 2) {
+                float3 cam = kRec709ToCanonCinema * lin709;
+                return clamp(float3(encodeCLog2(cam.r), encodeCLog2(cam.g), encodeCLog2(cam.b)), 0.0, 1.0);
+            } else if (inputSpaceCode == 3) {
+                float3 cam = kRec709ToRec2020 * lin709;
+                return clamp(float3(encodeAppleLog(cam.r), encodeAppleLog(cam.g), encodeAppleLog(cam.b)), 0.0, 1.0);
+            } else if (inputSpaceCode == 4) {
+                float3 cam = kRec709ToVGamut * lin709;
+                return clamp(float3(encodeVLog(cam.r), encodeVLog(cam.g), encodeVLog(cam.b)), 0.0, 1.0);
+            }
+        } else {
+            // Decode Log-encoded footage into Rec.709/sRGB before applying a Rec.709 creative LUT
+            float3 lin709 = srgbInput;
+            if (inputSpaceCode == 1) {
+                float3 cam = float3(decodeSLog3(srgbInput.r), decodeSLog3(srgbInput.g), decodeSLog3(srgbInput.b));
+                lin709 = kSGamut3CineToRec709 * cam;
+            } else if (inputSpaceCode == 2) {
+                float3 cam = float3(decodeCLog2(srgbInput.r), decodeCLog2(srgbInput.g), decodeCLog2(srgbInput.b));
+                lin709 = kCanonCinemaToRec709 * cam;
+            } else if (inputSpaceCode == 3) {
+                float3 cam = float3(decodeAppleLog(srgbInput.r), decodeAppleLog(srgbInput.g), decodeAppleLog(srgbInput.b));
+                lin709 = kRec2020ToRec709 * cam;
+            } else if (inputSpaceCode == 4) {
+                float3 cam = float3(decodeVLog(srgbInput.r), decodeVLog(srgbInput.g), decodeVLog(srgbInput.b));
+                lin709 = kVGamutToRec709 * cam;
+            }
+            // Gentle highlight roll-off to keep Log highlights smooth inside [0,1] Rec.709 domain
+            float3 positive = max(lin709, float3(0.0));
+            float3 mapped = positive / (positive + 1.0) * 1.18;
+            return lutLinearToSrgb(clamp(mapped, 0.0, 1.0));
+        }
+        return srgbInput;
+    }
+
+    inline float3 sampleLUT3DTetrahedral(texture3d<float> lut, float3 normRGB, float lutSize) {
+        float maxIdx = max(1.0, lutSize - 1.0);
+        float3 scaled = clamp(normRGB, 0.0, 1.0) * maxIdx;
+        uint3 p0 = uint3(min(floor(scaled), float3(maxIdx)));
+        uint3 p1 = min(p0 + uint3(1u), uint3(uint(maxIdx)));
+        float3 f = scaled - float3(p0);
+
+        float3 c000 = lut.read(uint3(p0.x, p0.y, p0.z)).rgb;
+        float3 c111 = lut.read(uint3(p1.x, p1.y, p1.z)).rgb;
+
+        if (f.r > f.g) {
+            if (f.g > f.b) {
+                float3 c100 = lut.read(uint3(p1.x, p0.y, p0.z)).rgb;
+                float3 c110 = lut.read(uint3(p1.x, p1.y, p0.z)).rgb;
+                return (1.0 - f.r) * c000 + (f.r - f.g) * c100 + (f.g - f.b) * c110 + f.b * c111;
+            } else if (f.r > f.b) {
+                float3 c100 = lut.read(uint3(p1.x, p0.y, p0.z)).rgb;
+                float3 c101 = lut.read(uint3(p1.x, p0.y, p1.z)).rgb;
+                return (1.0 - f.r) * c000 + (f.r - f.b) * c100 + (f.b - f.g) * c101 + f.g * c111;
+            } else {
+                float3 c001 = lut.read(uint3(p0.x, p0.y, p1.z)).rgb;
+                float3 c101 = lut.read(uint3(p1.x, p0.y, p1.z)).rgb;
+                return (1.0 - f.b) * c000 + (f.b - f.r) * c001 + (f.r - f.g) * c101 + f.g * c111;
+            }
+        } else {
+            if (f.b > f.g) {
+                float3 c001 = lut.read(uint3(p0.x, p0.y, p1.z)).rgb;
+                float3 c011 = lut.read(uint3(p0.x, p1.y, p1.z)).rgb;
+                return (1.0 - f.b) * c000 + (f.b - f.g) * c001 + (f.g - f.r) * c011 + f.r * c111;
+            } else if (f.b > f.r) {
+                float3 c010 = lut.read(uint3(p0.x, p1.y, p0.z)).rgb;
+                float3 c011 = lut.read(uint3(p0.x, p1.y, p1.z)).rgb;
+                return (1.0 - f.g) * c000 + (f.g - f.b) * c010 + (f.b - f.r) * c011 + f.r * c111;
+            } else {
+                float3 c010 = lut.read(uint3(p0.x, p1.y, p0.z)).rgb;
+                float3 c110 = lut.read(uint3(p1.x, p1.y, p0.z)).rgb;
+                return (1.0 - f.g) * c000 + (f.g - f.r) * c010 + (f.r - f.b) * c110 + f.b * c111;
+            }
+        }
+    }
+
+    inline float3 evalLUT3DManaged(
+        float3 origSRGB,
+        float3 domMin,
+        float3 domMax,
+        float lutSize,
+        float intensity,
+        int inputSpaceCode,
+        int interpMode,
+        int logDirection,
+        texture3d<float> lut,
+        sampler s
+    ) {
+        float3 lutIn = prepareLUTInputColor(origSRGB, inputSpaceCode, logDirection);
+        float3 span = max(domMax - domMin, float3(0.0001));
+        float3 norm = clamp((lutIn - domMin) / span, 0.0, 1.0);
+        float sz = max(2.0, lutSize);
+        float3 graded;
+        if (interpMode == 0) {
+            graded = sampleLUT3DTetrahedral(lut, norm, sz);
+        } else {
+            float3 coord = norm * ((sz - 1.0) / sz) + (0.5 / sz);
+            graded = lut.sample(s, coord).rgb;
+        }
+        return clamp(mix(origSRGB, graded, clamp(intensity, 0.0, 1.0)), 0.0, 1.0);
+    }
+    """
+
     // MARK: - `.lutFilterWall` Offscreen Graded Card Tile Cache
 
     func latestGradedTile(forLutPath path: String) -> MTLTexture? {
@@ -1145,14 +1536,24 @@ final class LutWallRenderer: @unchecked Sendable {
 
         enum TileLookup {
             case hit(MTLTexture)
-            case schedule(TileKey, UInt64)
+            case schedule(TileKey, UInt64, LUTInputColorSpace, LUTInterpolationMode, LUTLogPipelineDirection)
             case alreadyInFlight
         }
         let lookup: TileLookup = lock.withLock {
             let refKey = referenceSourcePath ?? "__builtin__"
-            let key = TileKey(lutPath: path, refKey: refKey, intensityPct: pct)
+            let inSpace = activeInputColorSpace
+            let interp = activeInterpolationMode
+            let logDir = activeLogDirection
+            let key = TileKey(
+                lutPath: path,
+                refKey: refKey,
+                intensityPct: pct,
+                inputSpaceRaw: inSpace.rawValue,
+                interpolationRaw: interp.rawValue,
+                logDirectionRaw: logDir.rawValue
+            )
             if let hit = tileCache.get(key) { return .hit(hit) }
-            if tileInFlight.insert(key).inserted { return .schedule(key, referenceGeneration) }
+            if tileInFlight.insert(key).inserted { return .schedule(key, referenceGeneration, inSpace, interp, logDir) }
             return .alreadyInFlight
         }
         switch lookup {
@@ -1160,7 +1561,7 @@ final class LutWallRenderer: @unchecked Sendable {
             return existing
         case .alreadyInFlight:
             return latestGradedTile(forLutPath: path)
-        case let .schedule(key, capturedRefGen):
+        case let .schedule(key, capturedRefGen, inSpace, interp, logDir):
             tileRenderQueue.addOperation { [weak self] in
                 guard let self else { return }
                 let stillCurrent: Bool = self.lock.withLock { self.referenceGeneration == capturedRefGen }
@@ -1176,6 +1577,9 @@ final class LutWallRenderer: @unchecked Sendable {
                     srcTex: refTex,
                     lutEntry: entry,
                     intensity: Float(pct) / 100.0,
+                    inputColorSpace: inSpace,
+                    interpolationMode: interp,
+                    logDirection: logDir,
                     tileWidth: 320,
                     tileHeight: 210
                 ) { [weak self] rendered in
@@ -1213,11 +1617,15 @@ final class LutWallRenderer: @unchecked Sendable {
     }
 
     /// Renders a full-resolution sRGB `CGImage` graded through `lutEntry` at `intensity` (`0...1`)
+    /// using Tetrahedral interpolation and optional Camera Log input color management
     /// for clipboard copy (`⌘C`) and PNG export (zero letterbox bars). Call off `@MainActor`.
     func renderGradedCGImage(
         srcTex: MTLTexture,
         lutEntry: CachedLUTEntry,
-        intensity: Float
+        intensity: Float,
+        inputColorSpace: LUTInputColorSpace? = nil,
+        interpolationMode: LUTInterpolationMode? = nil,
+        logDirection: LUTLogPipelineDirection? = nil
     ) -> CGImage? {
         guard let (queue, _, exportPipe, samp) = ensureOffscreenPipelines() else { return nil }
         let w = srcTex.width
@@ -1231,7 +1639,7 @@ final class LutWallRenderer: @unchecked Sendable {
             mipmapped: false
         )
         desc.usage = [.renderTarget, .shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let outTex = device.makeTexture(descriptor: desc),
               let cmdBuf = queue.makeCommandBuffer()
         else { return nil }
@@ -1245,12 +1653,17 @@ final class LutWallRenderer: @unchecked Sendable {
         struct TileUniforms {
             var domMinInt: SIMD4<Float>
             var domMaxSz: SIMD4<Float>
+            var colorMgmt: SIMD4<Int32> // x=inputSpace, y=interpMode, z=logDirection, w=0
         }
+        let resolvedIn = inputColorSpace ?? self.inputColorSpace
+        let resolvedInterp = interpolationMode ?? self.interpolationMode
+        let resolvedDir = logDirection ?? self.logPipelineDirection
         let dMin = lutEntry.asset.domainMin
         let dMax = lutEntry.asset.domainMax
         var u = TileUniforms(
             domMinInt: SIMD4<Float>(dMin.x, dMin.y, dMin.z, max(0, min(1, intensity))),
-            domMaxSz: SIMD4<Float>(dMax.x, dMax.y, dMax.z, Float(lutEntry.asset.size))
+            domMaxSz: SIMD4<Float>(dMax.x, dMax.y, dMax.z, Float(lutEntry.asset.size)),
+            colorMgmt: SIMD4<Int32>(resolvedIn.rawValue, resolvedInterp.rawValue, resolvedDir.rawValue, 0)
         )
 
         guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return nil }
@@ -1261,6 +1674,7 @@ final class LutWallRenderer: @unchecked Sendable {
         enc.setFragmentSamplerState(samp, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         enc.endEncoding()
+        TroveMetalCapabilities.synchronizeForCPUReadback(texture: outTex, on: cmdBuf)
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
         guard cmdBuf.status == .completed else { return nil }
@@ -1304,7 +1718,7 @@ final class LutWallRenderer: @unchecked Sendable {
         let msl = """
         #include <metal_stdlib>
         using namespace metal;
-        struct TileU { float4 domMinInt; float4 domMaxSz; };
+        struct TileU { float4 domMinInt; float4 domMaxSz; int4 colorMgmt; };
         struct VOut { float4 pos [[position]]; float2 uv; };
 
         // D65 Linear sRGB -> Linear Display P3 conversion matrix (column-major, identical to MetalWallShaders.swift)
@@ -1314,12 +1728,7 @@ final class LutWallRenderer: @unchecked Sendable {
             float3(0.0000000, 0.0000000, 0.9105199)
         );
 
-        inline float3 srgbToLinear(float3 c) {
-            float3 clamped = clamp(c, 0.0, 1.0);
-            float3 lo = clamped / 12.92;
-            float3 hi = pow((clamped + 0.055) / 1.055, float3(2.4));
-            return select(hi, lo, clamped <= 0.04045);
-        }
+        \(Self.tetrahedralAndLogMSL)
 
         vertex VOut tile_vs(uint vid [[vertex_id]]) {
             float2 p[6] = { float2(-1,-1), float2(1,-1), float2(-1,1), float2(1,-1), float2(1,1), float2(-1,1) };
@@ -1327,21 +1736,23 @@ final class LutWallRenderer: @unchecked Sendable {
             VOut o; o.pos = float4(p[vid], 0, 1); o.uv = u[vid]; return o;
         }
 
-        inline float3 applyLUT3DSRGB(float3 orig, constant TileU& u, texture3d<float> lut, sampler s) {
-            float3 span = max(u.domMaxSz.xyz - u.domMinInt.xyz, float3(0.0001));
-            float3 norm = clamp((orig - u.domMinInt.xyz) / span, 0.0, 1.0);
-            float sz = max(2.0, u.domMaxSz.w);
-            float3 coord = norm * ((sz - 1.0) / sz) + (0.5 / sz);
-            float3 graded = lut.sample(s, coord).rgb;
-            return clamp(mix(orig, graded, clamp(u.domMinInt.w, 0.0, 1.0)), 0.0, 1.0);
-        }
-
         // Outputs Linear Display P3 into `.bgra8Unorm_srgb` target -> Metal hardware writes Display P3 sRGB-OETF bytes.
         // When sampled by MetalWallShaders (with isSRGBSource: false), hardware EOTF recovers exact Linear Display P3!
         fragment float4 tile_fs_p3(VOut in [[stage_in]], constant TileU& u [[buffer(0)]], texture2d<float> src [[texture(0)]], texture3d<float> lut [[texture(1)]], sampler s [[sampler(0)]]) {
             float3 orig = src.sample(s, in.uv).rgb;
-            float3 srgbOut = applyLUT3DSRGB(orig, u, lut, s);
-            float3 linearSRGB = srgbToLinear(srgbOut);
+            float3 srgbOut = evalLUT3DManaged(
+                orig,
+                u.domMinInt.xyz,
+                u.domMaxSz.xyz,
+                u.domMaxSz.w,
+                u.domMinInt.w,
+                u.colorMgmt.x,
+                u.colorMgmt.y,
+                u.colorMgmt.z,
+                lut,
+                s
+            );
+            float3 linearSRGB = lutSrgbToLinear(srgbOut);
             float3 linearP3 = max(kSRGBLinearToDisplayP3 * linearSRGB, float3(0.0));
             return float4(linearP3, 1.0);
         }
@@ -1349,7 +1760,18 @@ final class LutWallRenderer: @unchecked Sendable {
         // Outputs gamma-encoded sRGB directly into `.rgba8Unorm` target for crisp PNG / clipboard export.
         fragment float4 tile_fs_srgb_export(VOut in [[stage_in]], constant TileU& u [[buffer(0)]], texture2d<float> src [[texture(0)]], texture3d<float> lut [[texture(1)]], sampler s [[sampler(0)]]) {
             float3 orig = src.sample(s, in.uv).rgb;
-            float3 srgbOut = applyLUT3DSRGB(orig, u, lut, s);
+            float3 srgbOut = evalLUT3DManaged(
+                orig,
+                u.domMinInt.xyz,
+                u.domMaxSz.xyz,
+                u.domMaxSz.w,
+                u.domMinInt.w,
+                u.colorMgmt.x,
+                u.colorMgmt.y,
+                u.colorMgmt.z,
+                lut,
+                s
+            );
             return float4(srgbOut, 1.0);
         }
         """
@@ -1395,6 +1817,9 @@ final class LutWallRenderer: @unchecked Sendable {
         srcTex: MTLTexture,
         lutEntry: CachedLUTEntry,
         intensity: Float,
+        inputColorSpace: LUTInputColorSpace,
+        interpolationMode: LUTInterpolationMode,
+        logDirection: LUTLogPipelineDirection,
         tileWidth: Int,
         tileHeight: Int,
         completion: @escaping @Sendable (MTLTexture?) -> Void
@@ -1422,12 +1847,14 @@ final class LutWallRenderer: @unchecked Sendable {
         struct TileUniforms {
             var domMinInt: SIMD4<Float>
             var domMaxSz: SIMD4<Float>
+            var colorMgmt: SIMD4<Int32>
         }
         let dMin = lutEntry.asset.domainMin
         let dMax = lutEntry.asset.domainMax
         var u = TileUniforms(
             domMinInt: SIMD4<Float>(dMin.x, dMin.y, dMin.z, intensity),
-            domMaxSz: SIMD4<Float>(dMax.x, dMax.y, dMax.z, Float(lutEntry.asset.size))
+            domMaxSz: SIMD4<Float>(dMax.x, dMax.y, dMax.z, Float(lutEntry.asset.size)),
+            colorMgmt: SIMD4<Int32>(inputColorSpace.rawValue, interpolationMode.rawValue, logDirection.rawValue, 0)
         )
         guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return false }
         enc.setRenderPipelineState(pipeP3)
@@ -1499,7 +1926,7 @@ final class LutWallRenderer: @unchecked Sendable {
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         rgba.withUnsafeBytes { raw in
             if let base = raw.baseAddress {

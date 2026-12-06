@@ -9,7 +9,8 @@ import simd
 /// Pure-Swift, zero-dependency glTF 2.0 (`.glb` binary & `.gltf` JSON) loader producing `SCNScene`.
 /// Supports interleaved vertex attributes, U8/U16/U32 indices, auto-generated normals,
 /// full PBR metallic-roughness materials (with glTF Green=Roughness / Blue=Metallic channel routing),
-/// embedded/external PNG/JPEG/WebP textures, TRS/matrix node hierarchies, and TRS keyframe animations.
+/// embedded/external PNG/JPEG/WebP textures, TRS/matrix node hierarchies, skeletal skinning (`SCNSkinner`),
+/// morph targets (`SCNMorpher`), and TRS + morph-weight keyframe animations.
 enum GlbModelLoader {
     /// Hard file-size safety cap (256 MiB) preventing unbounded RAM allocations on multi-GB scans.
     static let maxFileSizeBytes: Int64 = 256 * 1024 * 1024
@@ -30,6 +31,8 @@ enum GlbModelLoader {
         let vertexCount: Int
         let materialCount: Int
         let animationCount: Int
+        let skinCount: Int
+        let morphTargetCount: Int
     }
 
     // MARK: - glTF 2.0 Minimal Decodable Schema
@@ -45,6 +48,7 @@ enum GlbModelLoader {
         let scenes: [GltfScene]?
         let nodes: [GltfNode]?
         let meshes: [GltfMesh]?
+        let skins: [GltfSkin]?
         let buffers: [GltfBuffer]?
         let bufferViews: [GltfBufferView]?
         let accessors: [GltfAccessor]?
@@ -53,6 +57,13 @@ enum GlbModelLoader {
         let images: [GltfImage]?
         let samplers: [GltfSampler]?
         let animations: [GltfAnimation]?
+    }
+
+    private struct GltfSkin: Decodable {
+        let inverseBindMatrices: Int?
+        let skeleton: Int?
+        let joints: [Int]
+        let name: String?
     }
 
     private struct GltfExtensionProbeRoot: Decodable {
@@ -72,6 +83,8 @@ enum GlbModelLoader {
     private struct GltfNode: Decodable {
         let name: String?
         let mesh: Int?
+        let skin: Int?
+        let weights: [Float]?
         let children: [Int]?
         let matrix: [Float]?
         let translation: [Float]?
@@ -82,6 +95,7 @@ enum GlbModelLoader {
     private struct GltfMesh: Decodable {
         let name: String?
         let primitives: [GltfPrimitive]
+        let weights: [Float]?
     }
 
     private struct GltfPrimitive: Decodable {
@@ -89,6 +103,7 @@ enum GlbModelLoader {
         let indices: Int?
         let material: Int?
         let mode: Int?
+        let targets: [[String: Int]]?
         let extensions: [String: IgnoredJSONValue]?
     }
 
@@ -356,6 +371,9 @@ enum GlbModelLoader {
         }
 
         var visited = Set<Int>()
+        var pendingSkins: [PendingSkinBinding] = []
+        var morphTargetCount = 0
+
         for nodeIdx in rootNodeIndices {
             if let built = buildNode(
                 index: nodeIdx,
@@ -363,7 +381,9 @@ enum GlbModelLoader {
                 visited: &visited,
                 scnNodesByIndex: &scnNodesByIndex,
                 meshNodeCount: &meshNodeCount,
-                totalVertices: &totalVertices
+                totalVertices: &totalVertices,
+                morphTargetCount: &morphTargetCount,
+                pendingSkins: &pendingSkins
             ) {
                 scene.rootNode.addChildNode(built)
             }
@@ -374,17 +394,30 @@ enum GlbModelLoader {
             for (idx, mesh) in meshes.enumerated() {
                 let builtPrimitives = buildPrimitiveNodes(for: mesh, context: context)
                 if builtPrimitives.count == 1 {
-                    let node = SCNNode(geometry: builtPrimitives[0].geometry)
+                    let prim = builtPrimitives[0]
+                    let node = SCNNode(geometry: prim.geometry)
                     node.name = mesh.name ?? "mesh_\(idx)"
+                    attachMorpherIfNeeded(
+                        to: node,
+                        targets: prim.morphTargets,
+                        defaultWeights: mesh.weights
+                    )
+                    morphTargetCount += prim.morphTargets.count
                     scene.rootNode.addChildNode(node)
                     meshNodeCount += 1
-                    totalVertices += builtPrimitives[0].vertexCount
+                    totalVertices += prim.vertexCount
                 } else if builtPrimitives.count > 1 {
                     let parent = SCNNode()
                     parent.name = mesh.name ?? "mesh_\(idx)"
                     for (pIdx, prim) in builtPrimitives.enumerated() {
                         let sub = SCNNode(geometry: prim.geometry)
                         sub.name = "\(parent.name ?? "mesh_\(idx)")_prim_\(pIdx)"
+                        attachMorpherIfNeeded(
+                            to: sub,
+                            targets: prim.morphTargets,
+                            defaultWeights: mesh.weights
+                        )
+                        morphTargetCount += prim.morphTargets.count
                         parent.addChildNode(sub)
                         meshNodeCount += 1
                         totalVertices += prim.vertexCount
@@ -396,6 +429,18 @@ enum GlbModelLoader {
 
         guard meshNodeCount > 0 else { return nil }
 
+        // Bind skeletal skinning (SCNSkinner) after full scene hierarchy is instantiated so all joint nodes exist.
+        let skinCount = attachSkins(
+            pendingSkins: pendingSkins,
+            context: context,
+            scene: scene,
+            visited: &visited,
+            scnNodesByIndex: &scnNodesByIndex,
+            meshNodeCount: &meshNodeCount,
+            totalVertices: &totalVertices,
+            morphTargetCount: &morphTargetCount
+        )
+
         let animCount = attachAnimations(root.animations ?? [], context: context, scnNodesByIndex: scnNodesByIndex)
 
         return LoadResult(
@@ -403,7 +448,9 @@ enum GlbModelLoader {
             meshNodeCount: meshNodeCount,
             vertexCount: totalVertices,
             materialCount: root.materials?.count ?? 0,
-            animationCount: animCount
+            animationCount: animCount,
+            skinCount: skinCount,
+            morphTargetCount: morphTargetCount
         )
     }
 
@@ -741,7 +788,99 @@ enum GlbModelLoader {
         return out
     }
 
-    // MARK: - Node & Geometry Building
+    private static func readMat4Array(accessorIndex: Int, context: DecodeContext) -> [simd_float4x4]? {
+        guard let r = resolveAccessorBuffer(index: accessorIndex, context: context), r.numComps == 16 else {
+            return nil
+        }
+        let norm = r.accessor.normalized ?? false
+        var out: [simd_float4x4] = []
+        out.reserveCapacity(r.accessor.count)
+        for i in 0..<r.accessor.count {
+            let off = r.baseOffset + i * r.stride
+            func f(_ c: Int) -> Float {
+                readComponentAsFloat(
+                    buffer: r.buffer,
+                    offset: off + c * r.compSize,
+                    componentType: r.accessor.componentType,
+                    normalized: norm
+                )
+            }
+            out.append(simd_float4x4(
+                SIMD4<Float>(f(0), f(1), f(2), f(3)),
+                SIMD4<Float>(f(4), f(5), f(6), f(7)),
+                SIMD4<Float>(f(8), f(9), f(10), f(11)),
+                SIMD4<Float>(f(12), f(13), f(14), f(15))
+            ))
+        }
+        return out
+    }
+
+    private static func readJointIndicesUInt16(accessorIndex: Int, context: DecodeContext) -> [SIMD4<UInt16>]? {
+        guard let r = resolveAccessorBuffer(index: accessorIndex, context: context), r.numComps == 4 else {
+            return nil
+        }
+        var out: [SIMD4<UInt16>] = []
+        out.reserveCapacity(r.accessor.count)
+        for i in 0..<r.accessor.count {
+            let off = r.baseOffset + i * r.stride
+            func j(_ c: Int) -> UInt16 {
+                let cOff = off + c * r.compSize
+                switch r.accessor.componentType {
+                case 5121: return UInt16(r.buffer[r.buffer.startIndex + cOff])
+                case 5123: return readLEUInt16(r.buffer, at: cOff)
+                case 5125: return UInt16(min(UInt32(UInt16.max), readLEUInt32(r.buffer, at: cOff)))
+                default: return 0
+                }
+            }
+            out.append(SIMD4<UInt16>(j(0), j(1), j(2), j(3)))
+        }
+        return out
+    }
+
+    private static func readBoneWeights(accessorIndex: Int, context: DecodeContext) -> [SIMD4<Float>]? {
+        guard let r = resolveAccessorBuffer(index: accessorIndex, context: context), r.numComps == 4 else {
+            return nil
+        }
+        // Per glTF 2.0 spec, UNSIGNED_BYTE and UNSIGNED_SHORT WEIGHTS_0 are normalized to [0, 1]
+        let norm = (r.accessor.componentType == 5121 || r.accessor.componentType == 5123)
+            ? true
+            : (r.accessor.normalized ?? false)
+        var out: [SIMD4<Float>] = []
+        out.reserveCapacity(r.accessor.count)
+        for i in 0..<r.accessor.count {
+            let off = r.baseOffset + i * r.stride
+            let w0 = max(0, readComponentAsFloat(buffer: r.buffer, offset: off, componentType: r.accessor.componentType, normalized: norm))
+            let w1 = max(0, readComponentAsFloat(buffer: r.buffer, offset: off + r.compSize, componentType: r.accessor.componentType, normalized: norm))
+            let w2 = max(0, readComponentAsFloat(buffer: r.buffer, offset: off + r.compSize * 2, componentType: r.accessor.componentType, normalized: norm))
+            let w3 = max(0, readComponentAsFloat(buffer: r.buffer, offset: off + r.compSize * 3, componentType: r.accessor.componentType, normalized: norm))
+            let sum = w0 + w1 + w2 + w3
+            if sum > 1e-6 && sum.isFinite {
+                let inv = 1.0 / sum
+                out.append(SIMD4<Float>(w0 * inv, w1 * inv, w2 * inv, w3 * inv))
+            } else {
+                out.append(SIMD4<Float>(1.0, 0.0, 0.0, 0.0))
+            }
+        }
+        return out
+    }
+
+    // MARK: - Node, Geometry, Skinning & Morph Target Building
+
+    private struct BuiltPrimitive {
+        let geometry: SCNGeometry
+        let vertexCount: Int
+        let jointIndices: [SIMD4<UInt16>]?
+        let boneWeights: [SIMD4<Float>]?
+        let morphTargets: [SCNGeometry]
+    }
+
+    private struct PendingSkinBinding {
+        let node: SCNNode
+        let geometry: SCNGeometry
+        let skinIndex: Int
+        let jointIndices: [SIMD4<UInt16>]
+        let boneWeights: [SIMD4<Float>]
+    }
 
     private static func buildNode(
         index: Int,
@@ -749,7 +888,9 @@ enum GlbModelLoader {
         visited: inout Set<Int>,
         scnNodesByIndex: inout [Int: SCNNode],
         meshNodeCount: inout Int,
-        totalVertices: inout Int
+        totalVertices: inout Int,
+        morphTargetCount: inout Int,
+        pendingSkins: inout [PendingSkinBinding]
     ) -> SCNNode? {
         guard let nodes = context.root.nodes, index >= 0, index < nodes.count else { return nil }
         guard visited.insert(index).inserted else { return nil }
@@ -785,14 +926,48 @@ enum GlbModelLoader {
         {
             let meshDef = meshes[meshIdx]
             let builtPrimitives = buildPrimitiveNodes(for: meshDef, context: context)
+            let defaultWeights = def.weights ?? meshDef.weights
             if builtPrimitives.count == 1 {
-                node.geometry = builtPrimitives[0].geometry
+                let prim = builtPrimitives[0]
+                node.geometry = prim.geometry
+                attachMorpherIfNeeded(to: node, targets: prim.morphTargets, defaultWeights: defaultWeights)
+                morphTargetCount += prim.morphTargets.count
+                if let skinIdx = def.skin,
+                   let jIdx = prim.jointIndices,
+                   let bW = prim.boneWeights,
+                   jIdx.count == prim.vertexCount,
+                   bW.count == prim.vertexCount
+                {
+                    pendingSkins.append(PendingSkinBinding(
+                        node: node,
+                        geometry: prim.geometry,
+                        skinIndex: skinIdx,
+                        jointIndices: jIdx,
+                        boneWeights: bW
+                    ))
+                }
                 meshNodeCount += 1
-                totalVertices += builtPrimitives[0].vertexCount
+                totalVertices += prim.vertexCount
             } else if builtPrimitives.count > 1 {
                 for (pIdx, prim) in builtPrimitives.enumerated() {
                     let sub = SCNNode(geometry: prim.geometry)
                     sub.name = "\(node.name ?? "mesh")_prim_\(pIdx)"
+                    attachMorpherIfNeeded(to: sub, targets: prim.morphTargets, defaultWeights: defaultWeights)
+                    morphTargetCount += prim.morphTargets.count
+                    if let skinIdx = def.skin,
+                       let jIdx = prim.jointIndices,
+                       let bW = prim.boneWeights,
+                       jIdx.count == prim.vertexCount,
+                       bW.count == prim.vertexCount
+                    {
+                        pendingSkins.append(PendingSkinBinding(
+                            node: sub,
+                            geometry: prim.geometry,
+                            skinIndex: skinIdx,
+                            jointIndices: jIdx,
+                            boneWeights: bW
+                        ))
+                    }
                     node.addChildNode(sub)
                     meshNodeCount += 1
                     totalVertices += prim.vertexCount
@@ -807,7 +982,9 @@ enum GlbModelLoader {
                 visited: &visited,
                 scnNodesByIndex: &scnNodesByIndex,
                 meshNodeCount: &meshNodeCount,
-                totalVertices: &totalVertices
+                totalVertices: &totalVertices,
+                morphTargetCount: &morphTargetCount,
+                pendingSkins: &pendingSkins
             ) {
                 node.addChildNode(child)
             }
@@ -819,8 +996,8 @@ enum GlbModelLoader {
     private static func buildPrimitiveNodes(
         for mesh: GltfMesh,
         context: DecodeContext
-    ) -> [(geometry: SCNGeometry, vertexCount: Int)] {
-        var results: [(SCNGeometry, Int)] = []
+    ) -> [BuiltPrimitive] {
+        var results: [BuiltPrimitive] = []
 
         for prim in mesh.primitives {
             guard let posAcc = prim.attributes["POSITION"],
@@ -1006,10 +1183,229 @@ enum GlbModelLoader {
             let geometry = SCNGeometry(sources: sources, elements: [element])
             let material = resolveMaterial(index: prim.material, context: context)
             geometry.materials = [material]
-            results.append((geometry, positions.count))
+
+            // Skeletal skinning attributes (JOINTS_0 / WEIGHTS_0)
+            let jointIndices: [SIMD4<UInt16>]?
+            let boneWeights: [SIMD4<Float>]?
+            if let jAcc = prim.attributes["JOINTS_0"],
+               let wAcc = prim.attributes["WEIGHTS_0"],
+               let parsedJ = readJointIndicesUInt16(accessorIndex: jAcc, context: context),
+               let parsedW = readBoneWeights(accessorIndex: wAcc, context: context),
+               parsedJ.count == positions.count,
+               parsedW.count == positions.count
+            {
+                jointIndices = parsedJ
+                boneWeights = parsedW
+            } else {
+                jointIndices = nil
+                boneWeights = nil
+            }
+
+            // Morph Targets (glTF 2.0 additive POSITION / NORMAL deltas -> normalized absolute SceneKit targets)
+            var morphTargets: [SCNGeometry] = []
+            if let rawTargets = prim.targets, !rawTargets.isEmpty {
+                let cappedTargets = rawTargets.prefix(64)
+                morphTargets.reserveCapacity(cappedTargets.count)
+                for targetDict in cappedTargets {
+                    guard let dPosAcc = targetDict["POSITION"],
+                          let deltaPos = readVec3Array(accessorIndex: dPosAcc, context: context),
+                          deltaPos.count == positions.count
+                    else { continue }
+
+                    var targetPositions = [SCNVector3]()
+                    targetPositions.reserveCapacity(positions.count)
+                    for i in 0..<positions.count {
+                        let p = positions[i] + deltaPos[i]
+                        targetPositions.append(SCNVector3(CGFloat(p.x), CGFloat(p.y), CGFloat(p.z)))
+                    }
+
+                    var targetSources: [SCNGeometrySource] = [
+                        SCNGeometrySource(vertices: targetPositions)
+                    ]
+
+                    if let dNormAcc = targetDict["NORMAL"],
+                       let deltaNorms = readVec3Array(accessorIndex: dNormAcc, context: context),
+                       deltaNorms.count == normalsSIMD.count
+                    {
+                        var targetNormals = [SCNVector3]()
+                        targetNormals.reserveCapacity(normalsSIMD.count)
+                        for i in 0..<normalsSIMD.count {
+                            let combined = normalsSIMD[i] + deltaNorms[i]
+                            let len = simd_length(combined)
+                            let n = len > 1e-6 ? (combined / len) : normalsSIMD[i]
+                            targetNormals.append(SCNVector3(CGFloat(n.x), CGFloat(n.y), CGFloat(n.z)))
+                        }
+                        targetSources.append(SCNGeometrySource(normals: targetNormals))
+                    } else {
+                        targetSources.append(SCNGeometrySource(normals: scnNormals))
+                    }
+
+                    let targetGeom = SCNGeometry(sources: targetSources, elements: [])
+                    morphTargets.append(targetGeom)
+                }
+            }
+
+            results.append(BuiltPrimitive(
+                geometry: geometry,
+                vertexCount: positions.count,
+                jointIndices: jointIndices,
+                boneWeights: boneWeights,
+                morphTargets: morphTargets
+            ))
         }
 
         return results
+    }
+
+    private static func attachMorpherIfNeeded(
+        to node: SCNNode,
+        targets: [SCNGeometry],
+        defaultWeights: [Float]?
+    ) {
+        guard !targets.isEmpty else { return }
+        let morpher = SCNMorpher()
+        morpher.targets = targets
+        // Target geometries encode (base + delta), so SceneKit `.normalized` computes:
+        // (1 - sum(w)) * base + sum(w * (base + delta)) = base + sum(w * delta), exact glTF 2.0 math.
+        morpher.calculationMode = .normalized
+        let weights = defaultWeights ?? []
+        for idx in 0..<targets.count {
+            let w = idx < weights.count ? weights[idx] : 0.0
+            let safeW = w.isFinite ? CGFloat(w) : 0.0
+            morpher.setWeight(safeW, forTargetAt: idx)
+        }
+        node.morpher = morpher
+    }
+
+    private static func attachSkins(
+        pendingSkins: [PendingSkinBinding],
+        context: DecodeContext,
+        scene: SCNScene,
+        visited: inout Set<Int>,
+        scnNodesByIndex: inout [Int: SCNNode],
+        meshNodeCount: inout Int,
+        totalVertices: inout Int,
+        morphTargetCount: inout Int
+    ) -> Int {
+        guard !pendingSkins.isEmpty, let skins = context.root.skins, !skins.isEmpty else {
+            return 0
+        }
+
+        // Ensure every referenced joint node exists in the SceneKit hierarchy (even if not in root scene.nodes)
+        var extraPending: [PendingSkinBinding] = []
+        for skin in skins {
+            for jointNodeIdx in skin.joints where scnNodesByIndex[jointNodeIdx] == nil {
+                if let built = buildNode(
+                    index: jointNodeIdx,
+                    context: context,
+                    visited: &visited,
+                    scnNodesByIndex: &scnNodesByIndex,
+                    meshNodeCount: &meshNodeCount,
+                    totalVertices: &totalVertices,
+                    morphTargetCount: &morphTargetCount,
+                    pendingSkins: &extraPending
+                ) {
+                    scene.rootNode.addChildNode(built)
+                }
+            }
+            if let skelIdx = skin.skeleton, scnNodesByIndex[skelIdx] == nil {
+                if let built = buildNode(
+                    index: skelIdx,
+                    context: context,
+                    visited: &visited,
+                    scnNodesByIndex: &scnNodesByIndex,
+                    meshNodeCount: &meshNodeCount,
+                    totalVertices: &totalVertices,
+                    morphTargetCount: &morphTargetCount,
+                    pendingSkins: &extraPending
+                ) {
+                    scene.rootNode.addChildNode(built)
+                }
+            }
+        }
+
+        var attachedSkins = 0
+        for binding in pendingSkins {
+            guard binding.skinIndex >= 0, binding.skinIndex < skins.count else { continue }
+            let skinDef = skins[binding.skinIndex]
+            guard !skinDef.joints.isEmpty else { continue }
+
+            let rawInvBind: [simd_float4x4]
+            if let ibmAcc = skinDef.inverseBindMatrices,
+               let parsed = readMat4Array(accessorIndex: ibmAcc, context: context)
+            {
+                rawInvBind = parsed
+            } else {
+                rawInvBind = []
+            }
+
+            // Build bone list & joint index remap table in case any joint index was invalid
+            var bones: [SCNNode] = []
+            var invBindValues: [NSValue] = []
+            var jointRemap: [Int: UInt16] = [:]
+            bones.reserveCapacity(skinDef.joints.count)
+            invBindValues.reserveCapacity(skinDef.joints.count)
+
+            for (jSlot, nodeIdx) in skinDef.joints.enumerated() {
+                guard let boneNode = scnNodesByIndex[nodeIdx] else { continue }
+                let mappedIdx = UInt16(min(bones.count, Int(UInt16.max)))
+                jointRemap[jSlot] = mappedIdx
+                bones.append(boneNode)
+                let mat = jSlot < rawInvBind.count ? rawInvBind[jSlot] : matrix_identity_float4x4
+                invBindValues.append(NSValue(scnMatrix4: SCNMatrix4(mat)))
+            }
+            guard !bones.isEmpty else { continue }
+
+            let maxBoneIdx = UInt16(bones.count - 1)
+            var packedIndices = [UInt16]()
+            packedIndices.reserveCapacity(binding.jointIndices.count * 4)
+            for j in binding.jointIndices {
+                packedIndices.append(min(maxBoneIdx, jointRemap[Int(j.x)] ?? 0))
+                packedIndices.append(min(maxBoneIdx, jointRemap[Int(j.y)] ?? 0))
+                packedIndices.append(min(maxBoneIdx, jointRemap[Int(j.z)] ?? 0))
+                packedIndices.append(min(maxBoneIdx, jointRemap[Int(j.w)] ?? 0))
+            }
+
+            let indicesData = packedIndices.withUnsafeBytes { Data($0) }
+            let indicesSource = SCNGeometrySource(
+                data: indicesData,
+                semantic: .boneIndices,
+                vectorCount: binding.jointIndices.count,
+                usesFloatComponents: false,
+                componentsPerVector: 4,
+                bytesPerComponent: MemoryLayout<UInt16>.size,
+                dataOffset: 0,
+                dataStride: MemoryLayout<UInt16>.size * 4
+            )
+
+            let weightsData = binding.boneWeights.withUnsafeBytes { Data($0) }
+            let weightsSource = SCNGeometrySource(
+                data: weightsData,
+                semantic: .boneWeights,
+                vectorCount: binding.boneWeights.count,
+                usesFloatComponents: true,
+                componentsPerVector: 4,
+                bytesPerComponent: MemoryLayout<Float>.size,
+                dataOffset: 0,
+                dataStride: MemoryLayout<SIMD4<Float>>.stride
+            )
+
+            let skinner = SCNSkinner(
+                baseGeometry: binding.geometry,
+                bones: bones,
+                boneInverseBindTransforms: invBindValues,
+                boneWeights: weightsSource,
+                boneIndices: indicesSource
+            )
+            if let skelIdx = skinDef.skeleton, let skelNode = scnNodesByIndex[skelIdx] {
+                skinner.skeleton = skelNode
+            } else {
+                skinner.skeleton = bones[0]
+            }
+            binding.node.skinner = skinner
+            attachedSkins += 1
+        }
+        return attachedSkins
     }
 
     private static func computeSmoothNormals(positions: [SIMD3<Float>], indices: [UInt32]) -> [SIMD3<Float>] {
@@ -1275,6 +1671,7 @@ enum GlbModelLoader {
             guard clipDuration > 0.001 else { continue }
 
             var groupAnimationsByNode: [Int: [CAKeyframeAnimation]] = [:]
+            var morphAnimationsByTargetNode: [ObjectIdentifier: (node: SCNNode, animations: [CAKeyframeAnimation])] = [:]
 
             for item in resolvedChannels {
                 let times = item.times
@@ -1362,12 +1759,65 @@ enum GlbModelLoader {
                     ka.calculationMode = isStep ? .discrete : .linear
                     groupAnimationsByNode[item.nodeIdx, default: []].append(ka)
 
+                case "weights":
+                    guard let hostNode = scnNodesByIndex[item.nodeIdx],
+                          let rawFloats = readFloatArray(accessorIndex: item.sampler.output, context: context),
+                          !rawFloats.isEmpty
+                    else { continue }
+
+                    let morphNodes: [SCNNode]
+                    if hostNode.morpher != nil {
+                        morphNodes = [hostNode]
+                    } else {
+                        morphNodes = hostNode.childNodes.filter { $0.morpher != nil }
+                    }
+                    guard !morphNodes.isEmpty else { continue }
+
+                    let stridePerKey = isCubic ? (kfCount * 3) : kfCount
+                    guard stridePerKey > 0, rawFloats.count >= stridePerKey else { continue }
+                    let targetCount = rawFloats.count / stridePerKey
+                    guard targetCount > 0 else { continue }
+
+                    for morphNode in morphNodes {
+                        let available = morphNode.morpher?.targets.count ?? 0
+                        let activeTargets = min(available, targetCount)
+                        guard activeTargets > 0 else { continue }
+
+                        var morphKAs: [CAKeyframeAnimation] = []
+                        morphKAs.reserveCapacity(activeTargets)
+                        for t in 0..<activeTargets {
+                            var vals: [NSNumber] = []
+                            vals.reserveCapacity(kfCount)
+                            for k in 0..<kfCount {
+                                let idx = isCubic
+                                    ? ((k * 3 + 1) * targetCount + t)
+                                    : (k * targetCount + t)
+                                let v = idx < rawFloats.count && rawFloats[idx].isFinite ? rawFloats[idx] : 0.0
+                                vals.append(NSNumber(value: v))
+                            }
+                            let ka = CAKeyframeAnimation(keyPath: "morpher.weights[\(t)]")
+                            ka.keyTimes = keyTimes
+                            ka.values = vals
+                            ka.duration = clipDuration
+                            ka.calculationMode = isStep ? .discrete : .linear
+                            morphKAs.append(ka)
+                        }
+                        if morphNode === hostNode {
+                            groupAnimationsByNode[item.nodeIdx, default: []].append(contentsOf: morphKAs)
+                        } else {
+                            let oid = ObjectIdentifier(morphNode)
+                            var entry = morphAnimationsByTargetNode[oid] ?? (morphNode, [])
+                            entry.animations.append(contentsOf: morphKAs)
+                            morphAnimationsByTargetNode[oid] = entry
+                        }
+                    }
+
                 default:
                     continue
                 }
             }
 
-            guard !groupAnimationsByNode.isEmpty else { continue }
+            guard !groupAnimationsByNode.isEmpty || !morphAnimationsByTargetNode.isEmpty else { continue }
             let baseKey = anim.name?.isEmpty == false ? anim.name! : "gltf_anim_\(animIdx)"
             for (nodeIdx, kas) in groupAnimationsByNode {
                 guard let node = scnNodesByIndex[nodeIdx] else { continue }
@@ -1380,6 +1830,17 @@ enum GlbModelLoader {
                 scnAnim.repeatCount = .greatestFiniteMagnitude
                 let player = SCNAnimationPlayer(animation: scnAnim)
                 node.addAnimationPlayer(player, forKey: baseKey)
+            }
+            for (_, entry) in morphAnimationsByTargetNode {
+                let group = CAAnimationGroup()
+                group.animations = entry.animations
+                group.duration = clipDuration
+                group.repeatCount = .greatestFiniteMagnitude
+                group.isRemovedOnCompletion = false
+                let scnAnim = SCNAnimation(caAnimation: group)
+                scnAnim.repeatCount = .greatestFiniteMagnitude
+                let player = SCNAnimationPlayer(animation: scnAnim)
+                entry.node.addAnimationPlayer(player, forKey: baseKey)
             }
             attachedCount += 1
         }

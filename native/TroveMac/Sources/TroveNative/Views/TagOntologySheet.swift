@@ -215,7 +215,7 @@ struct TagOntologyWorkbenchView: View {
 
             Section {
                 if pairs.isEmpty {
-                    ContentUnavailableView(
+                    TroveEmptyStateView(
                         TroveL10n.t("ontology.syn.empty_title", fallback: "暂无同义词映射"),
                         systemImage: "equal.square",
                         description: Text(TroveL10n.t("ontology.syn.empty_desc", fallback: "添加别名与规范标签的对应关系后，检索时会自动合并结果。"))
@@ -462,7 +462,7 @@ struct TagOntologyWorkbenchView: View {
 
             Section {
                 if rows.isEmpty {
-                    ContentUnavailableView(
+                    TroveEmptyStateView(
                         TroveL10n.t("ontology.hier.empty_title", fallback: "暂无上下级关系"),
                         systemImage: "arrow.triangle.branch",
                         description: Text(TroveL10n.t("ontology.hier.empty_desc", fallback: "建立标签层级后，按上级标签筛选将自动涵盖下级标签。"))
@@ -571,7 +571,7 @@ struct TagOntologyWorkbenchView: View {
 
                 Section {
                     if aggregated.isEmpty {
-                        ContentUnavailableView(
+                        TroveEmptyStateView(
                             TroveL10n.t("ontology.shadow.empty_title", fallback: "暂无影子标签"),
                             systemImage: "eye.slash",
                             description: Text(
@@ -628,7 +628,7 @@ struct TagOntologyWorkbenchView: View {
             }
             .formStyle(.grouped)
         } else {
-            ContentUnavailableView(
+            TroveEmptyStateView(
                 TroveL10n.t("ontology.shadow.no_selection_title", fallback: "未选中素材"),
                 systemImage: "photo",
                 description: Text(TroveL10n.t("ontology.shadow.no_selection_desc", fallback: "在画布中选中一个或多个素材后，即可在此管理它们的影子标签。"))

@@ -246,7 +246,7 @@ extension LUT3DAsset {
         let n = 17
         var halfs: [UInt16] = []
         halfs.reserveCapacity(n * n * n * 4)
-        let oneHalf = Float16(1.0).bitPattern
+        let oneHalf = TroveFloat16.toBits(1.0)
         let span = max(0.1, whiteClip - blackLift)
 
         func toneMap(_ x: Float) -> Float {
@@ -266,9 +266,9 @@ extension LUT3DAsset {
                     r = max(0, min(1, luma + (r - luma) * saturation))
                     g = max(0, min(1, luma + (g - luma) * saturation))
                     b = max(0, min(1, luma + (b - luma) * saturation))
-                    halfs.append(Float16(r).bitPattern)
-                    halfs.append(Float16(g).bitPattern)
-                    halfs.append(Float16(b).bitPattern)
+                    halfs.append(TroveFloat16.toBits(r))
+                    halfs.append(TroveFloat16.toBits(g))
+                    halfs.append(TroveFloat16.toBits(b))
                     halfs.append(oneHalf)
                 }
             }
@@ -299,14 +299,14 @@ extension LUT3DAsset {
     static func makeIdentity(size n: Int = 2) -> LUT3DAsset {
         var halfs: [UInt16] = []
         halfs.reserveCapacity(n * n * n * 4)
-        let oneHalf = Float16(1.0).bitPattern
+        let oneHalf = TroveFloat16.toBits(1.0)
         let denom = Float(max(1, n - 1))
         for bIdx in 0..<n {
             for gIdx in 0..<n {
                 for rIdx in 0..<n {
-                    halfs.append(Float16(Float(rIdx) / denom).bitPattern)
-                    halfs.append(Float16(Float(gIdx) / denom).bitPattern)
-                    halfs.append(Float16(Float(bIdx) / denom).bitPattern)
+                    halfs.append(TroveFloat16.toBits(Float(rIdx) / denom))
+                    halfs.append(TroveFloat16.toBits(Float(gIdx) / denom))
+                    halfs.append(TroveFloat16.toBits(Float(bIdx) / denom))
                     halfs.append(oneHalf)
                 }
             }
@@ -331,7 +331,7 @@ extension LUT3DAsset {
         desc.depth = size
         desc.mipmapLevelCount = 1
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         let bytesPerRow = size * 4 * MemoryLayout<UInt16>.stride
         let bytesPerImage = bytesPerRow * size
@@ -416,7 +416,7 @@ enum TroveStageMetalHelpers {
             mipmapped: false
         )
         td.usage = [.shaderRead]
-        td.storageMode = .shared
+        td.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: td) else { return nil }
         let px: [UInt8] = [
             bgra.0, bgra.1, bgra.2, bgra.3,

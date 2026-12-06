@@ -1,9 +1,10 @@
-/* Trove 采集 v3 —— SingleFile-Lite 离线网页归档器（纯原生 ES，零构建）
+/* Trove 采集 v4 —— SingleFile-Lite 离线网页归档器（纯原生 ES，零构建）
  * 职责：
- *   1) 克隆当前页面 DOM，内联同源 CSS 样式表与可视区域图片/画布 DataURI；
- *   2) 出站前强制剥离全部 <script> / <iframe> / <object> / <embed>、全部 on* 事件属性与 javascript: URI；
- *   3) 严格遵守 12 MiB 硬体积预算（超限时自动剔除最大内联图回退轻量骨架）；
- *   4) 搭配首屏截图直传 POST /api/collect/upload（kind: 'web_archive', mimeType: 'text/html'）。
+ *   1) 克隆当前页面 DOM，内联同源与 CORS 可达 CSS 样式表、可视及整页图片/画布 DataURI；
+ *   2) 保真增强：内联关键 CSS `background-image: url(...)` 与安全 `@font-face`（严格魔数校验与单资源/总预算上限防膨胀）；
+ *   3) 出站前强制剥离全部 <script> / <iframe> / <object> / <embed>、全部 on* 事件属性与 javascript: URI；
+ *   4) 严格遵守 12 MiB 硬体积预算（超限时按体积降序剔除内联资源，最后回退轻量骨架）；
+ *   5) 搭配首屏截图直传 POST /api/collect/upload（kind: 'web_archive', mimeType: 'text/html'）。
  */
 (function () {
   'use strict';
@@ -13,6 +14,12 @@
   const MAX_INLINED_IMAGE_BUDGET = 10 * 1024 * 1024;
   const MAX_SINGLE_IMAGE_BYTES = 1800 * 1024;
   const MAX_INLINED_IMAGES = 100;
+  const MAX_SINGLE_BG_IMAGE_BYTES = 600 * 1024;
+  const MAX_BG_IMAGE_BUDGET = 2 * 1024 * 1024;
+  const MAX_INLINED_BG_IMAGES = 32;
+  const MAX_SINGLE_FONT_BYTES = 350 * 1024;
+  const MAX_FONT_BUDGET = 1536 * 1024;
+  const MAX_INLINED_FONTS = 10;
   const MAX_CSS_BYTES = 1536 * 1024;
   const CROSS_ORIGIN_FETCH_TIMEOUT_MS = 2200;
   const FETCH_CONCURRENCY = 6;
@@ -90,6 +97,15 @@
     } catch (e) {
       return str.length * 2;
     }
+  }
+
+  function bytesToBase64(bytes) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
   }
 
   function escapeAttr(str) {
@@ -257,8 +273,6 @@
       if (r.width >= 12 && r.height >= 12) return true;
       if (el.tagName === 'IMG') {
         if (el.naturalWidth >= 12 && el.naturalHeight >= 12) return true;
-        // Offscreen lazy-loaded images may have 0x0 layout box before scroll; allow them if they have a real URL
-        // and no explicit tiny icon attribute (e.g. 1x1 pixel tracker).
         if (hasSrcUrl && el.naturalWidth === 0) {
           const aw = parseInt(el.getAttribute('width') || '0', 10);
           const ah = parseInt(el.getAttribute('height') || '0', 10);
@@ -293,7 +307,6 @@
       }
       return du;
     } catch (e) {
-      // Cross-origin tainted canvas
       return '';
     }
   }
@@ -396,6 +409,333 @@
     return '';
   }
 
+  // ---------------- CSS background-image & 安全 @font-face 内联增强 ----------------
+  function extractHttpUrlsFromCssValue(val, baseHref) {
+    const urls = [];
+    const re = /url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi;
+    let m;
+    while ((m = re.exec(String(val || ''))) !== null) {
+      const raw = String(m[2] || '').trim();
+      if (!raw || /^(data:|blob:|#|about:)/i.test(raw) || isDangerousUri(raw)) continue;
+      const abs = resolveAbsUrl(raw, baseHref || location.href);
+      if (abs && /^https?:/i.test(abs)) urls.push(abs);
+    }
+    return urls;
+  }
+
+  function replaceCssUrlsByMap(cssVal, baseHref, urlMap) {
+    return String(cssVal || '').replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, function (match, quote, rawUrl) {
+      const raw = String(rawUrl || '').trim();
+      if (!raw || /^(data:|blob:|#|about:)/i.test(raw)) return match;
+      const abs = resolveAbsUrl(raw, baseHref || location.href);
+      if (abs && urlMap[abs]) {
+        return 'url("' + urlMap[abs] + '")';
+      }
+      return match;
+    });
+  }
+
+  function extractCssBackgroundImageUrls(cssText) {
+    const out = [];
+    if (!cssText) return out;
+    // Strip @font-face blocks first so font URLs are never mistaken for background images
+    const withoutFonts = String(cssText).replace(/@font-face\s*\{[^}]*\}/gi, '');
+    const declRe = /background(?:-image)?\s*:([^;{}]+)/gi;
+    let m;
+    while ((m = declRe.exec(withoutFonts)) !== null) {
+      const found = extractHttpUrlsFromCssValue(m[1], location.href);
+      for (let i = 0; i < found.length; i++) out.push(found[i]);
+    }
+    return out;
+  }
+
+  function replaceBackgroundUrlsInCss(cssText, urlMap) {
+    if (!cssText || !Object.keys(urlMap).length) return cssText;
+    // Preserve @font-face blocks untouched while rewriting background/background-image url() values
+    const fontPlaceholders = [];
+    const masked = String(cssText).replace(/@font-face\s*\{[^}]*\}/gi, function (blk) {
+      const idx = fontPlaceholders.length;
+      fontPlaceholders.push(blk);
+      return '__TROVE_FF_' + idx + '__';
+    });
+    const rewritten = masked.replace(/(background(?:-image)?\s*:)([^;{}]+)/gi, function (m, prop, val) {
+      if (val.indexOf('url(') < 0) return m;
+      return prop + replaceCssUrlsByMap(val, location.href, urlMap);
+    });
+    return rewritten.replace(/__TROVE_FF_(\d+)__/g, function (_, idx) {
+      return fontPlaceholders[parseInt(idx, 10)] || '';
+    });
+  }
+
+  async function inlineBackgroundImagesBestEffort(clone, inlinedCss, budgetLimit) {
+    const budgetCap = Math.min(MAX_BG_IMAGE_BUDGET, Math.max(0, budgetLimit || 0));
+    if (budgetCap <= 4096) {
+      return { css: inlinedCss, count: 0, bytesUsed: 0, hasExternal: false };
+    }
+
+    const liveInline = document.querySelectorAll('[style*="url("]');
+    const cloneInline = clone.querySelectorAll('[style*="url("]');
+    const inlineCount = Math.min(liveInline.length, cloneInline.length);
+
+    const priorityUrls = [];
+    const secondaryUrls = [];
+    const seen = Object.create(null);
+
+    function pushUrl(url, isPriority) {
+      if (!url || !/^https?:/i.test(url) || seen[url]) return;
+      seen[url] = 1;
+      if (isPriority) priorityUrls.push(url);
+      else secondaryUrls.push(url);
+    }
+
+    // 1) Inline style="...url(...)..." on DOM elements (near-viewport prioritized)
+    const inlineCloneTargets = [];
+    for (let i = 0; i < inlineCount; i++) {
+      const live = liveInline[i];
+      const dst = cloneInline[i];
+      const styleVal = dst.getAttribute('style') || '';
+      if (styleVal.indexOf('url(') < 0) continue;
+      const urls = extractHttpUrlsFromCssValue(styleVal, location.href);
+      if (!urls.length) continue;
+      inlineCloneTargets.push(dst);
+      const near = isElementNearViewport(live);
+      for (let j = 0; j < urls.length; j++) pushUrl(urls[j], near);
+    }
+
+    // 2) Computed background-image on prominent visible containers (hero banners, cards, sections)
+    try {
+      const visibleCands = document.querySelectorAll('body, header, main, section, article, figure, [class*="hero" i], [class*="banner" i], [class*="cover" i], [class*="bg" i], [class*="card" i]');
+      const scanCap = Math.min(visibleCands.length, 320);
+      for (let i = 0; i < scanCap; i++) {
+        const el = visibleCands[i];
+        let r;
+        try { r = el.getBoundingClientRect(); } catch (e) { continue; }
+        if (r.width < 24 || r.height < 24) continue;
+        let bg = '';
+        try { bg = getComputedStyle(el).backgroundImage || ''; } catch (e) { continue; }
+        if (!bg || bg === 'none' || bg.indexOf('url(') < 0) continue;
+        const urls = extractHttpUrlsFromCssValue(bg, location.href);
+        const near = isElementNearViewport(el);
+        for (let j = 0; j < urls.length; j++) pushUrl(urls[j], near);
+      }
+    } catch (e) {}
+
+    // 3) Remaining background/background-image url() declarations in collected stylesheets
+    const cssUrls = extractCssBackgroundImageUrls(inlinedCss);
+    for (let i = 0; i < cssUrls.length; i++) pushUrl(cssUrls[i], false);
+
+    const allUrls = priorityUrls.concat(secondaryUrls);
+    if (!allUrls.length) {
+      return { css: inlinedCss, count: 0, bytesUsed: 0, hasExternal: false };
+    }
+
+    const cappedUrls = allUrls.slice(0, MAX_INLINED_BG_IMAGES);
+    const fetched = new Array(cappedUrls.length);
+    await runPool(cappedUrls, FETCH_CONCURRENCY, async function (u, idx) {
+      const du = await fetchImageAsDataUri(u, 1200, MAX_SINGLE_BG_IMAGE_BYTES);
+      if (du) fetched[idx] = du;
+    });
+
+    const urlMap = Object.create(null);
+    let bytesUsed = 0;
+    let count = 0;
+    let hasExternal = allUrls.length > cappedUrls.length;
+
+    for (let i = 0; i < cappedUrls.length; i++) {
+      const du = fetched[i];
+      if (du && du.length <= MAX_SINGLE_BG_IMAGE_BYTES && (bytesUsed + du.length) <= budgetCap) {
+        urlMap[cappedUrls[i]] = du;
+        bytesUsed += du.length;
+        count++;
+      } else {
+        hasExternal = true;
+      }
+    }
+
+    if (count > 0) {
+      for (let i = 0; i < inlineCloneTargets.length; i++) {
+        const dst = inlineCloneTargets[i];
+        const st = dst.getAttribute('style') || '';
+        if (st) dst.setAttribute('style', replaceCssUrlsByMap(st, location.href, urlMap));
+      }
+      inlinedCss = replaceBackgroundUrlsInCss(inlinedCss, urlMap);
+    }
+
+    return { css: inlinedCss, count: count, bytesUsed: bytesUsed, hasExternal: hasExternal };
+  }
+
+  function sniffSafeFontMagic(bytes) {
+    if (!bytes || bytes.length < 4) return null;
+    // wOFF2: "wOF2"
+    if (bytes[0] === 0x77 && bytes[1] === 0x4f && bytes[2] === 0x46 && bytes[3] === 0x32) {
+      return { mime: 'font/woff2', format: 'woff2' };
+    }
+    // wOFF: "wOFF"
+    if (bytes[0] === 0x77 && bytes[1] === 0x4f && bytes[2] === 0x46 && bytes[3] === 0x46) {
+      return { mime: 'font/woff', format: 'woff' };
+    }
+    // OpenType: "OTTO"
+    if (bytes[0] === 0x4f && bytes[1] === 0x54 && bytes[2] === 0x54 && bytes[3] === 0x4f) {
+      return { mime: 'font/otf', format: 'opentype' };
+    }
+    // TrueType: 0x00 0x01 0x00 0x00 or "true"
+    if ((bytes[0] === 0x00 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) ||
+        (bytes[0] === 0x74 && bytes[1] === 0x72 && bytes[2] === 0x75 && bytes[3] === 0x65)) {
+      return { mime: 'font/ttf', format: 'truetype' };
+    }
+    return null;
+  }
+
+  function pickBestFontCandidate(srcValue) {
+    const cands = [];
+    const re = /url\(\s*(['"]?)([^)'"]+)\1\s*\)(?:\s*format\(\s*['"]?([^)'"]+)['"]?\s*\))?/gi;
+    let m;
+    while ((m = re.exec(String(srcValue || ''))) !== null) {
+      const raw = String(m[2] || '').trim();
+      if (!raw || /^(data:|blob:|#|about:)/i.test(raw) || isDangerousUri(raw)) continue;
+      const abs = resolveAbsUrl(raw, location.href);
+      if (!abs || !/^https?:/i.test(abs)) continue;
+      const fmt = String(m[3] || '').toLowerCase().trim();
+      const pathLow = abs.split(/[?#]/)[0].toLowerCase();
+      if (fmt === 'embedded-opentype' || fmt === 'svg' || /\.(eot|svg)$/.test(pathLow)) continue;
+      let rank = 5;
+      if (fmt === 'woff2' || /\.woff2$/.test(pathLow)) rank = 1;
+      else if (fmt === 'woff' || /\.woff$/.test(pathLow)) rank = 2;
+      else if (fmt === 'truetype' || /\.ttf$/.test(pathLow)) rank = 3;
+      else if (fmt === 'opentype' || /\.otf$/.test(pathLow)) rank = 4;
+      cands.push({ url: abs, rank: rank });
+    }
+    if (!cands.length) return null;
+    cands.sort(function (a, b) { return a.rank - b.rank; });
+    return cands[0].url;
+  }
+
+  function collectActiveFontFamilies() {
+    const set = Object.create(null);
+    const probes = document.querySelectorAll('body, h1, h2, h3, p, article, main, code, pre');
+    const cap = Math.min(probes.length, 48);
+    for (let i = 0; i < cap; i++) {
+      let ff = '';
+      try { ff = getComputedStyle(probes[i]).fontFamily || ''; } catch (e) { continue; }
+      ff.split(',').forEach(function (part) {
+        const clean = part.replace(/^['"\s]+|['"\s]+$/g, '').toLowerCase();
+        if (clean) set[clean] = 1;
+      });
+    }
+    return set;
+  }
+
+  async function fetchSafeFontAsDataUri(absUrl, maxBytes) {
+    if (!absUrl || !/^https?:/i.test(absUrl)) return null;
+    const cap = Math.min(MAX_SINGLE_FONT_BYTES, maxBytes || MAX_SINGLE_FONT_BYTES);
+    const ac = new AbortController();
+    const timer = setTimeout(function () { ac.abort(); }, CROSS_ORIGIN_FETCH_TIMEOUT_MS);
+    try {
+      const resp = await fetch(absUrl, { credentials: 'omit', signal: ac.signal });
+      if (resp.ok) {
+        const cl = parseInt(resp.headers.get('content-length') || '0', 10);
+        if (!cl || cl <= cap) {
+          const buf = await resp.arrayBuffer();
+          if (buf && buf.byteLength > 0 && buf.byteLength <= cap) {
+            const bytes = new Uint8Array(buf);
+            const info = sniffSafeFontMagic(bytes);
+            if (info) {
+              const dataUri = 'data:' + info.mime + ';base64,' + bytesToBase64(bytes);
+              return { dataUri: dataUri, format: info.format, size: dataUri.length };
+            }
+          }
+        }
+      }
+    } catch (e) {
+    } finally {
+      clearTimeout(timer);
+    }
+
+    // Fallback via MV3 background SW safe font fetch
+    if (T.send) {
+      try {
+        const bg = await T.send({
+          type: 'FETCH_FONT_DATA',
+          url: absUrl,
+          referer: location.href,
+          maxBytes: cap,
+          timeout: CROSS_ORIGIN_FETCH_TIMEOUT_MS
+        });
+        if (bg && bg.ok && bg.dataUrl && bg.format) {
+          return { dataUri: bg.dataUrl, format: bg.format, size: bg.dataUrl.length };
+        }
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  async function inlineSafeFontFacesBestEffort(inlinedCss, budgetLimit) {
+    const budgetCap = Math.min(MAX_FONT_BUDGET, Math.max(0, budgetLimit || 0));
+    if (!inlinedCss || budgetCap <= 8192 || inlinedCss.indexOf('@font-face') < 0) {
+      return { css: inlinedCss, count: 0, bytesUsed: 0 };
+    }
+
+    const activeFamilies = collectActiveFontFamilies();
+    const blocks = [];
+    const ffRe = /@font-face\s*\{([^}]*)\}/gi;
+    let m;
+    while ((m = ffRe.exec(inlinedCss)) !== null) {
+      const body = m[1] || '';
+      const srcMatch = /src\s*:([^;]+);?/i.exec(body);
+      if (!srcMatch) continue;
+      const url = pickBestFontCandidate(srcMatch[1]);
+      if (!url) continue;
+      const famMatch = /font-family\s*:\s*(['"]?)([^;'"]+)\1/i.exec(body);
+      const fam = famMatch ? famMatch[2].trim().toLowerCase() : '';
+      const active = !!(fam && activeFamilies[fam]);
+      blocks.push({ url: url, active: active });
+    }
+    if (!blocks.length) {
+      return { css: inlinedCss, count: 0, bytesUsed: 0 };
+    }
+
+    // Prioritize active page font families first
+    const orderedUrls = [];
+    const seen = Object.create(null);
+    blocks.forEach(function (b) { if (b.active && !seen[b.url]) { seen[b.url] = 1; orderedUrls.push(b.url); } });
+    blocks.forEach(function (b) { if (!b.active && !seen[b.url]) { seen[b.url] = 1; orderedUrls.push(b.url); } });
+
+    const cappedUrls = orderedUrls.slice(0, MAX_INLINED_FONTS);
+    const fetched = new Array(cappedUrls.length);
+    await runPool(cappedUrls, Math.min(4, FETCH_CONCURRENCY), async function (u, idx) {
+      const res = await fetchSafeFontAsDataUri(u, MAX_SINGLE_FONT_BYTES);
+      if (res) fetched[idx] = res;
+    });
+
+    const fontMap = Object.create(null);
+    let bytesUsed = 0;
+    let count = 0;
+    for (let i = 0; i < cappedUrls.length; i++) {
+      const item = fetched[i];
+      if (item && item.size && (bytesUsed + item.size) <= budgetCap) {
+        fontMap[cappedUrls[i]] = item;
+        bytesUsed += item.size;
+        count++;
+      }
+    }
+
+    if (!count) {
+      return { css: inlinedCss, count: 0, bytesUsed: 0 };
+    }
+
+    const updatedCss = inlinedCss.replace(/@font-face\s*\{([^}]*)\}/gi, function (full, body) {
+      const srcMatch = /(src\s*:)([^;]+)(;?)/i.exec(body);
+      if (!srcMatch) return full;
+      const url = pickBestFontCandidate(srcMatch[2]);
+      const hit = url ? fontMap[url] : null;
+      if (!hit) return full;
+      const newBody = body.replace(/src\s*:[^;]+;?/i, 'src: url("' + hit.dataUri + '") format("' + hit.format + '");');
+      return '@font-face {' + newBody + '}';
+    });
+
+    return { css: updatedCss, count: count, bytesUsed: bytesUsed };
+  }
+
   function stripClonePictureSources(dstImg) {
     if (!dstImg || !dstImg.parentElement) return;
     if ((dstImg.parentElement.tagName || '').toUpperCase() !== 'PICTURE') return;
@@ -424,15 +764,18 @@
     const cloneImgs = clone.querySelectorAll('img');
     const cloneCanvases = clone.querySelectorAll('canvas');
 
-    // Reserve budget for HTML skeleton + CSS + metadata overhead, capped at 10 MiB for images
+    // Reserve budget for HTML skeleton + CSS + metadata overhead, capped at 10 MiB for embedded media
     const cssResult = await collectStylesheetsBestEffort();
-    const inlinedCss = cssResult.css;
+    const rawInlinedCss = cssResult.css;
+    let inlinedCss = rawInlinedCss;
     const inlinedHrefs = cssResult.inlinedHrefs;
     let imageBudget = Math.min(
       MAX_INLINED_IMAGE_BUDGET,
-      Math.max(0, MAX_ARCHIVE_BYTES - (inlinedCss.length + 512 * 1024))
+      Math.max(0, MAX_ARCHIVE_BYTES - (rawInlinedCss.length + 512 * 1024))
     );
     let inlinedImages = 0;
+    let inlinedBgImages = 0;
+    let inlinedFonts = 0;
     let hasExternalImages = false;
     const inlinedImgRefs = [];
     const crossOriginImgJobs = [];
@@ -531,6 +874,19 @@
       }
     }
 
+    // Enhance archive fidelity: inline key CSS background-image: url(...) & safe @font-face within strict budgets
+    const bgRes = await inlineBackgroundImagesBestEffort(clone, inlinedCss, imageBudget);
+    inlinedCss = bgRes.css;
+    inlinedBgImages = bgRes.count;
+    imageBudget = Math.max(0, imageBudget - bgRes.bytesUsed);
+    if (bgRes.hasExternal) hasExternalImages = true;
+
+    const cssWithBgOnly = inlinedCss;
+    const fontRes = await inlineSafeFontFacesBestEffort(inlinedCss, imageBudget);
+    inlinedCss = fontRes.css;
+    inlinedFonts = fontRes.count;
+    imageBudget = Math.max(0, imageBudget - fontRes.bytesUsed);
+
     // Only remove external stylesheet <link> tags that were actually inlined;
     // keep un-inlined cross-origin CDN stylesheets with absolute href as fallback!
     let head = clone.querySelector('head');
@@ -598,17 +954,26 @@
       }
     }
 
+    let inlinedStyleEl = null;
     if (inlinedCss) {
-      const styleEl = document.createElement('style');
-      styleEl.setAttribute('data-trove-inlined', '1');
-      styleEl.textContent = inlinedCss;
-      head.appendChild(styleEl);
+      inlinedStyleEl = document.createElement('style');
+      inlinedStyleEl.setAttribute('data-trove-inlined', '1');
+      inlinedStyleEl.textContent = inlinedCss;
+      head.appendChild(inlinedStyleEl);
     }
 
     let html = '<!doctype html>\n' + finalStripCheck(clone.outerHTML);
     let totalBytes = byteLengthUtf8(html);
 
-    // Enforce strict 12 MiB cap by pruning largest inlined DataURIs if needed
+    // Step 1 budget guard: revert inlined @font-face DataURIs first if archive exceeded 12 MiB
+    if (totalBytes > MAX_ARCHIVE_BYTES && inlinedStyleEl && inlinedFonts > 0) {
+      inlinedStyleEl.textContent = cssWithBgOnly;
+      inlinedFonts = 0;
+      html = '<!doctype html>\n' + finalStripCheck(clone.outerHTML);
+      totalBytes = byteLengthUtf8(html);
+    }
+
+    // Step 2 budget guard: prune largest inlined <img> DataURIs if still over 12 MiB
     if (totalBytes > MAX_ARCHIVE_BYTES && inlinedImgRefs.length) {
       inlinedImgRefs.sort(function (a, b) { return b.size - a.size; });
       for (let i = 0; i < inlinedImgRefs.length && totalBytes > MAX_ARCHIVE_BYTES; i++) {
@@ -616,6 +981,14 @@
         inlinedImgRefs[i].el.setAttribute('data-trove-pruned', 'budget');
         totalBytes -= inlinedImgRefs[i].size;
       }
+      html = '<!doctype html>\n' + finalStripCheck(clone.outerHTML);
+      totalBytes = byteLengthUtf8(html);
+    }
+
+    // Step 3 budget guard: revert CSS background-image DataURIs if still over 12 MiB
+    if (totalBytes > MAX_ARCHIVE_BYTES && inlinedStyleEl && inlinedBgImages > 0) {
+      inlinedStyleEl.textContent = rawInlinedCss;
+      inlinedBgImages = 0;
       html = '<!doctype html>\n' + finalStripCheck(clone.outerHTML);
       totalBytes = byteLengthUtf8(html);
     }
@@ -643,7 +1016,9 @@
       pageUrl: meta.url || location.href,
       description: meta.description || '',
       byteLength: totalBytes,
-      inlinedImages: inlinedImages
+      inlinedImages: inlinedImages,
+      inlinedBgImages: inlinedBgImages,
+      inlinedFonts: inlinedFonts
     };
   };
 

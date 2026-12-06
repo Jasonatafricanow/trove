@@ -161,7 +161,7 @@ struct IntelligencePopoverView: View {
                 Text("安装本地推荐模型")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
-                Text("离线运行于 Apple 芯片，开启语义搜图与人物识别")
+                Text(TroveL10n.t("intelligence.popover.cold_desc", fallback: "在本机 Mac 上离线运行，开启语义搜图与人物识别"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)

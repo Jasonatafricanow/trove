@@ -1220,7 +1220,7 @@ final class VideoSkimCache: @unchecked Sendable {
                     mipmapped: false
                 )
                 desc.usage = [.shaderRead]
-                desc.storageMode = .shared
+                desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
                 if let t0 = device.makeTexture(descriptor: desc),
                    let t1 = device.makeTexture(descriptor: desc)
                 {
@@ -1390,7 +1390,7 @@ final class VideoSkimCache: @unchecked Sendable {
             mipmapped: false
         )
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         tex.label = Self.p3TextureLabel
         raw.withUnsafeBytes { ptr in

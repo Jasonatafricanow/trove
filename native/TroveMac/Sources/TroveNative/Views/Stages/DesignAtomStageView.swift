@@ -126,7 +126,7 @@ struct DesignAtomStageView: View {
         )
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.18), radius: 28, y: 12)
         .onAppear { hydrateAtomData() }
-        .onChange(of: context.itemId) { _, _ in hydrateAtomData() }
+        .troveOnChange(of: context.itemId) { _, _ in hydrateAtomData() }
         .onDisappear { parseTask?.cancel() }
     }
 

@@ -3,6 +3,7 @@ import SwiftUI
 
 private enum QuickJumpTab: String, CaseIterable, Identifiable {
     case all
+    case selection
     case assets
     case folders
     case tags
@@ -14,10 +15,11 @@ private enum QuickJumpTab: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .all: return TroveL10n.t("quickjump.tab.all", fallback: "全部")
+        case .selection: return TroveL10n.t("quickjump.v095.tab.selection", fallback: "选中操作")
         case .assets: return TroveL10n.t("quickjump.tab.assets", fallback: "素材")
         case .folders: return TroveL10n.t("quickjump.tab.folders", fallback: "文件夹")
         case .tags: return TroveL10n.t("quickjump.tab.tags", fallback: "标签")
-        case .views: return TroveL10n.t("quickjump.tab.views", fallback: "视图与筛选")
+        case .views: return TroveL10n.t("quickjump.tab.views", fallback: "视图与预设")
         case .commands: return TroveL10n.t("quickjump.tab.commands", fallback: "命令")
         }
     }
@@ -32,8 +34,41 @@ private struct QuickJumpItem: Identifiable {
     let iconTint: Color
     let badgeText: String?
     let isShortcutBadge: Bool
+    let altBadgeText: String?
+    let priorityBoost: Int
     let searchKeyLower: String
     let action: (AppState) -> Void
+    let altAction: ((AppState) -> Void)?
+
+    init(
+        id: String,
+        tab: QuickJumpTab,
+        title: String,
+        subtitle: String,
+        icon: String,
+        iconTint: Color,
+        badgeText: String?,
+        isShortcutBadge: Bool,
+        altBadgeText: String? = nil,
+        priorityBoost: Int = 0,
+        searchKeyLower: String,
+        action: @escaping (AppState) -> Void,
+        altAction: ((AppState) -> Void)? = nil
+    ) {
+        self.id = id
+        self.tab = tab
+        self.title = title
+        self.subtitle = subtitle
+        self.icon = icon
+        self.iconTint = iconTint
+        self.badgeText = badgeText
+        self.isShortcutBadge = isShortcutBadge
+        self.altBadgeText = altBadgeText
+        self.priorityBoost = priorityBoost
+        self.searchKeyLower = searchKeyLower
+        self.action = action
+        self.altAction = altAction
+    }
 }
 
 struct QuickJumpOverlay: View {
@@ -81,8 +116,26 @@ struct QuickJumpOverlay: View {
         }
     }
 
+    private var hasActiveSelection: Bool {
+        !appState.selectedItemIndices.isEmpty
+    }
+
+    private var visibleTabs: [QuickJumpTab] {
+        switch appState.quickJumpLaunchMode {
+        case .quickFileFolder:
+            return [.folders, .selection, .all]
+        case .quickTag:
+            return [.tags, .selection, .all]
+        case .standard:
+            if hasActiveSelection {
+                return QuickJumpTab.allCases
+            }
+            return QuickJumpTab.allCases.filter { $0 != .selection }
+        }
+    }
+
     private var catalogRefreshKey: String {
-        "\(TroveL10n.activeLanguageCode)|\(appState.libraryPath)|\(appState.libHandle?.rev ?? 0)|\(appState.inboxCount)|\(appState.unfiledCount)|\(appState.tags.count)|\(appState.tagGroups.count)|\(appState.missingCount)|\(appState.deletedCount)|\(appState.selectedItemIndices.count)|\(appState.flatFolders.count)|\(appState.smartFolders.count)|\(appState.faceEngine.visiblePeopleCount)|\(appState.vision.isIndexingOCR)|\(appState.vision.isIndexingVision)|\(appState.showShelf)|\(appState.showFilterBar)|\(appState.showInspector)|\(appState.isWritable)|\(appState.canUndo)|\(appState.canRedo)|\(appState.hasSyncConflict)|\(appState.cloudConflictVersions.count)|\(appState.isICloudLibrary)|\(appState.recentLibraries.count)|\(appState.privacyVault.stateRevision)"
+        "\(TroveL10n.activeLanguageCode)|\(appState.libraryPath)|\(appState.libHandle?.rev ?? 0)|\(appState.inboxCount)|\(appState.unfiledCount)|\(appState.tags.count)|\(appState.tagGroups.count)|\(appState.missingCount)|\(appState.deletedCount)|\(appState.selectedItemIndices.count)|\(appState.flatFolders.count)|\(appState.smartFolders.count)|\(appState.faceEngine.visiblePeopleCount)|\(appState.vision.isIndexingOCR)|\(appState.vision.isIndexingVision)|\(appState.showShelf)|\(appState.showFilterBar)|\(appState.showInspector)|\(appState.isWritable)|\(appState.canUndo)|\(appState.canRedo)|\(appState.hasSyncConflict)|\(appState.cloudConflictVersions.count)|\(appState.isICloudLibrary)|\(appState.recentLibraries.count)|\(appState.privacyVault.stateRevision)|\(appState.extendedMeta.revision)|\(appState.workspacePresets.count)|\(appState.activeWorkspacePresetId ?? "")|\(appState.quickJumpLaunchMode.rawValue)|\(WorkspaceWindowManager.shared.detachedStageFollowsSelection)"
     }
 
     private var resultsCacheKey: ResultsCacheKey {
@@ -95,6 +148,11 @@ struct QuickJumpOverlay: View {
         )
     }
 
+    private func dismissQuickJump() {
+        appState.quickJumpLaunchMode = .standard
+        appState.showQuickJump = false
+    }
+
     var body: some View {
         let results = cachedResults
         let animOn = appState.displayOptions.enableAnimations
@@ -103,18 +161,21 @@ struct QuickJumpOverlay: View {
             Color.black.opacity(0.24)
                 .ignoresSafeArea()
                 .onTapGesture {
-                    appState.showQuickJump = false
+                    dismissQuickJump()
                 }
 
             VStack(spacing: 0) {
                 searchInputHeader(results: results)
+                if hasActiveSelection {
+                    selectionContextStrip
+                }
                 TroveGlassDivider()
                 scopeTabsBar(resultCount: results.count, animOn: animOn)
                 TroveGlassDivider()
                 resultsSection(results: results, animOn: animOn)
-                keyboardHintsFooter
+                keyboardHintsFooter(results: results)
             }
-            .frame(maxWidth: 620)
+            .frame(maxWidth: 640)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .troveGlassRoundedRect(cornerRadius: 18)
             .overlay(
@@ -127,32 +188,43 @@ struct QuickJumpOverlay: View {
             .padding(.bottom, 72)
         }
         .onAppear {
+            switch appState.quickJumpLaunchMode {
+            case .quickFileFolder:
+                activeTab = .folders
+            case .quickTag:
+                activeTab = .tags
+            case .standard:
+                activeTab = .all
+            }
             catalog = buildCatalog()
             catalogVersion &+= 1
             cachedResults = computeFilteredItems()
             selectedIdx = 0
             searchFocused = true
         }
-        .onChange(of: catalogRefreshKey) { _, _ in
+        .troveOnChange(of: catalogRefreshKey) { _, _ in
+            if !visibleTabs.contains(activeTab) {
+                activeTab = visibleTabs.first ?? .all
+            }
             catalog = buildCatalog()
             catalogVersion &+= 1
         }
-        .onChange(of: resultsCacheKey) { _, _ in
+        .troveOnChange(of: resultsCacheKey) { _, _ in
             cachedResults = computeFilteredItems()
         }
-        .onChange(of: queryText) { _, _ in selectedIdx = 0 }
-        .task(id: "\(queryText)|\(appState.privacyVault.stateRevision)") {
+        .troveOnChange(of: queryText) { _, _ in selectedIdx = 0 }
+        .task(id: "\(queryText)|\(appState.privacyVault.stateRevision)|\(appState.quickJumpLaunchMode.rawValue)") {
             await performVaultSafeAssetSearch()
         }
-        .onKeyPress(.escape) {
-            appState.showQuickJump = false
+        .troveOnKeyPress(.escape) {
+            dismissQuickJump()
             return .handled
         }
-        .onKeyPress(.return) {
-            executeSelection(in: results)
+        .troveOnKeyPress(.return, phases: .down) { press in
+            executeSelection(in: results, alternate: press.modifiers.contains(.option))
             return .handled
         }
-        .onKeyPress(.downArrow) {
+        .troveOnKeyPress(.downArrow) {
             if !results.isEmpty {
                 allowHoverSelect = false
                 lastPointerScreenLoc = NSEvent.mouseLocation
@@ -161,7 +233,7 @@ struct QuickJumpOverlay: View {
             }
             return .handled
         }
-        .onKeyPress(.upArrow) {
+        .troveOnKeyPress(.upArrow) {
             if !results.isEmpty {
                 allowHoverSelect = false
                 lastPointerScreenLoc = NSEvent.mouseLocation
@@ -170,8 +242,8 @@ struct QuickJumpOverlay: View {
             }
             return .handled
         }
-        .onKeyPress(.tab, phases: .down) { press in
-            let tabs = QuickJumpTab.allCases
+        .troveOnKeyPress(.tab, phases: .down) { press in
+            let tabs = visibleTabs
             if let cur = tabs.firstIndex(of: activeTab) {
                 let delta = press.modifiers.contains(.shift) ? -1 : 1
                 activeTab = tabs[(cur + delta + tabs.count) % tabs.count]
@@ -182,21 +254,44 @@ struct QuickJumpOverlay: View {
         }
     }
 
+    private var searchPlaceholderText: String {
+        switch appState.quickJumpLaunchMode {
+        case .quickFileFolder:
+            return TroveL10n.t("quickjump.v095.placeholder.file", fallback: "输入文件夹名 · ⏎ 归档所选 · ⌥⏎ 移动…")
+        case .quickTag:
+            return TroveL10n.t("quickjump.v095.placeholder.tag", fallback: "输入标签名（或 -标签 移除）· ⏎ 添加 · ⌥⏎ 移除…")
+        case .standard:
+            if hasActiveSelection {
+                return TroveL10n.t("quickjump.v095.placeholder.selection", fallback: "输入文件夹归档、#标签 批增删、情绪板、场景预设或命令…")
+            }
+            return TroveL10n.t("quickjump.placeholder", fallback: "搜索素材文件名、文件夹、标签、最近库或命令…")
+        }
+    }
+
+    private var headerIconName: String {
+        switch appState.quickJumpLaunchMode {
+        case .quickFileFolder: return "folder.badge.plus"
+        case .quickTag: return "tag.fill"
+        case .standard: return hasActiveSelection ? "bolt.fill" : "magnifyingglass"
+        }
+    }
+
     private func searchInputHeader(results: [QuickJumpItem]) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 17, weight: .regular))
-                .foregroundStyle(searchFocused ? Color.accentColor : Color.secondary)
+            Image(systemName: headerIconName)
+                .font(.system(size: 16.5, weight: .regular))
+                .foregroundStyle(searchFocused || hasActiveSelection ? Color.accentColor : Color.secondary)
                 .frame(width: 20, height: 20)
 
-            TextField(TroveL10n.t("quickjump.placeholder", fallback: "搜索素材文件名、文件夹、标签、最近库或命令…"), text: $queryText)
+            TextField(searchPlaceholderText, text: $queryText)
                 .textFieldStyle(.plain)
                 .font(.system(size: 16.5, weight: .regular))
                 .focused($searchFocused)
                 .troveNoFocusRing()
                 .accessibilityLabel(TroveL10n.t("quickjump.search_a11y", fallback: "快速跳转命令与素材搜索"))
                 .onSubmit {
-                    executeSelection(in: results)
+                    let optHeld = NSEvent.modifierFlags.contains(.option)
+                    executeSelection(in: results, alternate: optHeld)
                 }
 
             ZStack {
@@ -211,7 +306,70 @@ struct QuickJumpOverlay: View {
             .frame(width: 20, height: 20)
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.vertical, 13)
+    }
+
+    private var selectionContextStrip: some View {
+        let count = appState.selectedItemIndices.count
+        let modeBadge: String = {
+            switch appState.quickJumpLaunchMode {
+            case .quickFileFolder:
+                return TroveL10n.t("quickjump.v095.mode.file", fallback: "快捷归档 (M)")
+            case .quickTag:
+                return TroveL10n.t("quickjump.v095.mode.tag", fallback: "快捷打标 (T)")
+            case .standard:
+                return TroveL10n.t("quickjump.v095.mode.selection", fallback: "选中操作优先")
+            }
+        }()
+        return HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(TroveL10n.f("quickjump.v095.selected_n", fallback: "已选 %d 项", count))
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.accentColor.opacity(0.12), in: Capsule())
+
+            Text(modeBadge)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            if !appState.isWritable {
+                Text(TroveL10n.t("quickjump.v095.readonly_badge", fallback: "只读保护"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                    .help(appState.readOnlyReasonMessage)
+            }
+
+            Spacer(minLength: 8)
+
+            if appState.quickJumpLaunchMode != .standard {
+                Button(TroveL10n.t("quickjump.v095.show_all_actions", fallback: "切换全部命令")) {
+                    appState.quickJumpLaunchMode = .standard
+                    activeTab = .all
+                    selectedIdx = 0
+                }
+                .buttonStyle(.plain)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .troveNoFocusRing()
+            } else {
+                Text(TroveL10n.t("quickjump.v095.tip_inline", fallback: "键入文件夹归档 · #标签 批改"))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 9)
     }
 
     private func scopeTabsBar(resultCount: Int, animOn: Bool) -> some View {
@@ -219,7 +377,7 @@ struct QuickJumpOverlay: View {
             HStack(spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
-                        ForEach(QuickJumpTab.allCases) { tab in
+                        ForEach(visibleTabs) { tab in
                             let isSel = activeTab == tab
                             let isHov = hoveredTab == tab
                             Button {
@@ -269,7 +427,7 @@ struct QuickJumpOverlay: View {
     @ViewBuilder
     private func resultsSection(results: [QuickJumpItem], animOn: Bool) -> some View {
         if results.isEmpty {
-            ContentUnavailableView(
+            TroveEmptyStateView(
                 TroveL10n.t("quickjump.empty.title", fallback: "没有匹配的结果"),
                 systemImage: "magnifyingglass",
                 description: Text(TroveL10n.t("quickjump.empty.desc", fallback: "尝试更换关键词，或切换分类查看全部命令。"))
@@ -289,11 +447,13 @@ struct QuickJumpOverlay: View {
                                 icon: item.icon,
                                 iconTint: item.iconTint,
                                 badgeText: item.badgeText,
+                                altBadgeText: item.altBadgeText,
                                 isShortcutBadge: item.isShortcutBadge,
                                 isSelected: idx == clampedSel,
                                 onSelect: {
                                     selectedIdx = idx
-                                    execute(item)
+                                    let optHeld = NSEvent.modifierFlags.contains(.option)
+                                    execute(item, alternate: optHeld)
                                 },
                                 onHoverSelect: {
                                     let curLoc = NSEvent.mouseLocation
@@ -312,9 +472,9 @@ struct QuickJumpOverlay: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                 }
-                .frame(maxHeight: 360)
+                .frame(maxHeight: 372)
                 .troveSoftVerticalScrollEdges()
-                .onChange(of: scrollTrigger) { _, _ in
+                .troveOnChange(of: scrollTrigger) { _, _ in
                     let target = min(selectedIdx, max(0, results.count - 1))
                     troveWithAnimation(enabled: animOn, reduceMotion: reduceMotion, TroveMotion.hover) {
                         proxy.scrollTo(target, anchor: .center)
@@ -324,10 +484,16 @@ struct QuickJumpOverlay: View {
         }
     }
 
-    private var keyboardHintsFooter: some View {
-        HStack(spacing: 14) {
+    private func keyboardHintsFooter(results: [QuickJumpItem]) -> some View {
+        let clampedSel = min(selectedIdx, max(0, results.count - 1))
+        let activeAltHint = results.indices.contains(clampedSel) ? results[clampedSel].altBadgeText : nil
+        return HStack(spacing: 14) {
             Text(TroveL10n.t("quickjump.hint.select", fallback: "↑↓ 选择"))
-            Text(TroveL10n.t("quickjump.hint.open", fallback: "⏎ 打开"))
+            Text(TroveL10n.t("quickjump.hint.open", fallback: "⏎ 执行"))
+            if let alt = activeAltHint {
+                Text(alt)
+                    .foregroundStyle(Color.accentColor.opacity(0.85))
+            }
             Text(TroveL10n.t("quickjump.hint.tab", fallback: "Tab / ⇧Tab 切换分类"))
             Spacer()
             Text(TroveL10n.t("quickjump.hint.close", fallback: "Esc 关闭"))
@@ -341,7 +507,11 @@ struct QuickJumpOverlay: View {
 
     private func performVaultSafeAssetSearch() async {
         let trimmed = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let lib = appState.libHandle else {
+        guard appState.quickJumpLaunchMode == .standard,
+              !trimmed.isEmpty,
+              !trimmed.hasPrefix("#"),
+              let lib = appState.libHandle
+        else {
             if !matchedAssets.isEmpty {
                 matchedAssets = []
                 matchedAssetsVersion &+= 1
@@ -399,16 +569,20 @@ struct QuickJumpOverlay: View {
         matchedAssetsVersion &+= 1
     }
 
-    private func executeSelection(in results: [QuickJumpItem]) {
+    private func executeSelection(in results: [QuickJumpItem], alternate: Bool = false) {
         guard !results.isEmpty else { return }
         let idx = min(selectedIdx, results.count - 1)
-        execute(results[idx])
+        execute(results[idx], alternate: alternate)
     }
 
-    private func execute(_ item: QuickJumpItem) {
+    private func execute(_ item: QuickJumpItem, alternate: Bool = false) {
         recordMRU(for: item.id)
-        appState.showQuickJump = false
-        item.action(appState)
+        dismissQuickJump()
+        if alternate, let alt = item.altAction {
+            alt(appState)
+        } else {
+            item.action(appState)
+        }
     }
 
     private func buildCatalog() -> [QuickJumpItem] {
@@ -423,8 +597,11 @@ struct QuickJumpOverlay: View {
             iconTint: Color = .secondary,
             badgeText: String? = nil,
             isShortcutBadge: Bool = false,
+            altBadgeText: String? = nil,
+            priorityBoost: Int = 0,
             searchKey: String,
-            action: @escaping (AppState) -> Void
+            action: @escaping (AppState) -> Void,
+            altAction: ((AppState) -> Void)? = nil
         ) {
             items.append(QuickJumpItem(
                 id: id,
@@ -435,9 +612,221 @@ struct QuickJumpOverlay: View {
                 iconTint: iconTint,
                 badgeText: badgeText,
                 isShortcutBadge: isShortcutBadge,
+                altBadgeText: altBadgeText,
+                priorityBoost: priorityBoost,
                 searchKeyLower: "\(title) \(searchKey)".lowercased(),
-                action: action
+                action: action,
+                altAction: altAction
             ))
+        }
+
+        let selCount = appState.selectedItemIndices.count
+        let hiddenVaultIds = appState.privacyVault.hiddenFolderIds(
+            folderTree: appState.folderTree,
+            libraryKey: appState.currentVaultLibraryKey
+        )
+
+        // MARK: Action-First Selection Context (v0.9.5)
+        if selCount > 0 {
+            // Top-level Selection Actions
+            appendItem(
+                id: "sel.shelf.add", tab: .selection,
+                title: TroveL10n.f("quickjump.v095.sel.add_shelf", fallback: "放入暂存架（%d 项）", selCount),
+                subtitle: TroveL10n.t("quickjump.v095.sel.add_shelf_sub", fallback: "收集至底部暂存架，便于整批拖出、对比或生成情绪板"),
+                icon: "tray.and.arrow.down.fill", iconTint: .accentColor,
+                badgeText: "B", isShortcutBadge: true, priorityBoost: 9,
+                searchKey: "暂存架 收集 shelf add drop"
+            ) { st in
+                st.addIdsToShelf(st.selectedItemIds())
+                st.showShelf = true
+            }
+
+            if selCount >= 2 {
+                appendItem(
+                    id: "sel.compare", tab: .selection,
+                    title: TroveL10n.f("quickjump.v095.sel.compare", fallback: "并排对比所选（%d 项）", selCount),
+                    subtitle: TroveL10n.t("quickjump.v095.sel.compare_sub", fallback: "进入全屏并排对比与差值检视"),
+                    icon: "rectangle.split.2x1", iconTint: .accentColor,
+                    badgeText: "C", isShortcutBadge: true, priorityBoost: 8,
+                    searchKey: "对比 compare side by side diff"
+                ) { st in
+                    st.openCompare()
+                }
+                appendItem(
+                    id: "sel.survey", tab: .selection,
+                    title: TroveL10n.f("quickjump.v095.sel.survey", fallback: "联系表审片（%d 项）", selCount),
+                    subtitle: TroveL10n.t("quickjump.v095.sel.survey_sub", fallback: "按选区进入联系表挑片视图"),
+                    icon: "square.grid.3x3", iconTint: .accentColor,
+                    badgeText: "N", isShortcutBadge: true, priorityBoost: 7,
+                    searchKey: "联系表 审片 survey contact sheet"
+                ) { st in
+                    st.openSurvey()
+                }
+            }
+
+            appendItem(
+                id: "sel.mood.new", tab: .selection,
+                title: TroveL10n.f("quickjump.v095.sel.new_mood", fallback: "新建情绪板并放入所选（%d 项）", selCount),
+                subtitle: TroveL10n.t("quickjump.v095.sel.new_mood_sub", fallback: "创建新画板并自动排布当前选中素材"),
+                icon: "rectangle.3.group.bubble.left", iconTint: .purple,
+                priorityBoost: 7,
+                searchKey: "新建 情绪板 画板 moodboard new create"
+            ) { st in
+                let ids = st.selectedItemIds()
+                st.createMoodboardFromOrderedItemIds(ids)
+            }
+
+            appendItem(
+                id: "sel.export", tab: .selection,
+                title: TroveL10n.f("quickjump.v095.sel.export", fallback: "导出所选素材（%d 项）…", selCount),
+                subtitle: TroveL10n.t("quickjump.cmd.export.sub", fallback: "原图导出或转码缩放为 JPEG/PNG/WebP/HEIC"),
+                icon: "square.and.arrow.up", iconTint: .accentColor,
+                badgeText: "⇧⌘E", isShortcutBadge: true, priorityBoost: 6,
+                searchKey: "导出 export batch"
+            ) { st in
+                st.openExportSheet()
+            }
+
+            // Action-First Writable Folders: Return = Archive (add), Option+Return = Move
+            for f in appState.flatFolders {
+                if !hiddenVaultIds.isEmpty && hiddenVaultIds.contains(f.id) { continue }
+                if appState.isInPlaceLibrary && f.isPhysicalFS { continue }
+                let folderId = f.id
+                let folderName = f.name
+                let depthHint = f.depth > 0
+                    ? TroveL10n.f("quickjump.sub.subfolder_lvl", fallback: "第 %d 层子文件夹", f.depth + 1)
+                    : ((appState.isInPlaceLibrary && !f.isPhysicalFS)
+                        ? TroveL10n.t("sidebar.section.virtual_collections", fallback: "虚拟合集")
+                        : TroveL10n.t("quickjump.sub.root_folder", fallback: "根文件夹"))
+                appendItem(
+                    id: "sel.f.\(folderId)",
+                    tab: .folders,
+                    title: folderName,
+                    subtitle: TroveL10n.f("quickjump.v095.sel.folder_sub", fallback: "归档所选 %d 项至此 · %@ · ⌥⏎ 移动", selCount, depthHint),
+                    icon: "folder.badge.plus",
+                    iconTint: .accentColor,
+                    badgeText: TroveL10n.t("quickjump.v095.badge.archive", fallback: "⏎ 归档"),
+                    isShortcutBadge: true,
+                    altBadgeText: TroveL10n.t("quickjump.v095.badge.move", fallback: "⌥⏎ 移动"),
+                    priorityBoost: appState.quickJumpLaunchMode == .quickFileFolder ? 14 : 6,
+                    searchKey: "归档 移动 文件夹 folder archive move \(folderName)",
+                    action: { st in
+                        guard st.isWritable else {
+                            st.showToast(st.readOnlyReasonMessage, severity: .warning)
+                            return
+                        }
+                        st.addSelectedToFolder(folderId: folderId)
+                    },
+                    altAction: { st in
+                        guard st.isWritable else {
+                            st.showToast(st.readOnlyReasonMessage, severity: .warning)
+                            return
+                        }
+                        st.moveSelectedToFolder(folderId: folderId)
+                    }
+                )
+            }
+
+            // Action-First Tags: Return = Batch Add, Option+Return = Batch Remove
+            for t in appState.tags {
+                let tagName = t.name
+                appendItem(
+                    id: "sel.t.\(tagName)",
+                    tab: .tags,
+                    title: "# \(tagName)",
+                    subtitle: TroveL10n.f("quickjump.v095.sel.tag_sub", fallback: "为所选 %d 项添加标签（共 %d 项使用）· ⌥⏎ 移除", selCount, t.count),
+                    icon: "tag.fill",
+                    iconTint: .accentColor,
+                    badgeText: TroveL10n.t("quickjump.v095.badge.add_tag", fallback: "⏎ 添加"),
+                    isShortcutBadge: true,
+                    altBadgeText: TroveL10n.t("quickjump.v095.badge.remove_tag", fallback: "⌥⏎ 移除"),
+                    priorityBoost: appState.quickJumpLaunchMode == .quickTag ? 14 : 5,
+                    searchKey: "标签 打标 移除 tag #\(tagName) \(tagName)",
+                    action: { st in
+                        guard st.isWritable else {
+                            st.showToast(st.readOnlyReasonMessage, severity: .warning)
+                            return
+                        }
+                        let ids = st.selectedItemIds()
+                        st.appendTags([tagName], toItemIds: ids)
+                    },
+                    altAction: { st in
+                        guard st.isWritable else {
+                            st.showToast(st.readOnlyReasonMessage, severity: .warning)
+                            return
+                        }
+                        let ids = st.selectedItemIds()
+                        st.removeTags([tagName], fromItemIds: ids)
+                    }
+                )
+            }
+        }
+
+        // Direct Moodboards Index (Action-First when selected: Return = Add to Board, Option+Return = Jump to Board)
+        for board in appState.extendedMeta.doc.moodboards {
+            let boardId = board.id
+            let boardName = board.name
+            let nodeCount = board.items.count
+            if selCount > 0 {
+                appendItem(
+                    id: "mb.\(boardId)",
+                    tab: .selection,
+                    title: TroveL10n.f("quickjump.v095.mb.add_title", fallback: "情绪板：%@", boardName),
+                    subtitle: TroveL10n.f("quickjump.v095.mb.add_sub", fallback: "将所选 %d 项加入画板（现有 %d 项）· ⌥⏎ 直接打开", selCount, nodeCount),
+                    icon: "rectangle.3.group.fill",
+                    iconTint: .purple,
+                    badgeText: TroveL10n.t("quickjump.v095.badge.add_board", fallback: "⏎ 入板"),
+                    isShortcutBadge: true,
+                    altBadgeText: TroveL10n.t("quickjump.v095.badge.jump", fallback: "⌥⏎ 跳转"),
+                    priorityBoost: 6,
+                    searchKey: "情绪板 画板 入板 moodboard board \(boardName)",
+                    action: { st in
+                        let added = st.addSelectedToMoodboard(boardId: boardId)
+                        if added > 0 {
+                            st.showToast(TroveL10n.f("quickjump.v095.mb.added_toast", fallback: "已将 %d 项加入情绪板「%@」", added, boardName))
+                        }
+                    },
+                    altAction: { st in
+                        st.activeMoodboardId = boardId
+                        st.setScope(.moodboards)
+                    }
+                )
+            } else {
+                appendItem(
+                    id: "mb.\(boardId)",
+                    tab: .views,
+                    title: TroveL10n.f("quickjump.v095.mb.open_title", fallback: "情绪板：%@", boardName),
+                    subtitle: TroveL10n.f("quickjump.v095.mb.open_sub", fallback: "跳转至自由情绪板画布（%d 个节点）", nodeCount),
+                    icon: "rectangle.3.group",
+                    iconTint: .purple,
+                    badgeText: "\(nodeCount)",
+                    searchKey: "情绪板 画板 moodboard board \(boardName)"
+                ) { st in
+                    st.activeMoodboardId = boardId
+                    st.setScope(.moodboards)
+                }
+            }
+        }
+
+        // Workspace Scene Presets (v0.9.5)
+        for preset in appState.workspacePresets {
+            let isActive = appState.activeWorkspacePresetId == preset.id
+            let presetCopy = preset
+            appendItem(
+                id: "preset.\(preset.id)",
+                tab: .views,
+                title: TroveL10n.f("quickjump.v095.preset.title", fallback: "场景预设：%@", preset.name),
+                subtitle: preset.builtIn
+                    ? TroveL10n.t("quickjump.v095.preset.builtin_sub", fallback: "内置工作台布局、视角与筛选场景")
+                    : TroveL10n.t("quickjump.v095.preset.custom_sub", fallback: "自定义工作台场景预设"),
+                icon: preset.icon,
+                iconTint: isActive ? .accentColor : .secondary,
+                badgeText: isActive ? TroveL10n.t("quickjump.v095.badge.active", fallback: "当前") : nil,
+                isShortcutBadge: isActive,
+                searchKey: "场景 预设 工作台 preset workspace \(preset.name) \(preset.id)"
+            ) { st in
+                st.applyWorkspacePreset(presetCopy)
+            }
         }
 
         // Views & Quick Filter Presets
@@ -621,20 +1010,20 @@ struct QuickJumpOverlay: View {
         }
 
         // All Folders (excluding locked Private Vault folders & their descendants)
-        let hiddenVaultIds = appState.privacyVault.hiddenFolderIds(
-            folderTree: appState.folderTree,
-            libraryKey: appState.currentVaultLibraryKey
-        )
         for f in appState.flatFolders {
             if !hiddenVaultIds.isEmpty && hiddenVaultIds.contains(f.id) { continue }
+            let depthSub = f.depth > 0
+                ? TroveL10n.f("quickjump.sub.subfolder_lvl", fallback: "第 %d 层子文件夹", f.depth + 1)
+                : TroveL10n.t("quickjump.sub.root_folder", fallback: "根文件夹")
             appendItem(
-                id: "f.\(f.id)", tab: .folders, title: f.name,
-                subtitle: f.depth > 0
-                    ? TroveL10n.f("quickjump.sub.subfolder_lvl", fallback: "第 %d 层子文件夹", f.depth + 1)
-                    : TroveL10n.t("quickjump.sub.root_folder", fallback: "根文件夹"),
+                id: "f.\(f.id)", tab: .folders,
+                title: selCount > 0
+                    ? TroveL10n.f("quickjump.v095.open_folder", fallback: "打开文件夹：%@", f.name)
+                    : f.name,
+                subtitle: depthSub,
                 icon: "folder.fill", iconTint: .accentColor.opacity(0.85),
                 badgeText: "\(f.count)",
-                searchKey: "文件夹 folder \(f.name)"
+                searchKey: "打开 跳转 文件夹 folder open \(f.name)"
             ) { $0.setScope(.folder(f.id)) }
         }
 
@@ -664,14 +1053,17 @@ struct QuickJumpOverlay: View {
             ) { $0.setScope(.format(fmt.key)) }
         }
 
-        // ALL Tags (full catalog)
+        // ALL Tags (full catalog — browse scope)
         for t in appState.tags {
             appendItem(
-                id: "t.\(t.name)", tab: .tags, title: "# \(t.name)",
+                id: "t.\(t.name)", tab: .tags,
+                title: selCount > 0
+                    ? TroveL10n.f("quickjump.v095.browse_tag", fallback: "筛选标签：# %@", t.name)
+                    : "# \(t.name)",
                 subtitle: TroveL10n.t("quickjump.sub.tag", fallback: "标签"),
                 icon: "number",
                 badgeText: "\(t.count)",
-                searchKey: "标签 tag \(t.name)"
+                searchKey: "筛选 浏览 标签 tag \(t.name)"
             ) { $0.setScope(.tag(t.name)) }
         }
 
@@ -1048,6 +1440,41 @@ struct QuickJumpOverlay: View {
                 st.openLibrary(path: targetPath)
             }
         }
+        appendItem(
+            id: "cmd.shortcuts", tab: .commands,
+            title: TroveL10n.t("quickjump.v095.cmd.shortcuts", fallback: "快捷键指南…"),
+            subtitle: TroveL10n.t("quickjump.v095.cmd.shortcuts_sub", fallback: "按当前焦点工作台动态置顶专业快捷键"),
+            icon: "keyboard", iconTint: .accentColor,
+            badgeText: "⌘/", isShortcutBadge: true,
+            searchKey: "快捷键 指南 热键 shortcuts cheatsheet keyboard help"
+        ) { $0.showShortcutCheatSheet = true }
+
+        let followActive = WorkspaceWindowManager.shared.detachedStageFollowsSelection
+        appendItem(
+            id: "cmd.detached_follow", tab: .commands,
+            title: followActive
+                ? TroveL10n.t("quickjump.v095.cmd.follow_off", fallback: "关闭副屏跟随主墙选区")
+                : TroveL10n.t("quickjump.v095.cmd.follow_on", fallback: "开启副屏跟随主墙选区"),
+            subtitle: TroveL10n.t("quickjump.v095.cmd.follow_sub", fallback: "主墙切换选中素材时自动推送至副屏灯箱呈现"),
+            icon: followActive ? "link.circle.fill" : "link.circle",
+            iconTint: followActive ? .accentColor : .secondary,
+            searchKey: "副屏 跟随 锁链 双屏 导演 follow selection secondary display"
+        ) { _ in
+            WorkspaceWindowManager.shared.toggleDetachedStageFollowSelection()
+        }
+
+        appendItem(
+            id: "cmd.dsl_assist", tab: .commands,
+            title: TroveL10n.t("quickjump.v095.cmd.dsl_assist", fallback: "打开搜索语法引导卡"),
+            subtitle: TroveL10n.t("quickjump.v095.cmd.dsl_assist_sub", fallback: "实时补全 VLM、画质评分、C2PA、血缘与相对日期查询"),
+            icon: "text.magnifyingglass", iconTint: .accentColor,
+            badgeText: "⌘F", isShortcutBadge: true,
+            searchKey: "搜索 语法 补全 dsl query assist guide"
+        ) { st in
+            if st.isSemanticInputActive { st.exitSemanticSearch() }
+            st.showDSLAssistPopover = true
+        }
+
         for mode in AppearanceMode.allCases {
             appendItem(
                 id: "cmd.app.\(mode.rawValue)", tab: .commands,
@@ -1061,59 +1488,173 @@ struct QuickJumpOverlay: View {
         return items
     }
 
+    private func synthesizeDynamicTagBatchActions(rawQuery: String) -> [QuickJumpItem] {
+        let selCount = appState.selectedItemIndices.count
+        guard selCount > 0 else { return [] }
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isTagSyntax = trimmed.hasPrefix("#") || appState.quickJumpLaunchMode == .quickTag
+        guard isTagSyntax else { return [] }
+
+        var body = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+        body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return [] }
+
+        let preferRemove = body.hasPrefix("-")
+        if preferRemove {
+            body = String(body.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !body.isEmpty else { return [] }
+
+        let parsedTags = TroveFormat.parseTags(body)
+        let tagList = parsedTags.isEmpty ? [body] : parsedTags
+        let tagDisplay = tagList.map { "#\($0)" }.joined(separator: " ")
+
+        let addAction: (AppState) -> Void = { st in
+            guard st.isWritable else {
+                st.showToast(st.readOnlyReasonMessage, severity: .warning)
+                return
+            }
+            st.appendTags(tagList, toItemIds: st.selectedItemIds())
+        }
+        let removeAction: (AppState) -> Void = { st in
+            guard st.isWritable else {
+                st.showToast(st.readOnlyReasonMessage, severity: .warning)
+                return
+            }
+            st.removeTags(tagList, fromItemIds: st.selectedItemIds())
+        }
+
+        if preferRemove {
+            return [
+                QuickJumpItem(
+                    id: "dynamic.tag.rm.\(tagDisplay)",
+                    tab: .tags,
+                    title: TroveL10n.f("quickjump.v095.dyn.tag_remove", fallback: "移除标签 %@（%d 项）", tagDisplay, selCount),
+                    subtitle: TroveL10n.t("quickjump.v095.dyn.tag_remove_sub", fallback: "从所选素材批量移除 · ⌥⏎ 改为添加"),
+                    icon: "tag.slash.fill",
+                    iconTint: .red,
+                    badgeText: TroveL10n.t("quickjump.v095.badge.remove_tag", fallback: "⏎ 移除"),
+                    isShortcutBadge: true,
+                    altBadgeText: TroveL10n.t("quickjump.v095.badge.add_tag_opt", fallback: "⌥⏎ 添加"),
+                    priorityBoost: 24,
+                    searchKeyLower: body.lowercased(),
+                    action: removeAction,
+                    altAction: addAction
+                ),
+            ]
+        }
+
+        return [
+            QuickJumpItem(
+                id: "dynamic.tag.add.\(tagDisplay)",
+                tab: .tags,
+                title: TroveL10n.f("quickjump.v095.dyn.tag_add", fallback: "添加标签 %@（%d 项）", tagDisplay, selCount),
+                subtitle: TroveL10n.t("quickjump.v095.dyn.tag_add_sub", fallback: "为所选素材批量添加（支持逗号分隔多标签）· ⌥⏎ 移除"),
+                icon: "plus.circle.fill",
+                iconTint: .accentColor,
+                badgeText: TroveL10n.t("quickjump.v095.badge.add_tag", fallback: "⏎ 添加"),
+                isShortcutBadge: true,
+                altBadgeText: TroveL10n.t("quickjump.v095.badge.remove_tag", fallback: "⌥⏎ 移除"),
+                priorityBoost: 24,
+                searchKeyLower: body.lowercased(),
+                action: addAction,
+                altAction: removeAction
+            ),
+        ]
+    }
+
     private func computeFilteredItems() -> [QuickJumpItem] {
         let rawQ = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
         let q = rawQ.lowercased()
         if activeTab == .assets {
             return matchedAssets
         }
-        let scoped = activeTab == .all ? catalog : catalog.filter { $0.tab == activeTab }
-        if q.isEmpty {
+
+        let launchMode = appState.quickJumpLaunchMode
+        var scoped: [QuickJumpItem]
+        if launchMode == .quickFileFolder && activeTab == .folders {
+            scoped = catalog.filter { $0.id.hasPrefix("sel.f.") }
+        } else if launchMode == .quickTag && activeTab == .tags {
+            scoped = catalog.filter { $0.id.hasPrefix("sel.t.") }
+        } else if activeTab == .all {
+            scoped = catalog
+        } else if activeTab == .selection {
+            scoped = catalog.filter {
+                $0.tab == .selection || $0.id.hasPrefix("sel.") || $0.id.hasPrefix("mb.")
+            }
+        } else {
+            scoped = catalog.filter { $0.tab == activeTab }
+        }
+
+        let dynamicTagItems = synthesizeDynamicTagBatchActions(rawQuery: rawQ)
+        let isHashTagSearch = hasActiveSelection && rawQ.hasPrefix("#")
+        let effectiveQueryForMatching: String = {
+            if isHashTagSearch {
+                var stripped = String(q.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+                if stripped.hasPrefix("-") { stripped = String(stripped.dropFirst()) }
+                return stripped
+            }
+            if launchMode == .quickTag && q.hasPrefix("-") {
+                return String(q.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return q
+        }()
+
+        if isHashTagSearch {
+            scoped = catalog.filter { $0.id.hasPrefix("sel.t.") }
+        }
+
+        if effectiveQueryForMatching.isEmpty {
             let scored = scoped.enumerated().map { idx, item in
-                (item: item, mru: mruCounts[item.id] ?? 0, origIdx: idx)
+                (item: item, boost: item.priorityBoost, mru: mruCounts[item.id] ?? 0, origIdx: idx)
             }.sorted { a, b in
+                if a.boost != b.boost { return a.boost > b.boost }
                 if a.mru != b.mru { return a.mru > b.mru }
                 return a.origIdx < b.origIdx
             }
-            return Array(scored.prefix(60).map(\.item))
+            var out = dynamicTagItems + Array(scored.prefix(60).map(\.item))
+            if out.count > 64 { out = Array(out.prefix(64)) }
+            return out
         }
-        let terms = q.split(separator: " ").map(String.init)
+
+        let terms = effectiveQueryForMatching.split(separator: " ").map(String.init)
 
         func matchStrength(_ item: QuickJumpItem) -> Int {
             let rawTitle = item.title.lowercased()
             let cleanTitle = rawTitle.hasPrefix("# ") ? String(rawTitle.dropFirst(2)) : rawTitle
-            if cleanTitle == q || rawTitle == q { return 3 }
-            if cleanTitle.hasPrefix(q) || rawTitle.hasPrefix(q) { return 2 }
-            if item.searchKeyLower.split(separator: " ").contains(where: { $0.hasPrefix(q) }) {
+            if cleanTitle == effectiveQueryForMatching || rawTitle == effectiveQueryForMatching { return 3 }
+            if cleanTitle.hasPrefix(effectiveQueryForMatching) || rawTitle.hasPrefix(effectiveQueryForMatching) { return 2 }
+            if item.searchKeyLower.split(separator: " ").contains(where: { $0.hasPrefix(effectiveQueryForMatching) }) {
                 return 1
             }
             return 0
         }
 
-        // Schwartzian transform: precompute matchStrength + MRU once per candidate before sorting
-        var scored: [(item: QuickJumpItem, strength: Int, mru: Int, origIdx: Int)] = []
+        // Schwartzian transform: precompute matchStrength + priorityBoost + MRU once per candidate
+        var scored: [(item: QuickJumpItem, strength: Int, boost: Int, mru: Int, origIdx: Int)] = []
         scored.reserveCapacity(min(scoped.count, 128))
         for (idx, item) in scoped.enumerated() {
             guard terms.allSatisfy({ item.searchKeyLower.contains($0) }) else { continue }
-            scored.append((item, matchStrength(item), mruCounts[item.id] ?? 0, idx))
+            scored.append((item, matchStrength(item), item.priorityBoost, mruCounts[item.id] ?? 0, idx))
         }
 
         scored.sort { a, b in
             if a.strength != b.strength { return a.strength > b.strength }
+            if a.boost != b.boost { return a.boost > b.boost }
             if a.mru != b.mru { return a.mru > b.mru }
             return a.origIdx < b.origIdx
         }
 
         let strongCatalogCount = scored.prefix(while: { $0.strength > 0 }).count
-        var matched = scored.map(\.item)
+        var matched = dynamicTagItems + scored.map(\.item)
 
         // Inject direct asset filename matches when searching in All tab (after strong command/folder/tag matches)
-        if activeTab == .all && !matchedAssets.isEmpty {
-            let insertAt = min(matched.count, max(strongCatalogCount, 3))
+        if launchMode == .standard && activeTab == .all && !isHashTagSearch && !matchedAssets.isEmpty {
+            let insertAt = min(matched.count, max(strongCatalogCount + dynamicTagItems.count, 3))
             matched.insert(contentsOf: matchedAssets, at: insertAt)
         }
 
-        if activeTab == .all || activeTab == .commands {
+        if launchMode == .standard && !isHashTagSearch && (activeTab == .all || activeTab == .commands) {
             let semAction = QuickJumpItem(
                 id: "dynamic.semantic.\(rawQ)",
                 tab: .commands,
@@ -1149,6 +1690,7 @@ private struct QuickJumpResultRow: View, Equatable {
     let icon: String
     let iconTint: Color
     let badgeText: String?
+    let altBadgeText: String?
     let isShortcutBadge: Bool
     let isSelected: Bool
     let onSelect: () -> Void
@@ -1162,6 +1704,7 @@ private struct QuickJumpResultRow: View, Equatable {
             && lhs.icon == rhs.icon
             && lhs.iconTint == rhs.iconTint
             && lhs.badgeText == rhs.badgeText
+            && lhs.altBadgeText == rhs.altBadgeText
             && lhs.isShortcutBadge == rhs.isShortcutBadge
             && lhs.isSelected == rhs.isSelected
     }
@@ -1189,6 +1732,18 @@ private struct QuickJumpResultRow: View, Equatable {
                 }
 
                 Spacer(minLength: 8)
+
+                if let altBadge = altBadgeText, isSelected {
+                    Text(altBadge)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Color.accentColor.opacity(0.88))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Color.accentColor.opacity(0.11),
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        )
+                }
 
                 if let badge = badgeText {
                     if isShortcutBadge {

@@ -785,8 +785,15 @@ final class DualVideoMetalNSView: NSView {
         return pass
     }()
 
+    private struct LiveTextureSlot {
+        let cvTexture: CVMetalTexture
+        let mtlTexture: MTLTexture
+    }
+
     private var lastTexA: MTLTexture?
     private var lastTexB: MTLTexture?
+    private var liveTextureRingA: [LiveTextureSlot] = []
+    private var liveTextureRingB: [LiveTextureSlot] = []
     private var staticTexA: MTLTexture?
     private var staticTexB: MTLTexture?
     private var staticImageAId: ObjectIdentifier?
@@ -796,6 +803,7 @@ final class DualVideoMetalNSView: NSView {
         didSet {
             if oldValue !== outputA {
                 lastTexA = nil
+                liveTextureRingA.removeAll(keepingCapacity: true)
             }
         }
     }
@@ -803,6 +811,7 @@ final class DualVideoMetalNSView: NSView {
         didSet {
             if oldValue !== outputB {
                 lastTexB = nil
+                liveTextureRingB.removeAll(keepingCapacity: true)
             }
         }
     }
@@ -890,7 +899,7 @@ final class DualVideoMetalNSView: NSView {
     """
 
     override init(frame frameRect: NSRect) {
-        let dev = MTLCreateSystemDefaultDevice()
+        let dev = TroveMetalCapabilities.sharedDevice
         self.device = dev
         super.init(frame: frameRect)
         wantsLayer = true
@@ -951,7 +960,7 @@ final class DualVideoMetalNSView: NSView {
         guard ok else { return nil }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         data.withUnsafeBytes { raw in
             if let base = raw.baseAddress {
@@ -961,7 +970,11 @@ final class DualVideoMetalNSView: NSView {
         return tex
     }
 
-    private func pullTexture(from output: AVPlayerItemVideoOutput?, existing: inout MTLTexture?) -> MTLTexture? {
+    private func pullTexture(
+        from output: AVPlayerItemVideoOutput?,
+        existing: inout MTLTexture?,
+        ring: inout [LiveTextureSlot]
+    ) -> MTLTexture? {
         guard let output, let cache = textureCache else { return existing }
         let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
         if itemTime.isValid,
@@ -975,6 +988,11 @@ final class DualVideoMetalNSView: NSView {
                let cvTex,
                let mtlTex = CVMetalTextureGetTexture(cvTex)
             {
+                // Retain 3 frames in flight so GPU command buffers finish before IOSurface is recycled.
+                ring.append(LiveTextureSlot(cvTexture: cvTex, mtlTexture: mtlTex))
+                if ring.count > 3 {
+                    ring.removeFirst(ring.count - 3)
+                }
                 existing = mtlTex
                 return mtlTex
             }
@@ -1028,8 +1046,8 @@ final class DualVideoMetalNSView: NSView {
             ml.drawableSize = CGSize(width: dw, height: dh)
         }
 
-        let liveA = (outputA != nil) ? pullTexture(from: outputA, existing: &lastTexA) : nil
-        let liveB = (outputB != nil) ? pullTexture(from: outputB, existing: &lastTexB) : nil
+        let liveA = (outputA != nil) ? pullTexture(from: outputA, existing: &lastTexA, ring: &liveTextureRingA) : nil
+        let liveB = (outputB != nil) ? pullTexture(from: outputB, existing: &lastTexB, ring: &liveTextureRingB) : nil
         let resolvedA = liveA ?? staticTexA
         let resolvedB = liveB ?? staticTexB
 
@@ -1088,6 +1106,10 @@ final class DualVideoMetalNSView: NSView {
 
     deinit {
         timer?.invalidate()
+        liveTextureRingA.removeAll()
+        liveTextureRingB.removeAll()
+        lastTexA = nil
+        lastTexB = nil
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
         }

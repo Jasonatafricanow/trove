@@ -192,7 +192,11 @@ enum FaceDetectionAligner {
         let lmReq = VNDetectFaceLandmarksRequest()
         lmReq.revision = VNDetectFaceLandmarksRequestRevision3
         let qReq = VNDetectFaceCaptureQualityRequest()
-        qReq.revision = VNDetectFaceCaptureQualityRequestRevision3
+        if #available(macOS 14.0, *) {
+            qReq.revision = VNDetectFaceCaptureQualityRequestRevision3
+        } else {
+            qReq.revision = VNDetectFaceCaptureQualityRequestRevision2
+        }
 
         let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
         do {

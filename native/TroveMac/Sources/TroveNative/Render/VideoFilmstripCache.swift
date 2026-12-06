@@ -392,7 +392,7 @@ final class VideoFilmstripCache: @unchecked Sendable {
             mipmapped: false
         )
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         // Tag as Display P3 so `CardTextureBinding` suppresses redundant sRGB->P3 shader conversion.
         tex.label = VideoSkimCache.p3TextureLabel

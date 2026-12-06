@@ -126,6 +126,8 @@ impl DupItemEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DupGroup {
     pub sha1: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     pub size: u64,
     pub count: usize,
     pub wasted: u64,
@@ -139,6 +141,10 @@ pub struct DupReport {
     pub wasted: u64,
     pub scanned: usize,
     pub hashed: usize,
+    #[serde(default)]
+    pub cas_indexed: usize,
+    #[serde(default)]
+    pub cloud_cas_matched: usize,
     pub skipped_big: Vec<ValueSizeSkip>,
     #[serde(default)]
     pub skipped_cloud_evicted: usize,
@@ -151,46 +157,89 @@ pub struct ValueSizeSkip {
     pub count: usize,
 }
 
+fn load_store_cas_hashes(
+    lib: &Library,
+    min_size: u64,
+) -> HashMap<String, trove_store::AssetCasHash> {
+    lib.store
+        .as_ref()
+        .and_then(|mtx| {
+            let guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.load_asset_cas_hashes(min_size).ok()
+        })
+        .unwrap_or_default()
+}
+
 pub fn find_duplicates(lib: &Library, min_size: u64, max_items: Option<usize>) -> DupReport {
     find_duplicates_ex(lib, min_size, max_items, false)
 }
 
 /// Duplicate scanner supporting `mcp_context` (when `true`, excludes all `NO_MCP` assets with zero leakage).
-/// Never opens cloud-evicted (`SF_DATALESS` or `.icloud`) files.
+///
+/// CAS acceleration:
+/// - Prefers SQLite-indexed `content_sha256` (32 B) / `content_prefix_sha1` (20 B) for O(1) dedup
+///   with zero disk reads — including cloud-evicted (`SF_DATALESS` / `.icloud`) assets that already
+///   have stored CAS hashes, never triggering cloud downloads.
+/// - Legacy local records lacking stored hashes seamlessly fall back to 64 KiB streaming SHA-256
+///   (when sharing a size bucket with CAS-indexed assets) or 8 KiB prefix + SHA-1.
 pub fn find_duplicates_ex(
     lib: &Library,
     min_size: u64,
     max_items: Option<usize>,
     mcp_context: bool,
 ) -> DupReport {
-    let mut by_size: HashMap<u64, Vec<&crate::library::ItemRecord>> = HashMap::new();
+    let cas_map = load_store_cas_hashes(lib, min_size);
+    let mut by_size: HashMap<u64, Vec<(&crate::library::ItemRecord, bool)>> = HashMap::new();
     let mut scanned = 0usize;
     let mut skipped_cloud_evicted = 0usize;
+
     for m in &lib.records {
         if mcp_context && lib.is_rec_mcp_hidden(m) {
             continue;
         }
-        let Some(ref orig) = m.original else { continue };
         let sz = m.size.unwrap_or(0).max(0) as u64;
         if sz < min_size {
             continue;
         }
-        if crate::platform::is_cloud_evicted_path(orig) {
+        let cas = cas_map.get(&m.id);
+        let has_indexed_sha256 = cas
+            .and_then(|c| c.sha256.as_ref())
+            .is_some_and(|h| h.len() == 32);
+        let has_exact_small_prefix = sz <= PREFIX_BYTES as u64
+            && cas
+                .and_then(|c| c.prefix_sha1.as_ref())
+                .is_some_and(|h| h.len() == 20);
+        let has_indexed_exact = has_indexed_sha256 || has_exact_small_prefix;
+        let is_evicted = m
+            .original
+            .as_ref()
+            .map(|p| crate::platform::is_cloud_evicted_path(p))
+            .unwrap_or(false);
+
+        if m.original.is_none() && !has_indexed_exact {
+            continue;
+        }
+        if is_evicted && !has_indexed_exact {
             skipped_cloud_evicted += 1;
             continue;
         }
         scanned += 1;
-        by_size.entry(sz).or_default().push(m);
+        by_size.entry(sz).or_default().push((m, is_evicted));
     }
 
-    let mut candidate_sizes: Vec<(u64, Vec<&crate::library::ItemRecord>)> = by_size
+    let mut candidate_sizes: Vec<(u64, Vec<(&crate::library::ItemRecord, bool)>)> = by_size
         .into_iter()
         .filter(|(_, rows)| rows.len() >= 2)
         .collect();
     candidate_sizes.sort_by(|a, b| b.0.cmp(&a.0));
 
     let mut skipped_big = Vec::new();
-    let mut to_prehash: Vec<(u64, &crate::library::ItemRecord)> = Vec::new();
+    let mut cas_indexed = 0usize;
+    let mut cloud_cas_matched = 0usize;
+    // Key: (size_bytes, digest_hex, is_sha256)
+    let mut by_digest: HashMap<(u64, String, bool), Vec<DupItemEntry>> = HashMap::new();
+    let mut to_disk_sha256: Vec<(u64, &crate::library::ItemRecord)> = Vec::new();
+    let mut legacy_buckets: Vec<(u64, Vec<(&crate::library::ItemRecord, bool)>)> = Vec::new();
 
     for (sz, rows) in candidate_sizes {
         if let Some(lim) = max_items {
@@ -202,57 +251,224 @@ pub fn find_duplicates_ex(
                 continue;
             }
         }
-        for m in rows {
-            to_prehash.push((sz, m));
+        let any_indexed_sha256 = rows.iter().any(|(m, _)| {
+            cas_map
+                .get(&m.id)
+                .and_then(|c| c.sha256.as_ref())
+                .is_some_and(|h| h.len() == 32)
+        });
+        if any_indexed_sha256 {
+            // Unified SHA-256 CAS path: O(1) for every item with stored `content_sha256`
+            // (including cloud-evicted files), plus prefix-pruned 64 KiB streaming SHA-256 fallback
+            // for any local unhashed records sharing the same size.
+            let mut indexed_rows: Vec<(&crate::library::ItemRecord, bool, String, Option<String>)> =
+                Vec::new();
+            let mut unhashed_local: Vec<&crate::library::ItemRecord> = Vec::new();
+            let mut all_indexed_have_prefix = true;
+
+            for (m, is_evicted) in rows {
+                let cas = cas_map.get(&m.id);
+                if let Some(sha_bytes) = cas.and_then(|c| c.sha256.as_ref()).filter(|b| b.len() == 32)
+                {
+                    let sha_hex = trove_store::hex_lower(sha_bytes);
+                    let pref_hex = cas
+                        .and_then(|c| c.prefix_sha1.as_ref())
+                        .filter(|b| b.len() == 20)
+                        .map(|b| trove_store::hex_lower(b));
+                    if pref_hex.is_none() {
+                        all_indexed_have_prefix = false;
+                    }
+                    indexed_rows.push((m, is_evicted, sha_hex, pref_hex));
+                } else if !is_evicted {
+                    unhashed_local.push(m);
+                } else {
+                    skipped_cloud_evicted += 1;
+                }
+            }
+
+            for (m, is_evicted, sha_hex, _) in &indexed_rows {
+                cas_indexed += 1;
+                if *is_evicted {
+                    cloud_cas_matched += 1;
+                }
+                let path_str = m
+                    .original
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                by_digest
+                    .entry((sz, sha_hex.clone(), true))
+                    .or_default()
+                    .push(DupItemEntry::from_record(m, path_str, sz));
+            }
+
+            if !unhashed_local.is_empty() {
+                if all_indexed_have_prefix {
+                    // Use 8 KiB prefix SHA-1 to prune unhashed local files that cannot match any peer.
+                    let mut prefix_counts: HashMap<String, usize> = HashMap::new();
+                    for (_, _, _, pref_opt) in &indexed_rows {
+                        if let Some(p) = pref_opt {
+                            *prefix_counts.entry(p.clone()).or_default() += 1;
+                        }
+                    }
+                    let unhashed_prefs: Vec<(&crate::library::ItemRecord, Option<String>)> =
+                        unhashed_local
+                            .par_iter()
+                            .map(|&m| {
+                                let stored = cas_map
+                                    .get(&m.id)
+                                    .and_then(|c| c.prefix_sha1.as_ref())
+                                    .filter(|b| b.len() == 20)
+                                    .map(|b| trove_store::hex_lower(b));
+                                let p = stored.or_else(|| {
+                                    m.original
+                                        .as_ref()
+                                        .filter(|pp| !crate::platform::is_cloud_evicted_path(pp))
+                                        .and_then(|pp| sha1_prefix(pp, PREFIX_BYTES).ok())
+                                });
+                                (m, p)
+                            })
+                            .collect();
+                    for (_, pref_opt) in &unhashed_prefs {
+                        if let Some(p) = pref_opt {
+                            *prefix_counts.entry(p.clone()).or_default() += 1;
+                        }
+                    }
+                    for (m, pref_opt) in unhashed_prefs {
+                        if let Some(p) = pref_opt {
+                            if prefix_counts.get(&p).copied().unwrap_or(0) >= 2 {
+                                to_disk_sha256.push((sz, m));
+                            }
+                        }
+                    }
+                } else {
+                    for m in unhashed_local {
+                        to_disk_sha256.push((sz, m));
+                    }
+                }
+            }
+        } else {
+            legacy_buckets.push((sz, rows));
         }
     }
 
-    // Parallel 8KB prefix hash for candidate files, grouping by (size, prefix_sha1).
-    let prehashed: Vec<(u64, usize, Option<String>)> = to_prehash
+    // Parallel 64 KiB streaming SHA-256 for unhashed local fallback candidates in CAS buckets.
+    let mut hashed = to_disk_sha256.len();
+    let disk_sha256_res: Vec<(u64, usize, Option<(String, PathBuf)>)> = to_disk_sha256
         .par_iter()
         .enumerate()
         .map(|(idx, (sz, m))| {
-            let h = m
+            let p = m
                 .original
                 .as_ref()
-                .filter(|p| !crate::platform::is_file_dataless(p))
-                .and_then(|p| sha1_prefix(p, PREFIX_BYTES).ok());
+                .filter(|pp| !crate::platform::is_cloud_evicted_path(pp));
+            let h = p.and_then(|pp| {
+                trove_store::sha256_file_streaming(pp)
+                    .ok()
+                    .map(|d| (trove_store::hex_lower(&d), pp.clone()))
+            });
+            (*sz, idx, h)
+        })
+        .collect();
+    for (sz, idx, res) in disk_sha256_res {
+        if let Some((sha256_hex, path)) = res {
+            let m = to_disk_sha256[idx].1;
+            by_digest.entry((sz, sha256_hex, true)).or_default().push(
+                DupItemEntry::from_record(m, path.to_string_lossy().into_owned(), sz),
+            );
+        }
+    }
+
+    // Legacy SHA-1 path for size buckets with no stored `content_sha256`:
+    // reuses stored `content_prefix_sha1` whenever present before reading disk.
+    let mut to_prehash: Vec<(u64, &crate::library::ItemRecord, bool)> = Vec::new();
+    for (sz, rows) in legacy_buckets {
+        for (m, is_evicted) in rows {
+            to_prehash.push((sz, m, is_evicted));
+        }
+    }
+
+    let prehashed: Vec<(u64, usize, Option<String>)> = to_prehash
+        .par_iter()
+        .enumerate()
+        .map(|(idx, (sz, m, is_evicted))| {
+            let stored = cas_map
+                .get(&m.id)
+                .and_then(|c| c.prefix_sha1.as_ref())
+                .filter(|b| b.len() == 20)
+                .map(|b| trove_store::hex_lower(b));
+            let h = stored.or_else(|| {
+                if *is_evicted {
+                    return None;
+                }
+                m.original
+                    .as_ref()
+                    .filter(|p| !crate::platform::is_cloud_evicted_path(p))
+                    .and_then(|p| sha1_prefix(p, PREFIX_BYTES).ok())
+            });
             (*sz, idx, h)
         })
         .collect();
 
-    let mut by_prefix: HashMap<(u64, String), Vec<&crate::library::ItemRecord>> = HashMap::new();
+    let mut by_prefix: HashMap<(u64, String), Vec<(&crate::library::ItemRecord, bool)>> =
+        HashMap::new();
     for (sz, idx, hopt) in prehashed {
         if let Some(h) = hopt {
-            by_prefix.entry((sz, h)).or_default().push(to_prehash[idx].1);
+            let (_, m, is_evicted) = to_prehash[idx];
+            by_prefix.entry((sz, h)).or_default().push((m, is_evicted));
         }
     }
 
     let mut full_targets: Vec<(u64, &crate::library::ItemRecord)> = Vec::new();
-    for ((sz, _), rows) in by_prefix {
-        if rows.len() >= 2 {
-            for m in rows {
-                full_targets.push((sz, m));
+    for ((sz, prefix_hex), rows) in by_prefix {
+        if rows.len() < 2 {
+            continue;
+        }
+        if sz <= PREFIX_BYTES as u64 {
+            // Entire file fits inside the 8 KiB prefix: prefix SHA-1 IS the full-file SHA-1!
+            for (m, is_evicted) in rows {
+                if is_evicted {
+                    cloud_cas_matched += 1;
+                }
+                let path_str = m
+                    .original
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                by_digest
+                    .entry((sz, prefix_hex.clone(), false))
+                    .or_default()
+                    .push(DupItemEntry::from_record(m, path_str, sz));
+            }
+        } else {
+            for (m, is_evicted) in rows {
+                if !is_evicted {
+                    full_targets.push((sz, m));
+                } else {
+                    skipped_cloud_evicted += 1;
+                }
             }
         }
     }
 
-    let hashed = full_targets.len();
+    hashed += full_targets.len();
     let full_hashed: Vec<(u64, usize, Option<(String, PathBuf)>)> = full_targets
         .par_iter()
         .enumerate()
         .map(|(idx, (sz, m))| {
-            let p = m.original.as_ref().filter(|pp| !crate::platform::is_file_dataless(pp));
+            let p = m
+                .original
+                .as_ref()
+                .filter(|pp| !crate::platform::is_cloud_evicted_path(pp));
             let h = p.and_then(|pp| sha1_file(pp).ok().map(|s| (s, pp.clone())));
             (*sz, idx, h)
         })
         .collect();
 
-    let mut by_sha1: HashMap<(u64, String), Vec<DupItemEntry>> = HashMap::new();
     for (sz, idx, res) in full_hashed {
         if let Some((sha1, path)) = res {
             let m = full_targets[idx].1;
-            by_sha1.entry((sz, sha1)).or_default().push(
+            by_digest.entry((sz, sha1, false)).or_default().push(
                 DupItemEntry::from_record(m, path.to_string_lossy().into_owned(), sz),
             );
         }
@@ -262,7 +478,7 @@ pub fn find_duplicates_ex(
     let mut groups = Vec::new();
     let mut dup_items = 0usize;
     let mut total_wasted = 0u64;
-    for ((sz, sha1), mut entries) in by_sha1 {
+    for ((sz, digest, is_sha256), mut entries) in by_digest {
         if entries.len() < 2 {
             continue;
         }
@@ -286,7 +502,8 @@ pub fn find_duplicates_ex(
         dup_items += cnt;
         total_wasted += wasted;
         groups.push(DupGroup {
-            sha1,
+            sha256: if is_sha256 { Some(digest.clone()) } else { None },
+            sha1: digest,
             size: sz,
             count: cnt,
             wasted,
@@ -300,6 +517,8 @@ pub fn find_duplicates_ex(
         wasted: total_wasted,
         scanned,
         hashed,
+        cas_indexed,
+        cloud_cas_matched,
         skipped_big,
         skipped_cloud_evicted,
         min_size,
@@ -539,6 +758,139 @@ mod tests {
         assert!(!r_mcp.groups[0].ids.iter().any(|id| id == "A_SECRET"));
         let ser = serde_json::to_string(&r_mcp).unwrap();
         assert!(!ser.contains("A_SECRET") && !ser.contains("secret_near"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave2_cas_o1_dedup_cloud_evicted_and_legacy_fallback() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "trove_w2_cas_dup_{}_{nanos}",
+            std::process::id()
+        ));
+        let lib_dir = base.join("CasDup.trovelib");
+        fs::create_dir_all(&base).unwrap();
+
+        let mut store = trove_store::Store::create_managed(&lib_dir, "CasDup").unwrap();
+        let payload = b"shared-high-res-asset-payload-0123456789abcdefghijklmnopqrstuvwxyz";
+        let sha256_vec = trove_store::sha256_bytes(payload).to_vec();
+        let sha256_hex = trove_store::hex_lower(&sha256_vec);
+        let prefix_sha1 = {
+            use sha1::{Digest, Sha1};
+            let mut h = Sha1::new();
+            h.update(payload);
+            h.finalize().to_vec()
+        };
+
+        // 1. Two local CAS-indexed assets (must match in O(1) with hashed == 0!)
+        let rel_cas1 = trove_store::managed_media_rel_path("CAS1", "hero_a", "bin");
+        let rel_cas2 = trove_store::managed_media_rel_path("CAS2", "hero_b", "bin");
+        for rel in [&rel_cas1, &rel_cas2] {
+            let p = lib_dir.join("media").join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, payload).unwrap();
+        }
+        // 2. One cloud-evicted `.icloud` placeholder WITH indexed CAS hash (stub bytes differ!)
+        let rel_cloud_cas = "cc/.CAS_CLOUD__hero_cloud.bin.icloud".to_string();
+        let p_cloud_cas = lib_dir.join("media").join(&rel_cloud_cas);
+        fs::create_dir_all(p_cloud_cas.parent().unwrap()).unwrap();
+        fs::write(&p_cloud_cas, b"bplist00-evicted-stub-never-open-me").unwrap();
+
+        // 3. One cloud-evicted `.icloud` placeholder WITHOUT CAS hash (must be skipped safely)
+        let rel_cloud_unhashed = "dd/.CLOUD_NOHASH__skip.bin.icloud".to_string();
+        let p_cloud_unhashed = lib_dir.join("media").join(&rel_cloud_unhashed);
+        fs::create_dir_all(p_cloud_unhashed.parent().unwrap()).unwrap();
+        fs::write(&p_cloud_unhashed, b"bplist00-unhashed-stub").unwrap();
+
+        store
+            .upsert_assets_batch(
+                &[
+                    make_upsert(trove_store::AssetRow {
+                        rel_path: rel_cas1,
+                        size_bytes: payload.len() as i64,
+                        btime_ms: 1000,
+                        mtime_ms: 1000,
+                        content_prefix_sha1: Some(prefix_sha1.clone()),
+                        content_sha256: Some(sha256_vec.clone()),
+                        ..make_asset_row("CAS1", "hero_a", "bin")
+                    }),
+                    make_upsert(trove_store::AssetRow {
+                        rel_path: rel_cas2,
+                        size_bytes: payload.len() as i64,
+                        btime_ms: 2000,
+                        mtime_ms: 2000,
+                        content_prefix_sha1: Some(prefix_sha1.clone()),
+                        content_sha256: Some(sha256_vec.clone()),
+                        ..make_asset_row("CAS2", "hero_b", "bin")
+                    }),
+                    make_upsert(trove_store::AssetRow {
+                        rel_path: rel_cloud_cas,
+                        size_bytes: payload.len() as i64,
+                        btime_ms: 3000,
+                        mtime_ms: 3000,
+                        content_prefix_sha1: Some(prefix_sha1.clone()),
+                        content_sha256: Some(sha256_vec.clone()),
+                        ..make_asset_row("CAS_CLOUD", "hero_cloud", "bin")
+                    }),
+                    make_upsert(trove_store::AssetRow {
+                        rel_path: rel_cloud_unhashed,
+                        size_bytes: payload.len() as i64,
+                        btime_ms: 4000,
+                        mtime_ms: 4000,
+                        content_prefix_sha1: None,
+                        content_sha256: None,
+                        ..make_asset_row("CLOUD_NOHASH", "skip", "bin")
+                    }),
+                ],
+                "seed cas dup",
+            )
+            .unwrap();
+        drop(store);
+
+        // Pass A: pure O(1) CAS dedup (including cloud-evicted CAS_CLOUD!), 0 disk hashes!
+        let lib = Library::open(&lib_dir, None).unwrap();
+        let rep_o1 = find_duplicates_ex(&lib, 1, None, false);
+        assert_eq!(rep_o1.hashed, 0, "pure CAS bucket must do ZERO disk hashing: {rep_o1:?}");
+        assert_eq!(rep_o1.cas_indexed, 3);
+        assert_eq!(rep_o1.cloud_cas_matched, 1, "cloud-evicted CAS item must match O(1)");
+        assert_eq!(rep_o1.skipped_cloud_evicted, 1, "unhashed cloud placeholder must skip safely");
+        assert_eq!(rep_o1.groups.len(), 1);
+        assert_eq!(rep_o1.groups[0].count, 3);
+        assert_eq!(rep_o1.groups[0].sha256.as_deref(), Some(sha256_hex.as_str()));
+        let g1_ids: Vec<&str> = rep_o1.groups[0].items.iter().map(|it| it.id.as_str()).collect();
+        assert!(g1_ids.contains(&"CAS1") && g1_ids.contains(&"CAS2") && g1_ids.contains(&"CAS_CLOUD"), "{g1_ids:?}");
+
+        // Pass B: add a legacy unhashed local duplicate into the same size bucket -> mixed fallback matches all 4!
+        let mut store2 = trove_store::Store::open_managed(&lib_dir).unwrap();
+        let rel_legacy = trove_store::managed_media_rel_path("LEG1", "hero_legacy", "bin");
+        let p_legacy = lib_dir.join("media").join(&rel_legacy);
+        fs::create_dir_all(p_legacy.parent().unwrap()).unwrap();
+        fs::write(&p_legacy, payload).unwrap();
+        store2
+            .upsert_assets_batch(
+                &[make_upsert(trove_store::AssetRow {
+                    rel_path: rel_legacy,
+                    size_bytes: payload.len() as i64,
+                    btime_ms: 5000,
+                    mtime_ms: 5000,
+                    content_prefix_sha1: None,
+                    content_sha256: None,
+                    ..make_asset_row("LEG1", "hero_legacy", "bin")
+                })],
+                "seed legacy local",
+            )
+            .unwrap();
+        drop(store2);
+
+        let lib2 = Library::open(&lib_dir, None).unwrap();
+        let rep_mix = find_duplicates_ex(&lib2, 1, None, false);
+        assert_eq!(rep_mix.hashed, 1, "only legacy unhashed local asset should touch disk");
+        assert_eq!(rep_mix.groups.len(), 1);
+        assert_eq!(rep_mix.groups[0].count, 4);
+        let g2_ids: Vec<&str> = rep_mix.groups[0].items.iter().map(|it| it.id.as_str()).collect();
+        assert!(g2_ids.contains(&"LEG1") && g2_ids.contains(&"CAS_CLOUD"), "{g2_ids:?}");
 
         let _ = fs::remove_dir_all(&base);
     }

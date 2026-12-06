@@ -709,11 +709,15 @@ struct LibraryManagerRow: View, Equatable {
 
     @ViewBuilder
     private func applyCompactIconSpacing<V: View>(to view: V) -> some View {
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
             view.labelIconToTitleSpacing(4)
         } else {
             view
         }
+        #else
+        view
+        #endif
     }
 
     @ViewBuilder

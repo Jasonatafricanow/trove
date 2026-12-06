@@ -9,6 +9,7 @@ struct ContentView: View {
     @ViewState private var columnVisibility: NavigationSplitViewVisibility = .all
     @ViewState private var showSortPopover = false
     @ViewState private var showIntelligencePopover = false
+    @ViewState private var showWorkspacePresetsPopover = false
     @ViewState private var isWelcomeDropTargeted = false
     @ViewState private var showSaveSmartFolderSheet = false
     @ViewState private var smartFolderDraftName = ""
@@ -39,8 +40,25 @@ struct ContentView: View {
         }
         .navigationTitle(appState.libHandle != nil ? appState.currentScopeTitle : "Trove")
         .navigationSubtitle(appState.currentScopeSubtitle)
-        .onChange(of: appState.searchText) { _, newVal in
+        .troveOnChange(of: appState.searchText) { _, newVal in
             appState.onSearchTextChanged(newVal)
+        }
+        .troveOnChange(of: appState.preferredSidebarVisible) { _, nextVisible in
+            guard let nextVisible else { return }
+            let target: NavigationSplitViewVisibility = nextVisible ? .all : .detailOnly
+            if columnVisibility != target {
+                columnVisibility = target
+            }
+        }
+        .troveOnChange(of: appState.isSemanticInputActive) { _, active in
+            if active && appState.showDSLAssistPopover {
+                appState.showDSLAssistPopover = false
+            }
+        }
+        .troveOnChange(of: appState.scope) { _, nextScope in
+            if nextScope == .people && appState.showDSLAssistPopover {
+                appState.showDSLAssistPopover = false
+            }
         }
         .toolbar {
             contentToolbar
@@ -59,6 +77,7 @@ struct ContentView: View {
             WindowChromeConfigurator()
             WindowClipboardFallbackBridge(appState: appState)
             WindowSessionLifecycleBridge(appState: appState)
+            ContentWorkbenchKeyBridge(appState: appState)
             Button("") {
                 appState.privacyVault.togglePrivacyShield()
             }
@@ -102,6 +121,7 @@ struct ContentView: View {
             .equatable()
         }
 
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
             ToolbarSpacer(.fixed, placement: .navigation)
             ToolbarItem(placement: .navigation) {
@@ -116,14 +136,22 @@ struct ContentView: View {
                     .transaction { $0.animation = nil }
             }
         }
+        #else
+        ToolbarItem(placement: .navigation) {
+            ToolbarGlassSearchBar(appState: appState)
+                .transaction { $0.animation = nil }
+        }
+        #endif
 
         ToolbarItemGroup(placement: .principal) {
             if appState.scope != .people {
                 let domainTokenCount = CollapsibleFilterGlassBar.countDomainSearchTokens(in: appState.searchText)
+                let activeVideoFilter = (appState.lensState.resolvedLens == .videoWall && appState.videoLensState.isAnyFilterActive) ? 1 : 0
+                let activeFontFilter = (appState.lensState.resolvedLens == .fontTryoutWall && appState.fontLensState.hasActiveFontFilters) ? 1 : 0
                 let extraActiveCount = domainTokenCount
                     + (appState.cloudFilterMode != .all ? 1 : 0)
-                    + (appState.videoLensState.isAnyFilterActive ? 1 : 0)
-                    + (appState.fontLensState.hasActiveFontFilters ? 1 : 0)
+                    + activeVideoFilter
+                    + activeFontFilter
                 let totalFilterCount = appState.filters.activeCount + extraActiveCount
                 ToolbarFilterToggleButton(
                     showFilterBar: appState.showFilterBar,
@@ -242,6 +270,31 @@ struct ContentView: View {
 
                 if appState.libHandle != nil {
                     ToolbarWorkspaceLensButton(appState: appState, lensState: appState.lensState)
+
+                    Button {
+                        showWorkspacePresetsPopover.toggle()
+                    } label: {
+                        Label(
+                            TroveL10n.t("preset.v095.toolbar_label", fallback: "场景预设"),
+                            systemImage: appState.activeWorkspacePresetId != nil
+                                ? "rectangle.3.group.bubble.left.fill"
+                                : "rectangle.3.group.bubble.left"
+                        )
+                        .foregroundStyle(appState.activeWorkspacePresetId != nil ? Color.accentColor : Color.primary)
+                        .frame(width: 18)
+                    }
+                    .help(TroveL10n.t("preset.v095.toolbar_help", fallback: "切换或保存工作台场景预设"))
+                    .accessibilityLabel(TroveL10n.t("preset.v095.toolbar_label", fallback: "工作台场景预设"))
+                    .popover(isPresented: $showWorkspacePresetsPopover, arrowEdge: .bottom) {
+                        WorkspacePresetsPopoverView(
+                            appState: appState,
+                            isSidebarVisible: columnVisibility != .detailOnly
+                        ) {
+                            showWorkspacePresetsPopover = false
+                        }
+                    }
+                    .troveNoFocusRing()
+                    .transaction { $0.animation = nil }
                 }
 
                 Button {
@@ -302,10 +355,13 @@ struct ContentView: View {
         ))
         let hasCriticalStatusAlert = appState.isHydratingLibraryIndex
             || (hasLib && (appState.isSafeModeActive || hasReadOnlyOrConflictBanner || hasImportPill))
+        let hasSearchDSLCapsules = hasLib && !isNonWall && !appState.isSemanticInputActive
+            && AppState.parseSearchDSLTokens(appState.searchText).contains(where: \.isStructuredOrNegated)
         let hasSearchOrModeStrip = hasLib && !isNonWall && (
             appState.isSemanticInputActive
                 || appState.activeSimilarityBanner != nil
                 || appState.painterSourceItemIdx != nil
+                || hasSearchDSLCapsules
         )
         let activePersonScopeName: String? = {
             guard hasLib, case .person(let name) = appState.scope else { return nil }
@@ -369,7 +425,7 @@ struct ContentView: View {
                 topSafeAreaInset = nextTop
             }
         }
-        .onChange(of: hasTopChrome) { _, visible in
+        .troveOnChange(of: hasTopChrome) { _, visible in
             if !visible && measuredTopChromeHeight != 0.0 {
                 measuredTopChromeHeight = 0.0
             }
@@ -506,8 +562,28 @@ struct ContentView: View {
                 .troveGlassCapsule()
             }
         }
-        // Full-Stage Review Overlays & Quick Jump Command Palette
-        // Ordered bottom-to-top: Survey (52) -> Compare (54) -> Lightbox (58) -> QuickJump (64)
+        // Floating Liquid Glass DSL v3 Syntax Assist & Live Completion Card (non-focus-stealing under toolbar search bar)
+        .overlay(alignment: .topLeading) {
+            if appState.showDSLAssistPopover && hasLib && appState.scope != .people && !appState.isSemanticInputActive {
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            appState.showDSLAssistPopover = false
+                        }
+
+                    DSLAssistPopoverView(appState: appState) {
+                        appState.showDSLAssistPopover = false
+                    }
+                    .padding(.leading, 14)
+                    .padding(.top, 6)
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+                .zIndex(46)
+            }
+        }
+        // Full-Stage Review Overlays, Quick Jump Command Palette & Context-Aware Shortcut Cheat Sheet
+        // Ordered bottom-to-top: Survey (52) -> Compare (54) -> Lightbox (58) -> QuickJump (64) -> Shortcuts (66)
         .overlay {
             ZStack {
                 if let srvList = appState.surveyItemIndices {
@@ -533,10 +609,16 @@ struct ContentView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.98)))
                         .zIndex(64)
                 }
+
+                if appState.showShortcutCheatSheet {
+                    ShortcutCheatSheetOverlay(appState: appState)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                        .zIndex(66)
+                }
             }
             .troveAnimation(
                 TroveMotion.panelReveal,
-                value: appState.showQuickJump,
+                value: appState.showQuickJump || appState.showShortcutCheatSheet,
                 enabled: animOn,
                 reduceMotion: reduceMotion
             )
@@ -955,57 +1037,67 @@ struct ContentView: View {
         let hasSemantic = appState.isSemanticInputActive
         let hasSim = appState.activeSimilarityBanner != nil
         let hasPainter = appState.painterSourceItemIdx != nil
+        let hasDSLCapsules = !hasSemantic
+            && AppState.parseSearchDSLTokens(appState.searchText).contains(where: \.isStructuredOrNegated)
 
-        HStack(spacing: 8) {
-            if hasSemantic {
-                SemanticSearchFloatingBar(
-                    appState: appState,
-                    availableWidth: (hasSim || hasPainter) ? max(240.0, maxBannerW - 180.0) : maxBannerW
-                )
+        VStack(spacing: 6) {
+            if hasDSLCapsules {
+                SearchDSLCapsuleStripView(appState: appState, maxWidth: maxBannerW)
             }
-            if let simMsg = appState.activeSimilarityBanner {
+            if hasSemantic || hasSim || hasPainter {
                 HStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
-                    Text(simMsg)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(-1)
-                    TroveGlassIconButton(systemImage: "xmark.circle.fill", size: 20, iconSize: 13, isCircular: true) {
-                        appState.clearSimilarityMode()
+                    if hasSemantic {
+                        SemanticSearchFloatingBar(
+                            appState: appState,
+                            availableWidth: (hasSim || hasPainter) ? max(240.0, maxBannerW - 180.0) : maxBannerW
+                        )
                     }
-                    .help(TroveL10n.t("banner.similar.exit", fallback: "退出相似视图"))
-                    .accessibilityLabel(TroveL10n.t("banner.similar.exit", fallback: "退出相似视图"))
-                }
-                .padding(.horizontal, 12)
-                .frame(height: TroveGlassTokens.toolbarPillHeight)
-                .troveGlassCapsule(interactive: true)
-            }
-            if hasPainter {
-                HStack(spacing: 8) {
-                    Image(systemName: "paintbrush.fill")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
-                    Text(
-                        hasSemantic
-                            ? TroveL10n.t("toolbar.painter", fallback: "格式刷")
-                            : TroveL10n.t("banner.painter.active", fallback: "格式刷已启用 · 点击卡片复制评分与标签")
-                    )
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(-1)
-                    TroveGlassIconButton(systemImage: "xmark.circle.fill", size: 20, iconSize: 13, isCircular: true) {
-                        appState.togglePainterSource(itemIdx: nil)
+                    if let simMsg = appState.activeSimilarityBanner {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                            Text(simMsg)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .layoutPriority(-1)
+                            TroveGlassIconButton(systemImage: "xmark.circle.fill", size: 20, iconSize: 13, isCircular: true) {
+                                appState.clearSimilarityMode()
+                            }
+                            .help(TroveL10n.t("banner.similar.exit", fallback: "退出相似视图"))
+                            .accessibilityLabel(TroveL10n.t("banner.similar.exit", fallback: "退出相似视图"))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: TroveGlassTokens.toolbarPillHeight)
+                        .troveGlassCapsule(interactive: true)
                     }
-                    .help(TroveL10n.t("toolbar.painter.close", fallback: "关闭格式刷"))
-                    .accessibilityLabel(TroveL10n.t("toolbar.painter.close", fallback: "关闭格式刷"))
+                    if hasPainter {
+                        HStack(spacing: 8) {
+                            Image(systemName: "paintbrush.fill")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                            Text(
+                                hasSemantic
+                                    ? TroveL10n.t("toolbar.painter", fallback: "格式刷")
+                                    : TroveL10n.t("banner.painter.active", fallback: "格式刷已启用 · 点按卡片复制评分与标签")
+                            )
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .layoutPriority(-1)
+                            TroveGlassIconButton(systemImage: "xmark.circle.fill", size: 20, iconSize: 13, isCircular: true) {
+                                appState.togglePainterSource(itemIdx: nil)
+                            }
+                            .help(TroveL10n.t("toolbar.painter.close", fallback: "关闭格式刷"))
+                            .accessibilityLabel(TroveL10n.t("toolbar.painter.close", fallback: "关闭格式刷"))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: TroveGlassTokens.toolbarPillHeight)
+                        .troveGlassCapsule(interactive: true)
+                    }
                 }
-                .padding(.horizontal, 12)
-                .frame(height: TroveGlassTokens.toolbarPillHeight)
-                .troveGlassCapsule(interactive: true)
+                .frame(maxWidth: maxBannerW)
             }
         }
         .frame(maxWidth: maxBannerW)
@@ -1115,6 +1207,7 @@ struct ContentView: View {
                     pendingDroppedEagleURL = url.standardizedFileURL
                 case nil:
                     if isOrdinaryDir {
+                        WorkspaceWindowManager.shared.pendingInPlaceMountPath = path
                         appState.showToast(TroveL10n.f("day0.drop.mount_toast", fallback: "已打开原位挂载向导，可将普通文件夹「%@」以零拷贝方式直连为工作区", folderName))
                         appState.openSetupWizard(.mountInPlace)
                     } else {
@@ -1282,13 +1375,19 @@ private struct ToolbarGlassSearchBar: View {
                         : TroveL10n.t("search.field.a11y_keyword", fallback: "搜索素材输入框")),
                 onFocusChange: { focused in
                     isSearchFocused = focused
+                    if focused && !isPeopleOverview && !isSemantic && appState.libHandle != nil {
+                        appState.showDSLAssistPopover = true
+                    }
                 },
                 onSubmit: {
                     if isPeopleOverview { return }
                     if appState.isSemanticInputActive {
                         appState.runSemanticSearch()
                     } else {
+                        appState.recordRecentSearch(appState.searchText)
+                        appState.showDSLAssistPopover = false
                         appState.runQueryAndLayout()
+                        appState.recordNavigationStateSnapshot(captureScrollAnchor: true)
                     }
                 },
                 onEscape: {
@@ -1298,6 +1397,10 @@ private struct ToolbarGlassSearchBar: View {
                         } else {
                             NSApp.keyWindow?.makeFirstResponder(nil)
                         }
+                        return
+                    }
+                    if appState.showDSLAssistPopover {
+                        appState.showDSLAssistPopover = false
                         return
                     }
                     if !appState.searchText.isEmpty {
@@ -1338,6 +1441,24 @@ private struct ToolbarGlassSearchBar: View {
                 }
             }
             .frame(width: 16, height: 16)
+
+            // Inline DSL syntax guide toggle button (when in keyword/DSL search mode)
+            if !isPeopleOverview && !isSemantic {
+                Button {
+                    appState.showDSLAssistPopover.toggle()
+                } label: {
+                    Image(systemName: appState.showDSLAssistPopover ? "text.magnifyingglass" : "slider.horizontal.2.square")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(appState.showDSLAssistPopover ? Color.accentColor : Color.secondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .troveNoFocusRing()
+                .disabled(isDisabled)
+                .help(TroveL10n.t("dsl.v095.syntax_btn_help", fallback: "展开或收起搜索语法引导卡"))
+                .accessibilityLabel(TroveL10n.t("dsl.v095.syntax_btn_help", fallback: "展开或收起搜索语法引导卡"))
+            }
 
             // Inline one-click Semantic Search toggle pill (hidden on People overview where search filters people)
             if !isPeopleOverview {
@@ -1442,17 +1563,66 @@ private struct InspectorHostingWrapper<Content: View>: View {
     @ObservedObject var inspector: InspectorState
     let appState: AppState
     @ViewBuilder let content: () -> Content
+    @ViewState private var legacyInspectorWidth: CGFloat = TroveGlassTokens.inspectorIdealWidth
+    @ViewState private var dragStartWidth: CGFloat? = nil
 
     var body: some View {
-        content()
-            .inspector(isPresented: $inspector.isPresented) {
-                InspectorView(appState: appState, inspector: inspector)
+        Group {
+            if #available(macOS 14.0, *) {
+                content()
+                    .inspector(isPresented: $inspector.isPresented) {
+                        InspectorView(appState: appState, inspector: inspector)
+                    }
+            } else {
+                legacyInspectorLayout
             }
-            .onChange(of: inspector.isPresented) { _, presented in
-                if presented {
-                    appState.ensureInspectorPreviewLoadedIfNeeded()
+        }
+        .troveOnChange(of: inspector.isPresented) { _, presented in
+            if presented {
+                appState.ensureInspectorPreviewLoadedIfNeeded()
+            }
+        }
+    }
+
+    private var legacyInspectorLayout: some View {
+        HStack(spacing: 0) {
+            content()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if inspector.isPresented {
+                ZStack {
+                    Divider()
+                    Color.clear
+                        .frame(width: 7)
+                        .contentShape(Rectangle())
+                        .onHover { hovering in
+                            if hovering {
+                                NSCursor.resizeLeftRight.push()
+                            } else {
+                                NSCursor.pop()
+                            }
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                                .onChanged { val in
+                                    if dragStartWidth == nil {
+                                        dragStartWidth = legacyInspectorWidth
+                                    }
+                                    let base = dragStartWidth ?? legacyInspectorWidth
+                                    legacyInspectorWidth = min(
+                                        TroveGlassTokens.inspectorMaxWidth,
+                                        max(TroveGlassTokens.inspectorMinWidth, base - val.translation.width)
+                                    )
+                                }
+                                .onEnded { _ in
+                                    dragStartWidth = nil
+                                }
+                        )
                 }
+                .frame(width: 7)
+                InspectorView(appState: appState, inspector: inspector)
+                    .frame(width: legacyInspectorWidth)
             }
+        }
     }
 }
 
@@ -1499,6 +1669,7 @@ private struct SelectionAwareListTableHost: View {
 private struct ToolbarMoreMenuView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var selectionState: SelectionState
+    @ObservedObject private var windowManager = WorkspaceWindowManager.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -1557,10 +1728,22 @@ private struct ToolbarMoreMenuView: View {
                     Label(TroveL10n.t("menu.import_files", fallback: "导入文件或文件夹…"), systemImage: "square.and.arrow.down")
                 }
                 .disabled(appState.libHandle == nil || !appState.isWritable)
-                Button { appState.openExportSheet() } label: {
+                Button {
+                    guard !PrivacyVaultController.shared.isPrivacyShieldActive else { return }
+                    if selectionState.selectedItemIndices.isEmpty && !appState.shelfItemIds.isEmpty {
+                        appState.openExportSheet(itemIds: appState.shelfItemIds)
+                    } else {
+                        appState.openExportSheet()
+                    }
+                } label: {
                     Label(TroveL10n.t("menu.export_assets", fallback: "导出选中素材…"), systemImage: "square.and.arrow.up")
                 }
-                .disabled(appState.libHandle == nil || selectionState.selectedItemIndices.isEmpty || appState.isInPlaceOfflineReadOnly)
+                .disabled(
+                    PrivacyVaultController.shared.isPrivacyShieldActive
+                        || appState.libHandle == nil
+                        || (selectionState.selectedItemIndices.isEmpty && appState.shelfItemIds.isEmpty)
+                        || appState.isInPlaceOfflineReadOnly
+                )
                 Button { appState.triggerPasteFromClipboard() } label: {
                     Label(TroveL10n.t("toolbar.menu.paste", fallback: "粘贴剪贴板素材"), systemImage: "doc.on.clipboard")
                 }
@@ -1585,10 +1768,14 @@ private struct ToolbarMoreMenuView: View {
 
             Divider()
 
-            Button { appState.showQuickJump = true } label: {
+            Button { appState.openQuickJump(mode: .standard) } label: {
                 Label(TroveL10n.t("toolbar.menu.quick_jump", fallback: "快速跳转… (⌘K)"), systemImage: "command")
             }
             .disabled(appState.libHandle == nil)
+
+            Button { appState.showShortcutCheatSheet.toggle() } label: {
+                Label(TroveL10n.t("shortcuts.v095.menu_item", fallback: "语境快捷键指南… (⌘/)"), systemImage: "keyboard")
+            }
 
             Button { appState.setScope(.moodboards) } label: {
                 Label(TroveL10n.termMoodboard, systemImage: "rectangle.3.group")
@@ -1663,6 +1850,15 @@ private struct ToolbarMoreMenuView: View {
                     openWindow(id: "detached-stage", value: DetachedStageRequest(kind: .moodboard))
                 }
                 .disabled(appState.libHandle == nil)
+                Divider()
+                Button {
+                    windowManager.toggleDetachedStageFollowSelection()
+                } label: {
+                    Label(
+                        TroveL10n.t("detached.v095.follow_menu", fallback: "副屏跟随主墙选区"),
+                        systemImage: windowManager.detachedStageFollowsSelection ? "checkmark" : "link"
+                    )
+                }
             } label: {
                 Label(TroveL10n.t("toolbar.menu.windows", fallback: "副屏与多窗口"), systemImage: "macwindow.on.rectangle")
             }
@@ -1786,24 +1982,198 @@ private struct NormalSearchEmptyStateView: View {
     @ObservedObject var vision: VisionIntelligence
     @ObservedObject var fontLens: FontLensState
     @ObservedObject var videoLens: VideoLensState
+    @ViewState private var isDropTargeted: Bool = false
 
     private var isPersonScope: Bool {
         if case .person = appState.scope { return true }
         return false
     }
 
+    private var activeFolderIdForDrop: String? {
+        if case .folder(let fid) = appState.scope { return fid }
+        return nil
+    }
+
+    private var isReadOnlyPhysicalInPlaceFolder: Bool {
+        guard appState.libraryKind == .inPlaceFolder, let fid = activeFolderIdForDrop else { return false }
+        return appState.flatFolders.first(where: { $0.id == fid })?.isPhysicalFS == true
+    }
+
+    private var acceptsCanvasFileDrop: Bool {
+        switch appState.scope {
+        case .folder, .inbox, .all:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func emptyScopeDescriptor(hasActiveSearchOrFilter: Bool) -> (title: String, symbol: String, description: String) {
+        if hasActiveSearchOrFilter {
+            return (
+                TroveL10n.t("empty.search.title", fallback: "没有匹配的素材"),
+                "magnifyingglass",
+                TroveL10n.t("empty.search.desc", fallback: "尝试调整搜索关键词或清除当前筛选条件。")
+            )
+        }
+        switch appState.scope {
+        case .folder:
+            if isReadOnlyPhysicalInPlaceFolder {
+                return (
+                    TroveL10n.t("empty.folder.title", fallback: "此文件夹为空"),
+                    "folder",
+                    TroveL10n.t("empty.folder.desc_physical", fallback: "该物理磁盘目录目前没有可索引素材；拖入文件可导入原位工作区，或在 Finder 添加文件后扫描对账。")
+                )
+            }
+            return (
+                TroveL10n.t("empty.folder.title", fallback: "此文件夹为空"),
+                "folder",
+                appState.isWritable
+                    ? TroveL10n.t("empty.folder.desc_drop", fallback: "将文件或文件夹拖放至此即可直接导入，或把其他视图的素材拖到侧边栏归类。")
+                    : appState.readOnlyReasonMessage
+            )
+        case .trash:
+            return (
+                appState.isInPlaceLibrary
+                    ? TroveL10n.t("empty.trash.inplace_title", fallback: "暂无已隐藏素材")
+                    : TroveL10n.t("empty.trash.title", fallback: "废纸篓为空"),
+                appState.trashScopeSymbol,
+                appState.isInPlaceLibrary
+                    ? TroveL10n.t("empty.trash.inplace_desc", fallback: "从索引隐藏的原位素材会集中显示在此处，随时可一键还原。")
+                    : TroveL10n.t("empty.trash.desc", fallback: "移入废纸篓的素材会暂存于此，清空前均可还原。")
+            )
+        case .inbox:
+            return (
+                TroveL10n.t("empty.inbox.title", fallback: "收件箱已清空"),
+                "tray",
+                TroveL10n.t("empty.inbox.desc", fallback: "所有素材均已完成归类、审片或评分；拖入新文件可快速入库。")
+            )
+        case .triagePick:
+            return (
+                TroveL10n.t("empty.pick.title", fallback: "暂无精选素材"),
+                "checkmark.circle",
+                TroveL10n.t("empty.pick.desc", fallback: "在图库或灯箱中按 P，或将素材拖到侧边栏「精选」即可标记。")
+            )
+        case .triageReject:
+            return (
+                TroveL10n.t("empty.reject.title", fallback: "暂无淘汰素材"),
+                "xmark.circle",
+                TroveL10n.t("empty.reject.desc", fallback: "在图库或灯箱中按 X，或将素材拖到侧边栏「淘汰」即可标记。")
+            )
+        case .unfiled:
+            return (
+                TroveL10n.t("empty.unfiled.title", fallback: "暂无未分类素材"),
+                "tray",
+                TroveL10n.t("empty.unfiled.desc", fallback: "当前资源库中的所有素材均已归入至少一个文件夹。")
+            )
+        case .untagged:
+            return (
+                TroveL10n.t("empty.untagged.title", fallback: "暂无无标签素材"),
+                "tag.slash",
+                TroveL10n.t("empty.untagged.desc", fallback: "当前资源库中的所有素材均已打上标签。")
+            )
+        case .stacks:
+            return (
+                TroveL10n.t("empty.stacks.title", fallback: "暂无叠放组"),
+                "square.stack.3d.up",
+                TroveL10n.t("empty.stacks.desc", fallback: "在图库选中多张关联素材并按 ⌘G 即可创建叠放组。")
+            )
+        case .cloudOnly:
+            return (
+                TroveL10n.t("empty.cloud_only.title", fallback: "暂无仅云端占位素材"),
+                "icloud.and.arrow.down",
+                TroveL10n.t("empty.cloud_only.desc", fallback: "当前资源库中的素材原文件均已在本地可用。")
+            )
+        case .missing:
+            return (
+                TroveL10n.t("empty.missing.title", fallback: "暂无缺失文件"),
+                "checkmark.shield",
+                TroveL10n.t("empty.missing.desc", fallback: "所有已索引素材的磁盘路径均完整有效。")
+            )
+        case .tag(let tagName):
+            return (
+                TroveL10n.f("empty.tag.title_fmt", fallback: "标签 #%@ 下暂无素材", tagName),
+                "number",
+                TroveL10n.t("empty.tag.desc", fallback: "将素材拖到侧边栏对应标签上即可快速批量打标。")
+            )
+        case .smartFolder:
+            return (
+                TroveL10n.t("empty.smart_folder.title", fallback: "暂无符合条件的素材"),
+                "sparkles.rectangle.stack",
+                TroveL10n.t("empty.smart_folder.desc", fallback: "右键侧边栏智能文件夹可调整筛选规则。")
+            )
+        default:
+            return (
+                TroveL10n.t("empty.scope.title", fallback: "当前视图暂无素材"),
+                "photo.on.rectangle.angled",
+                TroveL10n.t("empty.scope.desc", fallback: "可切换其他分类，或导入新素材到当前资源库。")
+            )
+        }
+    }
+
+    private func handleCanvasFileDrop(providers: [NSItemProvider]) -> Bool {
+        guard acceptsCanvasFileDrop else { return false }
+        guard !PrivacyVaultController.shared.isPrivacyShieldActive else { return false }
+        guard appState.isWritable else {
+            appState.showToast(appState.readOnlyReasonMessage, severity: .warning)
+            return false
+        }
+        let matching = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+                || $0.hasItemConformingToTypeIdentifier(UTType.folder.identifier)
+        }
+        guard !matching.isEmpty else { return false }
+
+        let targetFolderId: String? = isReadOnlyPhysicalInPlaceFolder ? nil : activeFolderIdForDrop
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var urls: [URL] = []
+        for p in matching {
+            let typeId = p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+                ? UTType.fileURL.identifier
+                : UTType.folder.identifier
+            group.enter()
+            p.loadItem(forTypeIdentifier: typeId, options: nil) { item, _ in
+                var resolved: URL?
+                if let url = item as? URL {
+                    resolved = url
+                } else if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
+                    resolved = URL(string: str)
+                } else if let str = item as? String {
+                    resolved = URL(string: str)
+                }
+                if let resolved, resolved.isFileURL {
+                    lock.lock()
+                    urls.append(resolved)
+                    lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            if !urls.isEmpty {
+                appState.importExternalURLs(urls, targetFolderId: targetFolderId, preserveFolderStructure: true)
+            }
+        }
+        return true
+    }
+
     var body: some View {
         let trimmedSearch = appState.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isVideoLensFilterEffective = (appState.lensState.resolvedLens == .videoWall) && videoLens.isAnyFilterActive
+        let isFontLensFilterEffective = (appState.lensState.resolvedLens == .fontTryoutWall) && fontLens.hasActiveFontFilters
         let hasActiveSearchOrFilter = !appState.searchText.isEmpty
             || appState.filters.isActive
             || appState.cloudFilterMode != .all
-            || videoLens.isAnyFilterActive
-            || fontLens.hasActiveFontFilters
+            || isVideoLensFilterEffective
+            || isFontLensFilterEffective
+        let desc = emptyScopeDescriptor(hasActiveSearchOrFilter: hasActiveSearchOrFilter)
+        let showDropHighlight = isDropTargeted && acceptsCanvasFileDrop && appState.isWritable
 
-        ContentUnavailableView {
-            Label(TroveL10n.t("empty.search.title", fallback: "没有匹配的素材"), systemImage: "magnifyingglass")
+        TroveEmptyStateView {
+            Label(desc.title, systemImage: desc.symbol)
         } description: {
-            Text(TroveL10n.t("empty.search.desc", fallback: "尝试调整搜索关键词或清除当前筛选条件。"))
+            Text(desc.description)
         } actions: {
             HStack(spacing: 8) {
                 if hasActiveSearchOrFilter {
@@ -1842,12 +2212,31 @@ private struct NormalSearchEmptyStateView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .troveNoFocusRing()
-                } else if appState.scope != .all {
-                    Button(TroveL10n.t("empty.search.back_all_assets", fallback: "返回全部素材")) {
-                        appState.setScope(.all)
+                } else {
+                    if acceptsCanvasFileDrop && appState.isWritable {
+                        Button {
+                            appState.importFilesPanel()
+                        } label: {
+                            Label(TroveL10n.t("empty.folder.import_btn", fallback: "导入文件…"), systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .troveNoFocusRing()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .troveNoFocusRing()
+                    if appState.scope != .all {
+                        if acceptsCanvasFileDrop && appState.isWritable {
+                            Button(TroveL10n.t("empty.search.back_all_assets", fallback: "返回全部素材")) {
+                                appState.setScope(.all)
+                            }
+                            .buttonStyle(.bordered)
+                            .troveNoFocusRing()
+                        } else {
+                            Button(TroveL10n.t("empty.search.back_all_assets", fallback: "返回全部素材")) {
+                                appState.setScope(.all)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .troveNoFocusRing()
+                        }
+                    }
                 }
 
                 if !trimmedSearch.isEmpty {
@@ -1886,6 +2275,22 @@ private struct NormalSearchEmptyStateView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay {
+            if showDropHighlight {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.75), style: StrokeStyle(lineWidth: 2, dash: [8, 5]))
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.06))
+                    )
+                    .padding(18)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL, .folder], isTargeted: $isDropTargeted) { providers in
+            handleCanvasFileDrop(providers: providers)
+        }
     }
 }
 
@@ -1898,7 +2303,7 @@ private struct SemanticEmptyStateView: View {
         let download = aiModels.downloadProgress
         let siglipSizeMB = AIModelManager.spec(for: AIModelManager.semanticSigLIP2Id)?.approxSizeMB ?? 785
 
-        ContentUnavailableView {
+        TroveEmptyStateView {
             if !aiModels.isSemanticReady {
                 Label(
                     download.isActive
@@ -2055,7 +2460,7 @@ private struct ToolbarIntelligenceButton: View {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "sparkles")
                         .foregroundStyle(isHighlighted ? Color.accentColor : Color.primary)
-                        .symbolEffect(.pulse, options: .repeating, isActive: isBusy)
+                        .troveSymbolPulse(isActive: isBusy)
                     if isHighlighted {
                         Circle()
                             .fill(Color.accentColor)
@@ -2739,6 +3144,7 @@ final class WindowClipboardFallbackResponder: NSResponder, NSUserInterfaceValida
     }
 
     private func isBlockedByTextOrModal() -> Bool {
+        if PrivacyVaultController.shared.isPrivacyShieldActive { return true }
         guard let win = hostWindow, let st = appState else { return true }
         if win.attachedSheet != nil { return true }
         if st.showQuickJump || st.showNewFolderSheet || st.renameTargetItemIdx != nil
@@ -2780,14 +3186,17 @@ final class WindowClipboardFallbackResponder: NSResponder, NSUserInterfaceValida
     }
 
     @objc func performFindPanelAction(_ sender: Any?) {
-        guard let st = appState, st.libHandle != nil, st.lightboxItemIdx == nil else { return }
+        guard !PrivacyVaultController.shared.isPrivacyShieldActive,
+              let st = appState,
+              st.libHandle != nil,
+              st.lightboxItemIdx == nil else { return }
         NotificationCenter.default.post(name: .troveFocusSearchField, object: hostWindow)
     }
 
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         guard let action = item.action else { return false }
         if action == #selector(performFindPanelAction(_:)) {
-            guard let st = appState else { return false }
+            guard !PrivacyVaultController.shared.isPrivacyShieldActive, let st = appState else { return false }
             return st.libHandle != nil && st.lightboxItemIdx == nil && (hostWindow?.attachedSheet == nil)
         }
         if isBlockedByTextOrModal() { return false }
@@ -3734,7 +4143,7 @@ private struct ContentWelcomeView: View {
                     Text("Trove")
                         .font(.largeTitle.weight(.bold))
 
-                    Text(TroveL10n.t("day0.hero.subtitle", fallback: "Apple Silicon 原生素材工作台 · .trovelib 原生库、原位文件夹与 Eagle 无损迁移"))
+                    Text(TroveL10n.t("day0.hero.subtitle", fallback: "macOS 原生素材工作台 · .trovelib 原生库、原位文件夹与 Eagle 无损迁移"))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -4056,5 +4465,139 @@ private struct ContentWelcomeView: View {
             cornerRadius: TroveGlassTokens.popoverRadius - 2,
             borderTint: isPrimary ? Color.accentColor.opacity(0.36) : nil
         )
+    }
+}
+
+// MARK: - v0.9.5 Window-Scoped Workbench Key Bridge (M Quick-File, T Quick-Tag, ⌘/ Shortcut Overlay)
+
+private struct ContentWorkbenchKeyBridge: NSViewRepresentable {
+    let appState: AppState
+
+    @MainActor
+    final class Coordinator {
+        weak var attachedWindow: NSWindow?
+        weak var appState: AppState?
+        private nonisolated(unsafe) var monitorToken: Any?
+
+        func attach(to win: NSWindow, appState: AppState) {
+            self.appState = appState
+            if attachedWindow === win && monitorToken != nil {
+                return
+            }
+            detach()
+            attachedWindow = win
+            monitorToken = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self else { return event }
+                return self.handleKeyDown(event)
+            }
+        }
+
+        func detach() {
+            if let token = monitorToken {
+                NSEvent.removeMonitor(token)
+                monitorToken = nil
+            }
+            attachedWindow = nil
+        }
+
+        private func isTextInputFocused(in win: NSWindow) -> Bool {
+            guard let fr = win.firstResponder else { return false }
+            if fr is NSTextView || fr is NSTextField || fr is NSSearchField {
+                return true
+            }
+            return false
+        }
+
+        private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+            guard let win = attachedWindow,
+                  let st = appState,
+                  event.window === win,
+                  win.isKeyWindow,
+                  win.attachedSheet == nil,
+                  !st.privacyVault.isPrivacyShieldActive
+            else {
+                return event
+            }
+
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let chars = (event.charactersIgnoringModifiers ?? "").lowercased()
+
+            // ⌘/ — Context-Aware Shortcut Cheat Sheet (works from any stage / canvas)
+            if mods == .command && (chars == "/" || event.keyCode == 44) {
+                if st.showQuickJump {
+                    st.quickJumpLaunchMode = .standard
+                    st.showQuickJump = false
+                }
+                st.showShortcutCheatSheet.toggle()
+                return nil
+            }
+
+            // Single-key M (Quick File) and T (Quick Tag) — non-input main canvas/list/audio only
+            guard mods.isEmpty,
+                  !isTextInputFocused(in: win),
+                  st.libHandle != nil,
+                  !st.scope.isNonWallScope,
+                  st.scope != .people,
+                  st.lightboxItemIdx == nil,
+                  st.compareItemIndices == nil,
+                  st.surveyItemIndices == nil,
+                  !st.showQuickJump,
+                  !st.showShortcutCheatSheet
+            else {
+                return event
+            }
+
+            if chars == "m" || event.keyCode == 46 {
+                st.openQuickJump(mode: .quickFileFolder)
+                return nil
+            }
+            if chars == "t" || event.keyCode == 17 {
+                st.openQuickJump(mode: .quickTag)
+                return nil
+            }
+
+            return event
+        }
+
+        deinit {
+            if let token = monitorToken {
+                NSEvent.removeMonitor(token)
+            }
+        }
+    }
+
+    private final class AttachView: NSView {
+        var onWindowChanged: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChanged?(window)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let v = AttachView()
+        v.onWindowChanged = { win in
+            if let win {
+                context.coordinator.attach(to: win, appState: appState)
+            } else {
+                context.coordinator.detach()
+            }
+        }
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let win = nsView.window {
+            context.coordinator.attach(to: win, appState: appState)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.detach()
     }
 }

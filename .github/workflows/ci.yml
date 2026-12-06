@@ -48,6 +48,8 @@ jobs:
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo registry & build artifacts
         uses: actions/cache@v4
@@ -66,7 +68,8 @@ jobs:
         run: |
           cd trove-rs
           cargo test --workspace
-          cargo build --release -p trove-ffi -p trove-migrate
+          cargo build --release -p trove-ffi
+          cargo build --release -p trove-migrate --bin trove
 
       - name: Build TroveNative.app & fast TroveVerify (pure CLT / swiftc compatible)
         run: ./tools/build_native_mac_app.sh --skip-rust --with-verify --fast-verify
@@ -86,6 +89,81 @@ jobs:
         with:
           name: trove-e2e-report
           path: /tmp/trove_e2e_report.json
+          if-no-files-found: ignore
+
+  x86_64-legacy-intel:
+    name: Legacy Intel Cross-Build, Rosetta 2 E2E & Non-Apple GPU Gate (macOS 13+ x86_64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Rosetta 2 is available
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
+
+      - name: Setup Rust stable toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry & x86_64 build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            trove-rs/target/
+          key: ${{ runner.os }}-x86_64-cargo-${{ hashFiles('trove-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-x86_64-cargo-
+
+      - name: Rust x86_64-apple-darwin tests & release build (macOS 13.0 floor)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          LIBSQLITE3_SYS_USE_PKG_CONFIG: '0'
+          RUSTFLAGS: '-C target-feature=+sse4.2,+popcnt'
+        run: |
+          cd trove-rs
+          cargo test --workspace --target x86_64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin -p trove-ffi
+          cargo build --release --target x86_64-apple-darwin -p trove-migrate --bin trove
+
+      - name: Build legacy Intel TroveNative.app & fast TroveVerify (x86_64 macOS 13.0)
+        run: ./tools/build_native_mac_app.sh --legacy-intel --skip-rust --with-verify --fast-verify
+
+      - name: Verify x86_64 bundle, 0 verify symbols, pure Apple frameworks & SSoT
+        run: python3 -X utf8 tools/check_ssot.py --strict --require-app --app dist/x86_64/TroveNative.app
+
+      - name: Run x86_64 TroveVerify E2E suite under Rosetta 2
+        env:
+          TROVE_CLI_BIN: ${{ github.workspace }}/trove-rs/target/x86_64-apple-darwin/release/trove
+        run: arch -x86_64 ./native/TroveMac/.build/release-x86_64/TroveVerify --e2e-suite --suite all --out /tmp/trove_e2e_x86_64.json
+
+      - name: Run x86_64 TroveVerify core suite with Non-Apple GPU simulation
+        env:
+          TROVE_GPU_SIMULATE_NON_APPLE: '1'
+          TROVE_CLI_BIN: ${{ github.workspace }}/trove-rs/target/x86_64-apple-darwin/release/trove
+        run: arch -x86_64 ./native/TroveMac/.build/release-x86_64/TroveVerify --e2e-suite --suite core --out /tmp/trove_e2e_x86_64_non_apple.json
+
+      - name: Validate x86_64 release DMG & appcast-x86_64.json pipeline (--dry-run)
+        run: |
+          ./tools/release_mac_dmg.sh --dry-run --skip-build --app dist/x86_64/TroveNative.app --out /tmp/trove_release_dryrun_x86_64
+          test -f /tmp/trove_release_dryrun_x86_64/appcast-x86_64.json
+          ruby -c /tmp/trove_release_dryrun_x86_64/trove.rb
+
+      - name: Upload x86_64 E2E report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trove-e2e-report-x86_64
+          path: |
+            /tmp/trove_e2e_x86_64.json
+            /tmp/trove_e2e_x86_64_non_apple.json
           if-no-files-found: ignore
 
   nightly-scale-500k:

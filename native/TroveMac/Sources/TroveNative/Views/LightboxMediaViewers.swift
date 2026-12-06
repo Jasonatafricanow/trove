@@ -237,23 +237,22 @@ struct LightboxAnimatedImageView: View {
                             .frame(width: geo.size.width, height: geo.size.height)
                             .clipped()
                             .contentShape(Rectangle())
-                            .gesture(
-                                MagnifyGesture()
-                                    .onChanged { val in
-                                        isOneToOneMode = false
-                                        zoomScale = min(maxZoom, max(minZoom, baseZoomScale * val.magnification))
-                                    }
-                                    .onEnded { _ in
-                                        baseZoomScale = zoomScale
-                                        if abs(zoomScale - 1.0) <= 0.03 {
-                                            withAnimation(reduceMotion ? nil : .spring(duration: 0.22)) {
-                                                zoomScale = 1.0
-                                                baseZoomScale = 1.0
-                                                panOffset = .zero
-                                                dragStartOffset = .zero
-                                            }
+                            .troveMagnifyGesture(
+                                onChanged: { mag in
+                                    isOneToOneMode = false
+                                    zoomScale = min(maxZoom, max(minZoom, baseZoomScale * mag))
+                                },
+                                onEnded: { _ in
+                                    baseZoomScale = zoomScale
+                                    if abs(zoomScale - 1.0) <= 0.03 {
+                                        withAnimation(reduceMotion ? nil : .spring(duration: 0.22)) {
+                                            zoomScale = 1.0
+                                            baseZoomScale = 1.0
+                                            panOffset = .zero
+                                            dragStartOffset = .zero
                                         }
                                     }
+                                }
                             )
                             .simultaneousGesture(
                                 DragGesture()
@@ -308,10 +307,10 @@ struct LightboxAnimatedImageView: View {
                 .onAppear {
                     onViewportMetricsChanged(geo.size, pixelSize)
                 }
-                .onChange(of: geo.size) { _, newSize in
+                .troveOnChange(of: geo.size) { _, newSize in
                     onViewportMetricsChanged(newSize, pixelSize)
                 }
-                .onChange(of: controller.pixelSize) { _, newPx in
+                .troveOnChange(of: controller.pixelSize) { _, newPx in
                     onViewportMetricsChanged(geo.size, newPx)
                 }
             }
@@ -323,7 +322,7 @@ struct LightboxAnimatedImageView: View {
         .onAppear {
             controller.load(path: path)
         }
-        .onChange(of: path) { _, nextPath in
+        .troveOnChange(of: path) { _, nextPath in
             controller.load(path: nextPath)
         }
         .onDisappear {
@@ -1035,7 +1034,7 @@ private struct LightboxPDFViewerBody: View {
                         .onSubmit {
                             controller.nextSearchMatch()
                         }
-                        .onKeyPress(.escape) {
+                        .troveOnKeyPress(.escape) {
                             if controller.showSearchBar {
                                 controller.showSearchBar = false
                                 controller.clearSearch()
@@ -1789,7 +1788,7 @@ enum Lightbox3DSceneLoader {
 
         @inline(__always)
         func toHalf(_ f: Float) -> UInt16 {
-            Float16(max(0.0, min(65000.0, f))).bitPattern
+            TroveFloat16.toBits(max(0.0, min(65000.0, f)))
         }
 
         let oneHalf = toHalf(1.0)

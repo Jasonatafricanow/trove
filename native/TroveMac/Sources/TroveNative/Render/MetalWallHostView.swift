@@ -68,7 +68,7 @@ final class MetalCanvasView: NSView {
 
     override func makeBackingLayer() -> CALayer {
         let ml = CAMetalLayer()
-        ml.device = metalDevice ?? MTLCreateSystemDefaultDevice()
+        ml.device = metalDevice ?? TroveMetalCapabilities.sharedDevice
         ml.pixelFormat = .bgra8Unorm_srgb
         ml.colorspace = RenderColorSpace.displayP3
         ml.wantsExtendedDynamicRangeContent = false
@@ -315,7 +315,7 @@ final class MetalWallHostView: NSView, NSDraggingSource {
     let documentView = WallDocumentView(frame: .zero)
     let dropBorderLayer = CALayer()
 
-    var displayLink: CADisplayLink?
+    var displayLink: TroveDisplayLink?
     private weak var observedWindow: NSWindow?
     var needsRender = true
     var lastScrollY: Float = 0.0
@@ -652,7 +652,7 @@ final class MetalWallHostView: NSView, NSDraggingSource {
             self.mediaPipeline = pipeline
             self.renderer = MetalWallRenderer(device: pipeline.device)
             resolvedDevice = pipeline.device
-        } else if let dev = MTLCreateSystemDefaultDevice() {
+        } else if let dev = TroveMetalCapabilities.sharedDevice {
             self.mediaPipeline = MediaDecodePipeline(device: dev)
             self.renderer = MetalWallRenderer(device: dev)
             resolvedDevice = dev
@@ -1188,7 +1188,11 @@ final class MetalWallHostView: NSView, NSDraggingSource {
     }
 
     @objc private func handleWindowDidChangeScreen(_ note: Notification) {
-        rebuildDisplayLink()
+        if let dl = displayLink {
+            dl.updateDisplay(for: self)
+        } else {
+            setupDisplayLinkIfNeeded()
+        }
         updateDynamicRangeConfiguration()
         updateDrawableSize()
         requestRender()
@@ -1259,17 +1263,15 @@ final class MetalWallHostView: NSView, NSDraggingSource {
 
     func setupDisplayLinkIfNeeded() {
         guard displayLink == nil, window != nil else { return }
-        let dl = self.displayLink(target: self, selector: #selector(onDisplayLink(_:)))
-        dl.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-        dl.add(to: .main, forMode: .common)
-        dl.isPaused = false
-        displayLink = dl
+        displayLink = TroveDisplayLink(view: self, paused: false) { [weak self] in
+            self?.onDisplayLinkTick()
+        }
     }
 
     func updateDrawableSize() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         if canvasView.metalLayer.device == nil {
-            canvasView.metalLayer.device = renderer?.device ?? MTLCreateSystemDefaultDevice()
+            canvasView.metalLayer.device = renderer?.device ?? TroveMetalCapabilities.sharedDevice
         }
         if canvasView.metalLayer.maximumDrawableCount != 3 {
             canvasView.metalLayer.maximumDrawableCount = 3

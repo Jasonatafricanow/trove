@@ -2,8 +2,6 @@
 name = "trove-conditions"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
-repository.workspace = true
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

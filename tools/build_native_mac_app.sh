@@ -15,6 +15,9 @@ SKIP_SIGN=0
 REPACK_ICONS=0
 OUT_SET=0
 ICON_VARIANT="f1"
+ARCH_OVERRIDE="${TROVE_ARCH:-}"
+MIN_OS_OVERRIDE="${TROVE_MIN_OS:-}"
+LEGACY_INTEL=0
 APPLY_ICLOUD_APP=""
 APPLY_ICLOUD_PROFILE=""
 RENDER_ICLOUD_PROFILE=""
@@ -25,7 +28,7 @@ WARN_SIZE_KB=25600
 MAX_SIZE_KB="${TROVE_MAX_APP_KB:-0}"
 
 usage() {
-  echo "Usage: $0 [--with-verify | --verify-only | --repack-icons] [--fast-verify] [--skip-rust] [--skip-sign] [--icon-variant f1|f3] [OUT_DIR]"
+  echo "Usage: $0 [--with-verify | --verify-only | --repack-icons] [--fast-verify] [--skip-rust] [--skip-sign] [--arch arm64|x86_64] [--min-os VER] [--legacy-intel] [--icon-variant f1|f3] [OUT_DIR]"
   echo "       $0 --apply-icloud-profile <APP> <PROFILE>"
   echo "       $0 --render-icloud-entitlements <PROFILE> <OUT_PLIST>"
 }
@@ -144,6 +147,18 @@ while [ "$#" -gt 0 ]; do
     --skip-rust) SKIP_RUST=1 ;;
     --skip-sign) SKIP_SIGN=1 ;;
     --repack-icons) BUILD_APP=1; REPACK_ICONS=1 ;;
+    --arch)
+      shift; [ "$#" -gt 0 ] || { echo "Missing value for --arch (expected: arm64 or x86_64)" >&2; exit 2; }
+      ARCH_OVERRIDE="$1" ;;
+    --arch=*) ARCH_OVERRIDE="${1#--arch=}" ;;
+    --min-os)
+      shift; [ "$#" -gt 0 ] || { echo "Missing value for --min-os (e.g. 15.0 or 13.0)" >&2; exit 2; }
+      MIN_OS_OVERRIDE="$1" ;;
+    --min-os=*) MIN_OS_OVERRIDE="${1#--min-os=}" ;;
+    --legacy-intel)
+      LEGACY_INTEL=1
+      ARCH_OVERRIDE="x86_64"
+      [ -n "$MIN_OS_OVERRIDE" ] || MIN_OS_OVERRIDE="13.0" ;;
     --apply-icloud-profile)
       [ "$#" -ge 3 ] || { usage >&2; exit 2; }
       APPLY_ICLOUD_APP="$2"; APPLY_ICLOUD_PROFILE="$3"; shift 2 ;;
@@ -178,10 +193,50 @@ case "$ICON_VARIANT" in
   *) echo "Invalid --icon-variant: $ICON_VARIANT (expected: f1 or f3)" >&2; exit 2 ;;
 esac
 
+HOST_ARCH="$(uname -m)"
+ARCH="${ARCH_OVERRIDE:-$HOST_ARCH}"
+case "$ARCH" in
+  arm64|x86_64) ;;
+  *) echo "Invalid --arch: $ARCH (expected: arm64 or x86_64)" >&2; exit 2 ;;
+esac
+
+if [ -n "$MIN_OS_OVERRIDE" ]; then
+  MIN_OS="$MIN_OS_OVERRIDE"
+elif [ "$ARCH" = "x86_64" ]; then
+  MIN_OS="13.0"
+else
+  MIN_OS="15.0"
+fi
+case "$MIN_OS" in
+  *[!0-9.]*|""|.*|*.)
+    echo "Invalid --min-os: $MIN_OS (expected numeric macOS version, e.g. 15.0 or 13.0)" >&2; exit 2 ;;
+esac
+MIN_OS_MAJOR="${MIN_OS%%.*}"
+
+if [ "$LEGACY_INTEL" -eq 1 ] && [ "$OUT_SET" -eq 0 ]; then
+  OUT="$ROOT/dist/x86_64"
+fi
+
+# Per-arch build directories so arm64 (default host 15.0) and x86_64 never clobber each other
+if [ "$ARCH" = "$HOST_ARCH" ] && [ "$ARCH" = "arm64" ] && [ "$MIN_OS" = "15.0" ]; then
+  RUST_TRIPLE=""
+  RUST_TARGET_DIR="$ROOT/trove-rs/target/release"
+  BUILD_REL="$ROOT/native/TroveMac/.build/release"
+elif [ "$ARCH" = "x86_64" ]; then
+  RUST_TRIPLE="x86_64-apple-darwin"
+  RUST_TARGET_DIR="$ROOT/trove-rs/target/x86_64-apple-darwin/release"
+  BUILD_REL="$ROOT/native/TroveMac/.build/release-x86_64"
+else
+  RUST_TRIPLE="aarch64-apple-darwin"
+  RUST_TARGET_DIR="$ROOT/trove-rs/target/aarch64-apple-darwin/release"
+  BUILD_REL="$ROOT/native/TroveMac/.build/release-arm64"
+fi
+
 APP="$OUT/TroveNative.app"
-BUILD_REL="$ROOT/native/TroveMac/.build/release"
 BIN_PATH="$BUILD_REL/TroveNative"
 VERIFY_BIN="$BUILD_REL/TroveVerify"
+CLI_REL_BIN="$RUST_TARGET_DIR/trove"
+FFI_LIB_PATH="$RUST_TARGET_DIR/libtrove_ffi.a"
 SRC_PROD="$ROOT/native/TroveMac/Sources/TroveNative"
 SRC_VERIFY="$ROOT/native/TroveMac/Verify"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -205,7 +260,29 @@ read_cargo_workspace_version() {
 }
 
 SDK_PATH="$(xcrun --show-sdk-path)"
-ARCH="$(uname -m)"
+SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo '15.0')"
+SDK_MAJOR="${SDK_VER%%.*}"
+case "$SDK_MAJOR" in
+  *[!0-9]*|"") SDK_MAJOR=15 ;;
+esac
+
+check_rust_symbol_floor() {
+  if [ "$MIN_OS_MAJOR" -ge 15 ]; then
+    return 0
+  fi
+  command -v nm >/dev/null 2>&1 || return 0
+  _forbidden_re='ISOGainMap|EncodeRequest|EncodeToISOHDR|EncodeToISOGainmap|DecodeRequest|DecodeToHDR|sqlite3_is_interrupted|sqlite3_set_clientdata|sqlite3_get_clientdata|sqlite3_set_errmsg'
+  for _bin in "$@"; do
+    [ -f "$_bin" ] || continue
+    _hits="$(nm -u "$_bin" 2>/dev/null | grep -E "$_forbidden_re" || true)"
+    if [ -n "$_hits" ]; then
+      echo "Error: $_bin 包含高于 macOS ${MIN_OS} 基线的强链接符号：" >&2
+      printf '%s\n' "$_hits" | head -n 20 >&2
+      return 1
+    fi
+  done
+  echo "==> [Rust] macOS ${MIN_OS} 符号地板校验通过（0 个 macOS 14/15 ImageIO 或 SQLite 3.41+ 强符号）"
+}
 
 compile_swift_target() {
   _out_bin="$1"
@@ -233,6 +310,13 @@ compile_swift_target() {
   IFS="$_old_ifs"
   set +f
 
+  if [ "$SDK_MAJOR" -ge 27 ]; then
+    set -- -DTROVE_SDK_27 "$@"
+  fi
+  if [ "$SDK_MAJOR" -ge 26 ]; then
+    set -- -DTROVE_SDK_26 "$@"
+  fi
+
   _jobs="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
   if [ -n "$_extra_flag" ]; then
     if [ "$FAST_VERIFY" -eq 1 ]; then
@@ -254,18 +338,21 @@ compile_swift_target() {
     if printf '%s\n' "$_fe_help" | grep -Fq -- "-mergeable-traps"; then
       set -- -Xfrontend -mergeable-traps "$@"
     fi
+    if [ "$ARCH" = "arm64" ]; then
+      set -- -Xllvm -aarch64-enable-global-merge "$@"
+    fi
     set -- \
-      -Osize -whole-module-optimization \
+      -Osize -whole-module-optimization -gline-tables-only \
       -Xllvm -enable-machine-outliner=always -Xllvm -machine-outliner-reruns=2 \
       -Xllvm -enable-linkonceodr-outlining -Xllvm -enable-merge-functions \
-      -Xllvm -mergefunc-use-aliases -Xllvm -aarch64-enable-global-merge \
-      -Xlinker -dead_strip -Xlinker -dead_strip_dylibs -Xlinker -S -Xlinker -hidden-ltrove_ffi \
+      -Xllvm -mergefunc-use-aliases \
+      -Xlinker -dead_strip -Xlinker -dead_strip_dylibs -Xlinker -hidden-ltrove_ffi \
       "$@"
   fi
 
   swiftc \
-    -sdk "$SDK_PATH" -target "${ARCH}-apple-macos15.0" \
-    -I "$ROOT/native/TroveMac/Sources/CTroveFFI/include" -L "$ROOT/trove-rs/target/release" \
+    -sdk "$SDK_PATH" -target "${ARCH}-apple-macos${MIN_OS}" \
+    -I "$ROOT/native/TroveMac/Sources/CTroveFFI/include" -L "$RUST_TARGET_DIR" \
     -lsqlite3 -liconv -lcompression \
     -framework AppKit -framework SwiftUI -framework Metal -framework MetalKit \
     -framework ImageIO -framework QuickLookUI -framework QuickLookThumbnailing -framework AVFoundation -framework AVKit \
@@ -273,6 +360,7 @@ compile_swift_target() {
     -framework Security -framework CoreFoundation -framework Vision -framework Accelerate -framework CoreServices -framework CoreML \
     -framework PDFKit -framework SceneKit -framework ModelIO -framework WebKit -framework Speech -framework SoundAnalysis \
     -framework LocalAuthentication -framework ServiceManagement -framework Photos \
+    -framework CoreSpotlight -framework Carbon \
     "$@" -o "$_out_bin"
 }
 
@@ -295,7 +383,7 @@ if not m: sys.exit(1)
 open(sys.argv[2], "w", encoding="utf-8", newline="\n").write(m.group(1) + "\n")
 PY
     then
-      if xcrun metal -c -O2 -mmacosx-version-min=15.0 "$_tmp_dir/TroveWall.metal" -o "$_tmp_dir/TroveWall.air" 2>/dev/null; then
+      if xcrun metal -c -O2 -mmacosx-version-min="${MIN_OS}" "$_tmp_dir/TroveWall.metal" -o "$_tmp_dir/TroveWall.air" 2>/dev/null; then
         _air_list="$_tmp_dir/TroveWall.air"
       else
         echo "==> [Metal][WARN] 预编译 TroveWall.metal 失败，已优雅跳过（运行时回退 makeLibrary(source:)）" >&2
@@ -308,7 +396,7 @@ PY
   for _mf in $_extra_metals; do
     _idx=$((_idx + 1))
     _air="$_tmp_dir/extra_${_idx}.air"
-    if xcrun metal -c -O2 -mmacosx-version-min=15.0 "$_mf" -o "$_air" 2>/dev/null; then
+    if xcrun metal -c -O2 -mmacosx-version-min="${MIN_OS}" "$_mf" -o "$_air" 2>/dev/null; then
       _air_list="$_air_list $_air"
     else
       echo "==> [Metal][WARN] 预编译 $_mf 失败，已跳过" >&2
@@ -385,17 +473,55 @@ package_bundled_extension() {
   echo "==> [Extension] 已打包 TroveExtension.zip ($(du -sk "$_dest_zip" | awk '{print $1}') KiB)"
 }
 
+package_bundled_cli() {
+  _dest_app="$1"
+  _dest_cli="$_dest_app/Contents/MacOS/trove"
+  if [ "$REPACK_ICONS" -eq 1 ] && [ -x "$_dest_cli" ] && [ ! -f "$CLI_REL_BIN" ]; then
+    echo "==> [CLI] --repack-icons 保留已有单包伴生 CLI：Contents/MacOS/trove"
+    return 0
+  fi
+  if [ -f "$CLI_REL_BIN" ]; then
+    mkdir -p "$_dest_app/Contents/MacOS"
+    cp "$CLI_REL_BIN" "$_dest_cli"
+    strip -S "$_dest_cli" 2>/dev/null || true
+    strip -x "$_dest_cli" 2>/dev/null || true
+    chmod +x "$_dest_cli"
+    _cli_kb="$(du -sk "$_dest_cli" | awk '{print $1}')"
+    _cli_mib="$(awk "BEGIN {printf \"%.2f\", $_cli_kb / 1024}")"
+    echo "==> [CLI] 已内置单包伴生 CLI：Contents/MacOS/trove (${_cli_mib} MiB / ${_cli_kb} KiB)"
+  elif [ "$SKIP_RUST" -eq 1 ] && [ "${TROVE_REQUIRE_BUNDLED_CLI:-0}" != "1" ]; then
+    echo "==> [CLI][WARN] --skip-rust 且未发现 ${CLI_REL_BIN}，跳过内置 trove CLI（完整构建将自动编译并打包）" >&2
+  else
+    _cargo_hint="cargo build --release -p trove-migrate --bin trove"
+    if [ -n "$RUST_TRIPLE" ]; then
+      _cargo_hint="cargo build --release --target ${RUST_TRIPLE} -p trove-migrate --bin trove"
+    fi
+    echo "Error: 未找到发布版 trove CLI 二进制：${CLI_REL_BIN}（请运行 ${_cargo_hint}）" >&2
+    return 1
+  fi
+}
+
 check_app_size_guard() {
   _kb="$(du -sk "$1" | awk '{print $1}')"
   _mib="$(awk "BEGIN {printf \"%.2f\", $_kb / 1024}")"
+  _breakdown=""
+  if [ -f "$1/Contents/MacOS/TroveNative" ]; then
+    _main_mib="$(awk "BEGIN {printf \"%.2f\", $(du -sk "$1/Contents/MacOS/TroveNative" | awk '{print $1}') / 1024}")"
+    if [ -f "$1/Contents/MacOS/trove" ]; then
+      _cli_mib="$(awk "BEGIN {printf \"%.2f\", $(du -sk "$1/Contents/MacOS/trove" | awk '{print $1}') / 1024}")"
+      _breakdown="；含主进程 TroveNative ${_main_mib} MiB + 同级伴生 CLI trove ${_cli_mib} MiB"
+    else
+      _breakdown="；含主进程 TroveNative ${_main_mib} MiB"
+    fi
+  fi
   if [ "$MAX_SIZE_KB" -gt 0 ] && [ "$_kb" -gt "$MAX_SIZE_KB" ]; then
     _max_mib="$(awk "BEGIN {printf \"%.2f\", $MAX_SIZE_KB / 1024}")"
-    echo "ERROR: $1 体积 ${_mib} MiB (${_kb} KiB) 超过显式上限 ${_max_mib} MiB (${MAX_SIZE_KB} KiB)！" >&2
+    echo "ERROR: $1 体积 ${_mib} MiB (${_kb} KiB${_breakdown}) 超过显式上限 ${_max_mib} MiB (${MAX_SIZE_KB} KiB)！" >&2
     return 1
   elif [ "$_kb" -gt "$WARN_SIZE_KB" ]; then
-    echo "WARN: $1 体积 ${_mib} MiB (${_kb} KiB) 超过软预算预警线 25.0 MiB（仅提示，不阻断构建）" >&2
+    echo "WARN: $1 体积 ${_mib} MiB (${_kb} KiB${_breakdown}) 超过软预算预警线 25.0 MiB（仅提示，不阻断构建）" >&2
   else
-    echo "==> [Size] $1 体积 ${_mib} MiB（软预算预警线 <= 25.0 MiB，无硬阻断）"
+    echo "==> [Size] $1 体积 ${_mib} MiB（软预算预警线 <= 25.0 MiB，无硬阻断${_breakdown}）"
   fi
 }
 
@@ -464,11 +590,35 @@ PY
 }
 
 if [ "$REPACK_ICONS" -eq 0 ]; then
-  if [ "$SKIP_RUST" -eq 1 ] && [ -f "$ROOT/trove-rs/target/release/libtrove_ffi.a" ]; then
-    echo "==> [Rust] --skip-rust 复用已有 libtrove_ffi.a"
+  if [ "$SKIP_RUST" -eq 1 ] && [ -f "$FFI_LIB_PATH" ]; then
+    echo "==> [Rust] --skip-rust 复用已有 libtrove_ffi.a (${FFI_LIB_PATH})"
   else
-    echo "==> [Rust] 编译 C-ABI 静态库 (trove-ffi --release) 并按需同步头文件"
-    (cd "$ROOT/trove-rs" && cargo build --release -p trove-ffi)
+    _rust_flags="${RUSTFLAGS:-}"
+    if [ "$ARCH" = "x86_64" ]; then
+      case " $_rust_flags " in
+        *"target-feature=+sse4.2,+popcnt"*) ;;
+        *) _rust_flags="${_rust_flags:+${_rust_flags} }-C target-feature=+sse4.2,+popcnt" ;;
+      esac
+    fi
+    echo "==> [Rust] 编译 C-ABI 静态库 (trove-ffi --release, arch=${ARCH}, minOS=${MIN_OS}) 并按需同步头文件"
+    if [ -n "$RUST_TRIPLE" ]; then
+      (cd "$ROOT/trove-rs" && MACOSX_DEPLOYMENT_TARGET="$MIN_OS" LIBSQLITE3_SYS_USE_PKG_CONFIG=0 RUSTFLAGS="$_rust_flags" cargo build --release --target "$RUST_TRIPLE" -p trove-ffi)
+    else
+      (cd "$ROOT/trove-rs" && MACOSX_DEPLOYMENT_TARGET="$MIN_OS" LIBSQLITE3_SYS_USE_PKG_CONFIG=0 RUSTFLAGS="$_rust_flags" cargo build --release -p trove-ffi)
+    fi
+    if [ "$BUILD_APP" -eq 1 ]; then
+      echo "==> [Rust] 编译单包伴生 CLI (trove-migrate --bin trove --release, arch=${ARCH}, minOS=${MIN_OS})"
+      if [ -n "$RUST_TRIPLE" ]; then
+        (cd "$ROOT/trove-rs" && MACOSX_DEPLOYMENT_TARGET="$MIN_OS" LIBSQLITE3_SYS_USE_PKG_CONFIG=0 RUSTFLAGS="$_rust_flags" cargo build --release --target "$RUST_TRIPLE" -p trove-migrate --bin trove)
+      else
+        (cd "$ROOT/trove-rs" && MACOSX_DEPLOYMENT_TARGET="$MIN_OS" LIBSQLITE3_SYS_USE_PKG_CONFIG=0 RUSTFLAGS="$_rust_flags" cargo build --release -p trove-migrate --bin trove)
+      fi
+    fi
+  fi
+  if [ "$BUILD_APP" -eq 1 ] && [ -f "$CLI_REL_BIN" ]; then
+    check_rust_symbol_floor "$FFI_LIB_PATH" "$CLI_REL_BIN"
+  else
+    check_rust_symbol_floor "$FFI_LIB_PATH"
   fi
   sync_if_changed "$ROOT/trove-rs/crates/trove-ffi/include/trove_ffi.h" "$ROOT/native/TroveMac/Sources/CTroveFFI/include/trove_ffi.h"
   sync_if_changed "$ROOT/trove-rs/crates/trove-ffi/include/module.modulemap" "$ROOT/native/TroveMac/Sources/CTroveFFI/include/module.modulemap"
@@ -481,11 +631,27 @@ if [ "$BUILD_APP" -eq 1 ]; then
     rm -f "$APP/Contents/Resources/icon.icns" "$APP/Contents/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon-Dark.icns" "$APP/Contents/Resources/Assets.car"
     mkdir -p "$APP/Contents/Resources"
   else
-    echo "==> [App 1/3] 编译纯生产 Swift + Metal 可执行文件 (TroveNative --release)"
+    echo "==> [App 1/3] 编译纯生产 Swift + Metal 可执行文件 (TroveNative --release, target=${ARCH}-apple-macos${MIN_OS}, sdk=${SDK_VER})"
+    rm -rf "${BIN_PATH}.dSYM"
     compile_swift_target "$BIN_PATH" "" "$SRC_PROD"
-    echo "==> [App 2/3] 组装 $APP"
+    echo "==> [App 2/3] 归档 .dSYM 符号表并组装 $APP"
+    DSYM_OUT="$OUT/TroveNative.app.dSYM"
+    rm -rf "$DSYM_OUT"
+    mkdir -p "$OUT"
+    if [ -d "${BIN_PATH}.dSYM" ]; then
+      cp -R "${BIN_PATH}.dSYM" "$DSYM_OUT"
+      echo "==> [dSYM] 已归档符号表至 $DSYM_OUT ($(du -sh "$DSYM_OUT" | awk '{print $1}')，不计入 .app 包体)"
+    elif command -v dsymutil >/dev/null 2>&1; then
+      if dsymutil "$BIN_PATH" -o "$DSYM_OUT" >/dev/null 2>&1 && [ -d "$DSYM_OUT" ]; then
+        echo "==> [dSYM] 已通过 dsymutil 归档符号表至 $DSYM_OUT ($(du -sh "$DSYM_OUT" | awk '{print $1}')，不计入 .app 包体)"
+      else
+        rm -rf "$DSYM_OUT"
+        echo "==> [dSYM][WARN] dsymutil 未产出符号表，已跳过" >&2
+      fi
+    fi
     rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
     cp "$BIN_PATH" "$APP/Contents/MacOS/TroveNative"
+    strip -S "$APP/Contents/MacOS/TroveNative" 2>/dev/null || true
     strip -N "$APP/Contents/MacOS/TroveNative" 2>/dev/null || strip -x "$APP/Contents/MacOS/TroveNative"
     chmod +x "$APP/Contents/MacOS/TroveNative"
   fi
@@ -518,7 +684,7 @@ if [ "$BUILD_APP" -eq 1 ]; then
   "info": { "author": "xcode", "version": 1 }
 }
 JSON
-    if xcrun actool "$_xcassets" --compile "$APP/Contents/Resources" --platform macosx --minimum-deployment-target 15.0 \
+    if xcrun actool "$_xcassets" --compile "$APP/Contents/Resources" --platform macosx --minimum-deployment-target "${MIN_OS}" \
       --app-icon AppIcon --output-partial-info-plist "$OUT/native_assetcatalog_info.plist" >/dev/null 2>&1; then
       HAS_ASSETS_CAR=1
     fi
@@ -526,11 +692,12 @@ JSON
   fi
 
   if [ "$REPACK_ICONS" -eq 0 ]; then build_optional_metallib "$APP/Contents/Resources"; fi
+  package_bundled_cli "$APP"
   package_optional_localizations "$APP/Contents/Resources"
   package_bundled_extension "$APP/Contents/Resources"
 
   PLIST="$APP/Contents/Info.plist"
-  VERSION="0.9.0"
+  VERSION="0.9.5"
   CARGO_VER="$(read_cargo_workspace_version "$ROOT/trove-rs/Cargo.toml" || true)"
   if [ -n "$CARGO_VER" ]; then
     VERSION="$CARGO_VER"
@@ -568,8 +735,9 @@ JSON
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${BUILD_VERSION}</string>
   <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Trove. All rights reserved.</string>
-  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSMinimumSystemVersion</key><string>${MIN_OS}</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.graphics-design</string>
   <key>NSDesktopFolderUsageDescription</key><string>Trove needs access to your Desktop folder when you open, import, or manage asset libraries stored there or synced via iCloud Drive.</string>
   <key>NSDocumentsFolderUsageDescription</key><string>Trove needs access to your Documents folder when you open, import, or manage asset libraries stored there or synced via iCloud Drive.</string>
@@ -629,6 +797,83 @@ JSON
       <array><string>com.trove.eagle-pack</string></array>
       <key>CFBundleTypeExtensions</key>
       <array><string>eaglepack</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Image Asset</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.image</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Video Asset</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.movie</string>
+        <string>public.video</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Audio Asset</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.audio</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>PDF Document</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>com.adobe.pdf</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Font Asset</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.font</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>3D Model Asset</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.3d-content</string>
+        <string>com.pixar.universal-scene-description</string>
+        <string>com.pixar.universal-scene-description-mobile</string>
+        <string>org.khronos.gltf</string>
+        <string>org.khronos.glb</string>
+        <string>public.geometry-definition-format</string>
+        <string>public.standard-tesselated-geometry-format</string>
+      </array>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>glb</string>
+        <string>gltf</string>
+        <string>usdz</string>
+        <string>usd</string>
+        <string>usdc</string>
+        <string>usda</string>
+        <string>obj</string>
+        <string>fbx</string>
+        <string>stl</string>
+        <string>dae</string>
+        <string>ply</string>
+        <string>blend</string>
+        <string>3mf</string>
+      </array>
     </dict>
   </array>
   <key>UTExportedTypeDeclarations</key>
@@ -711,6 +956,78 @@ JSON
       </dict>
     </dict>
   </array>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict>
+        <key>default</key><string>Collect to Trove</string>
+      </dict>
+      <key>NSMessage</key><string>collectToTrove</string>
+      <key>NSPortName</key><string>Trove</string>
+      <key>NSSendTypes</key>
+      <array>
+        <string>public.file-url</string>
+        <string>public.url</string>
+        <string>public.utf8-plain-text</string>
+        <string>public.image</string>
+        <string>public.png</string>
+        <string>public.tiff</string>
+        <string>com.adobe.pdf</string>
+        <string>public.svg-image</string>
+      </array>
+      <key>NSSendFileTypes</key>
+      <array>
+        <string>public.item</string>
+      </array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict>
+        <key>default</key><string>Collect Files to Trove</string>
+      </dict>
+      <key>NSMessage</key><string>collectFilesToTrove</string>
+      <key>NSPortName</key><string>Trove</string>
+      <key>NSSendTypes</key>
+      <array>
+        <string>public.file-url</string>
+      </array>
+      <key>NSSendFileTypes</key>
+      <array>
+        <string>public.item</string>
+      </array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict>
+        <key>default</key><string>Collect URL to Trove</string>
+      </dict>
+      <key>NSMessage</key><string>collectURLToTrove</string>
+      <key>NSPortName</key><string>Trove</string>
+      <key>NSSendTypes</key>
+      <array>
+        <string>public.url</string>
+        <string>public.utf8-plain-text</string>
+      </array>
+      <key>NSRequiredContext</key>
+      <dict>
+        <key>NSTextContent</key><string>URL</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict>
+        <key>default</key><string>Clip Text / Prompt to Trove</string>
+      </dict>
+      <key>NSMessage</key><string>clipTextToTrove</string>
+      <key>NSPortName</key><string>Trove</string>
+      <key>NSSendTypes</key>
+      <array>
+        <string>public.utf8-plain-text</string>
+        <string>public.plain-text</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF
@@ -751,36 +1068,56 @@ PY
   fi
   plutil -lint "$PLIST"
 
+  BASE_ENTITLEMENTS="$ROOT/tools/entitlements.plist"
   if [ "$SKIP_SIGN" -eq 1 ]; then
     echo "==> [App 3/3] 跳过签名（--skip-sign，交由 release_mac_dmg.sh 统一签名）"
   elif [ -n "${TROVE_CODESIGN_IDENTITY:-}" ] && [ -n "${TROVE_PROVISIONING_PROFILE:-}" ]; then
+    [ -f "$BASE_ENTITLEMENTS" ] || { echo "Error: 缺少 Hardened Runtime entitlements 文件：$BASE_ENTITLEMENTS" >&2; exit 1; }
+    plutil -lint "$BASE_ENTITLEMENTS" >/dev/null
     _ent_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/trove-icloud-entitlements.XXXXXX")"
     _rendered_entitlements="$_ent_tmp_dir/entitlements.icloud.plist"
     trap 'rm -rf "${_ent_tmp_dir:-}"' EXIT INT TERM
     render_icloud_entitlements "$TROVE_PROVISIONING_PROFILE" "$_rendered_entitlements"
     apply_icloud_profile_to_app "$APP" "$TROVE_PROVISIONING_PROFILE"
-    echo "==> [App 3/3] Developer ID + Tier 2 iCloud 签名与严格校验"
+    echo "==> [App 3/3] Developer ID + Tier 2 iCloud 由内向外签名与严格校验"
     xattr -cr "$APP" 2>/dev/null || true
-    codesign --force --deep --options runtime --timestamp --entitlements "$_rendered_entitlements" --sign "$TROVE_CODESIGN_IDENTITY" "$APP"
+    if [ -x "$APP/Contents/MacOS/trove" ]; then
+      codesign --force --options runtime --timestamp --entitlements "$BASE_ENTITLEMENTS" --sign "$TROVE_CODESIGN_IDENTITY" "$APP/Contents/MacOS/trove"
+    fi
+    codesign --force --options runtime --timestamp --entitlements "$_rendered_entitlements" --sign "$TROVE_CODESIGN_IDENTITY" "$APP"
     rm -rf "$_ent_tmp_dir"
     _ent_tmp_dir=""
     codesign --verify --deep --strict "$APP"
+    if [ -x "$APP/Contents/MacOS/trove" ]; then
+      codesign --verify --strict "$APP/Contents/MacOS/trove"
+    fi
   elif [ -n "${TROVE_CODESIGN_IDENTITY:-}" ]; then
-    BASE_ENTITLEMENTS="$ROOT/tools/entitlements.plist"
     [ -f "$BASE_ENTITLEMENTS" ] || { echo "Error: 缺少 Hardened Runtime entitlements 文件：$BASE_ENTITLEMENTS" >&2; exit 1; }
     plutil -lint "$BASE_ENTITLEMENTS" >/dev/null
-    echo "==> [App 3/3] Developer ID (Tier 1 Hardened Runtime) 签名与严格校验"
+    echo "==> [App 3/3] Developer ID (Tier 1 Hardened Runtime) 由内向外签名与严格校验"
     xattr -cr "$APP" 2>/dev/null || true
-    codesign --force --deep --options runtime --timestamp --entitlements "$BASE_ENTITLEMENTS" --sign "$TROVE_CODESIGN_IDENTITY" "$APP"
+    if [ -x "$APP/Contents/MacOS/trove" ]; then
+      codesign --force --options runtime --timestamp --entitlements "$BASE_ENTITLEMENTS" --sign "$TROVE_CODESIGN_IDENTITY" "$APP/Contents/MacOS/trove"
+    fi
+    codesign --force --options runtime --timestamp --entitlements "$BASE_ENTITLEMENTS" --sign "$TROVE_CODESIGN_IDENTITY" "$APP"
     codesign --verify --deep --strict "$APP"
+    if [ -x "$APP/Contents/MacOS/trove" ]; then
+      codesign --verify --strict "$APP/Contents/MacOS/trove"
+    fi
   elif [ -n "${TROVE_PROVISIONING_PROFILE:-}" ]; then
     echo "Error: 指定了 TROVE_PROVISIONING_PROFILE 但未提供 TROVE_CODESIGN_IDENTITY，拒绝回退到 Ad-hoc 签名" >&2
     exit 1
   else
-    echo "==> [App 3/3] Ad-hoc 重签名与严格校验"
+    echo "==> [App 3/3] Ad-hoc 由内向外重签名与严格校验"
     xattr -cr "$APP" 2>/dev/null || true
-    codesign --force --deep --sign - "$APP"
+    if [ -x "$APP/Contents/MacOS/trove" ]; then
+      codesign --force --sign - "$APP/Contents/MacOS/trove"
+    fi
+    codesign --force --sign - "$APP"
     codesign --verify --deep --strict "$APP"
+    if [ -x "$APP/Contents/MacOS/trove" ]; then
+      codesign --verify --strict "$APP/Contents/MacOS/trove"
+    fi
   fi
 
   check_app_size_guard "$APP"
@@ -790,9 +1127,9 @@ fi
 
 if [ "$BUILD_VERIFY" -eq 1 ]; then
   if [ "$FAST_VERIFY" -eq 1 ]; then
-    echo "==> [Verify] 快速编译验证可执行文件 (TroveVerify -DTROVE_VERIFY -Onone)"
+    echo "==> [Verify] 快速编译验证可执行文件 (TroveVerify -DTROVE_VERIFY -Onone, target=${ARCH}-apple-macos${MIN_OS}, sdk=${SDK_VER})"
   else
-    echo "==> [Verify] 编译验证/压测可执行文件 (TroveVerify -DTROVE_VERIFY -O)"
+    echo "==> [Verify] 编译验证/压测可执行文件 (TroveVerify -DTROVE_VERIFY -O, target=${ARCH}-apple-macos${MIN_OS}, sdk=${SDK_VER})"
   fi
   compile_swift_target "$VERIFY_BIN" "-DTROVE_VERIFY" "$SRC_PROD" "$SRC_VERIFY"
   chmod +x "$VERIFY_BIN"

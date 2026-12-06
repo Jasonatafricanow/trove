@@ -2242,3 +2242,362 @@ use trove_types::taxonomy::{trait_bits, AssetDomain, AssetSubtype, CardGrammar};
         assert_eq!(super::audio::ucs_v82_category_label("🔥"), None);
         assert!(super::audio::ucs_v82_category_label("DOORWood").is_some());
     }
+
+    // --- Helper builders for synthetic C2PA JUMBF / CBOR / COSE_Sign1 / DER X.509 ---
+
+    fn cbor_enc_hdr(major: u8, n: u64, out: &mut Vec<u8>) {
+        let m = major << 5;
+        if n <= 23 {
+            out.push(m | (n as u8));
+        } else if n <= 0xFF {
+            out.push(m | 24);
+            out.push(n as u8);
+        } else if n <= 0xFFFF {
+            out.push(m | 25);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        } else {
+            out.push(m | 26);
+            out.extend_from_slice(&(n as u32).to_be_bytes());
+        }
+    }
+
+    fn cbor_enc_text(s: &str, out: &mut Vec<u8>) {
+        cbor_enc_hdr(3, s.len() as u64, out);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn cbor_enc_bytes(b: &[u8], out: &mut Vec<u8>) {
+        cbor_enc_hdr(2, b.len() as u64, out);
+        out.extend_from_slice(b);
+    }
+
+    fn cbor_enc_neg(v: i64, out: &mut Vec<u8>) {
+        assert!(v < 0);
+        cbor_enc_hdr(1, (-1 - v) as u64, out);
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn der_name(org: &str, cn: &str) -> Vec<u8> {
+        let mut rdns = Vec::new();
+        // O (2.5.4.10)
+        let mut atv_o = der_tlv(0x06, &[0x55, 0x04, 0x0A]);
+        atv_o.extend_from_slice(&der_tlv(0x0C, org.as_bytes()));
+        rdns.extend_from_slice(&der_tlv(0x31, &der_tlv(0x30, &atv_o)));
+        // CN (2.5.4.3)
+        let mut atv_cn = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+        atv_cn.extend_from_slice(&der_tlv(0x0C, cn.as_bytes()));
+        rdns.extend_from_slice(&der_tlv(0x31, &der_tlv(0x30, &atv_cn)));
+        der_tlv(0x30, &rdns)
+    }
+
+    fn make_synthetic_x509(
+        issuer_o: &str,
+        issuer_cn: &str,
+        subj_o: &str,
+        subj_cn: &str,
+        not_before_utc: &[u8],
+        not_after_utc: &[u8],
+    ) -> Vec<u8> {
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x02, &[2]))); // v3
+        tbs_body.extend_from_slice(&der_tlv(0x02, &[0x01, 0x02, 0x03])); // serial
+        tbs_body.extend_from_slice(&der_tlv(0x30, &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]))); // sigAlg
+        tbs_body.extend_from_slice(&der_name(issuer_o, issuer_cn));
+        let mut val_body = der_tlv(0x17, not_before_utc);
+        val_body.extend_from_slice(&der_tlv(0x17, not_after_utc));
+        tbs_body.extend_from_slice(&der_tlv(0x30, &val_body));
+        tbs_body.extend_from_slice(&der_name(subj_o, subj_cn));
+        tbs_body.extend_from_slice(&der_tlv(0x30, &der_tlv(0x03, &[0x00, 0x04, 0xAA, 0xBB]))); // SPKI
+        let tbs = der_tlv(0x30, &tbs_body);
+
+        let mut cert_body = tbs;
+        cert_body.extend_from_slice(&der_tlv(0x30, &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])));
+        cert_body.extend_from_slice(&der_tlv(0x03, &[0x00, 0xDE, 0xAD, 0xBE, 0xEF]));
+        der_tlv(0x30, &cert_body)
+    }
+
+    fn make_jumbf_box(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let total = (8 + body.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(typ);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn make_jumd_box(uuid: [u8; 16], label: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&uuid);
+        body.push(0x03); // Requestable + Label present
+        body.extend_from_slice(label.as_bytes());
+        body.push(0);
+        make_jumbf_box(b"jumd", &body)
+    }
+
+    fn build_synthetic_c2pa_jumbf(
+        claim_gen_name: &str,
+        claim_gen_ver: &str,
+        action_name: &str,
+        source_uri: &str,
+        certs: &[Vec<u8>],
+        signed_gen_time: Option<&[u8]>,
+    ) -> Vec<u8> {
+        const UUID_MANIFEST: [u8; 16] = [
+            0x63, 0x32, 0x6d, 0x61, 0x00, 0x11, 0x00, 0x10, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+        ];
+        const UUID_CLAIM: [u8; 16] = [
+            0x63, 0x32, 0x63, 0x6c, 0x00, 0x11, 0x00, 0x10, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+        ];
+        const UUID_SIG: [u8; 16] = [
+            0x63, 0x32, 0x63, 0x73, 0x00, 0x11, 0x00, 0x10, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+        ];
+        const UUID_CBOR: [u8; 16] = [
+            0x63, 0x62, 0x6f, 0x72, 0x00, 0x11, 0x00, 0x10, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+        ];
+
+        // 1. c2pa.actions CBOR
+        let mut act_cbor = Vec::new();
+        cbor_enc_hdr(5, 1, &mut act_cbor);
+        cbor_enc_text("actions", &mut act_cbor);
+        cbor_enc_hdr(4, 1, &mut act_cbor);
+        cbor_enc_hdr(5, 2, &mut act_cbor);
+        cbor_enc_text("action", &mut act_cbor);
+        cbor_enc_text(action_name, &mut act_cbor);
+        cbor_enc_text("digitalSourceType", &mut act_cbor);
+        cbor_enc_text(source_uri, &mut act_cbor);
+
+        let mut act_super = make_jumd_box(UUID_CBOR, "c2pa.actions");
+        act_super.extend_from_slice(&make_jumbf_box(b"cbor", &act_cbor));
+        let act_box = make_jumbf_box(b"jumb", &act_super);
+
+        // 2. c2pa.claim CBOR
+        let mut claim_cbor = Vec::new();
+        cbor_enc_hdr(5, 1, &mut claim_cbor);
+        cbor_enc_text("claim_generator_info", &mut claim_cbor);
+        cbor_enc_hdr(4, 1, &mut claim_cbor);
+        cbor_enc_hdr(5, 2, &mut claim_cbor);
+        cbor_enc_text("name", &mut claim_cbor);
+        cbor_enc_text(claim_gen_name, &mut claim_cbor);
+        cbor_enc_text("version", &mut claim_cbor);
+        cbor_enc_text(claim_gen_ver, &mut claim_cbor);
+
+        let mut claim_super = make_jumd_box(UUID_CLAIM, "c2pa.claim");
+        claim_super.extend_from_slice(&make_jumbf_box(b"cbor", &claim_cbor));
+        let claim_box = make_jumbf_box(b"jumb", &claim_super);
+
+        // 3. c2pa.signature COSE_Sign1 (Tag 18)
+        let mut prot = Vec::new();
+        cbor_enc_hdr(5, 2, &mut prot);
+        cbor_enc_hdr(0, 1, &mut prot); // alg
+        cbor_enc_neg(-7, &mut prot); // ES256
+        cbor_enc_hdr(0, 33, &mut prot); // x5chain
+        cbor_enc_hdr(4, certs.len() as u64, &mut prot);
+        for c in certs {
+            cbor_enc_bytes(c, &mut prot);
+        }
+
+        let mut unprot = Vec::new();
+        if let Some(gt) = signed_gen_time {
+            cbor_enc_hdr(5, 1, &mut unprot);
+            cbor_enc_text("sigTst", &mut unprot);
+            cbor_enc_hdr(5, 1, &mut unprot);
+            cbor_enc_text("tstTokens", &mut unprot);
+            cbor_enc_hdr(4, 1, &mut unprot);
+            cbor_enc_hdr(5, 1, &mut unprot);
+            cbor_enc_text("val", &mut unprot);
+            let tst_der = der_tlv(0x30, &der_tlv(0x18, gt));
+            cbor_enc_bytes(&tst_der, &mut unprot);
+        } else {
+            cbor_enc_hdr(5, 0, &mut unprot);
+        }
+
+        let mut cose = Vec::new();
+        cbor_enc_hdr(6, 18, &mut cose); // Tag 18 COSE_Sign1
+        cbor_enc_hdr(4, 4, &mut cose);
+        cbor_enc_bytes(&prot, &mut cose);
+        cose.extend_from_slice(&unprot);
+        cose.push(0xF6); // null payload
+        cbor_enc_bytes(&[0x42u8; 64], &mut cose);
+
+        let mut sig_super = make_jumd_box(UUID_SIG, "c2pa.signature");
+        sig_super.extend_from_slice(&make_jumbf_box(b"cbor", &cose));
+        let sig_box = make_jumbf_box(b"jumb", &sig_super);
+
+        // Wrap inside manifest (`c2ma`) inside manifest store (`c2pa`)
+        let mut manifest_body = make_jumd_box(UUID_MANIFEST, "urn:uuid:test-manifest-1");
+        manifest_body.extend_from_slice(&act_box);
+        manifest_body.extend_from_slice(&claim_box);
+        manifest_body.extend_from_slice(&sig_box);
+        let manifest_box = make_jumbf_box(b"jumb", &manifest_body);
+
+        let mut store_body = make_jumd_box([0x63, 0x32, 0x70, 0x61, 0, 0x11, 0, 0x10, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71], "c2pa");
+        store_body.extend_from_slice(&manifest_box);
+        make_jumbf_box(b"jumb", &store_body)
+    }
+
+    #[test]
+    fn wave2_c2pa_jumbf_cbor_x509_jpeg_png_webp_mp4_and_fuzz_safety() {
+        let root_ca = make_synthetic_x509(
+            "Leica Root CA",
+            "Leica Root",
+            "Leica Root CA",
+            "Leica Root",
+            b"240101000000Z",
+            b"350101000000Z",
+        );
+        let leaf = make_synthetic_x509(
+            "Leica Root CA",
+            "Leica Root",
+            "Leica Camera AG",
+            "M11-P Signer",
+            b"250101000000Z",
+            b"300101000000Z",
+        );
+        let jumbf_cam = build_synthetic_c2pa_jumbf(
+            "Leica M11-P",
+            "2.1",
+            "c2pa.created",
+            "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
+            &[leaf.clone(), root_ca.clone()],
+            Some(b"20260501102030Z"),
+        );
+
+        // 1. JPEG split across 2 APP11 JPEG XT packets (En=1, Z=1 and Z=2)
+        let split_at = (jumbf_cam.len() / 2).max(16);
+        let mut pkt1 = Vec::new();
+        pkt1.extend_from_slice(b"JP");
+        pkt1.extend_from_slice(&1u16.to_be_bytes());
+        pkt1.extend_from_slice(&1u32.to_be_bytes());
+        pkt1.extend_from_slice(&jumbf_cam[..split_at]);
+
+        let mut pkt2 = Vec::new();
+        pkt2.extend_from_slice(b"JP");
+        pkt2.extend_from_slice(&1u16.to_be_bytes());
+        pkt2.extend_from_slice(&2u32.to_be_bytes());
+        pkt2.extend_from_slice(&jumbf_cam[..8]); // repeated LBox/TBox per ISO 19566-5 Annex B
+        pkt2.extend_from_slice(&jumbf_cam[split_at..]);
+
+        let mut jpg = vec![0xFF, 0xD8];
+        for pkt in [&pkt1, &pkt2] {
+            jpg.extend_from_slice(&[0xFF, 0xEB]);
+            jpg.extend_from_slice(&((pkt.len() + 2) as u16).to_be_bytes());
+            jpg.extend_from_slice(pkt);
+        }
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let p_jpg = probe_bytes_v3_with_name(&jpg, "jpg", Some("leica.jpg"));
+        assert!(p_jpg.base.has_c2pa);
+        assert_ne!(p_jpg.traits & trait_bits::HAS_C2PA, 0);
+        let c2pa = p_jpg.base.c2pa.as_ref().expect("parsed C2PA metadata");
+        assert_eq!(c2pa.issuer.as_deref(), Some("Leica Camera AG"));
+        assert_eq!(c2pa.digital_source_type, "camera");
+        assert_eq!(c2pa.claim_generator.as_deref(), Some("Leica M11-P 2.1"));
+        assert_eq!(c2pa.actions, vec!["c2pa.created"]);
+        assert_eq!(c2pa.signed_at.as_deref(), Some("2026-05-01T10:20:30Z"));
+        assert!(c2pa.verified_chain);
+        // Verify written into asset_domain_meta.meta_json["c2pa"]
+        let dm_json: serde_json::Value = serde_json::from_str(
+            p_jpg.domain_meta.as_ref().unwrap().meta_json.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dm_json["c2pa"]["hasC2pa"], serde_json::json!(true));
+        assert_eq!(dm_json["c2pa"]["digitalSourceType"], serde_json::json!("camera"));
+        assert_eq!(dm_json["c2pa"]["issuer"], serde_json::json!("Leica Camera AG"));
+        assert_eq!(dm_json["c2pa"]["verifiedChain"], serde_json::json!(true));
+
+        // 2. PNG `caBX` with trainedAlgorithmicMedia + single unchained cert => ai_generated, verifiedChain=false
+        let ai_leaf = make_synthetic_x509(
+            "OpenAI Root",
+            "OpenAI CA",
+            "OpenAI",
+            "ChatGPT Image Signer",
+            b"250101000000Z",
+            b"300101000000Z",
+        );
+        let jumbf_ai = build_synthetic_c2pa_jumbf(
+            "OpenAI DALL-E",
+            "3",
+            "c2pa.created",
+            "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+            &[ai_leaf],
+            Some(b"20260602080000Z"),
+        );
+        let png = build_synthetic_png(&[(b"caBX", &jumbf_ai)]);
+        let p_png = probe_bytes_v3(&png, "png");
+        let c_ai = p_png.base.c2pa.as_ref().unwrap();
+        assert_eq!(c_ai.digital_source_type, "ai_generated");
+        assert_eq!(c_ai.issuer.as_deref(), Some("OpenAI"));
+        assert!(!c_ai.verified_chain, "single unchained cert must not claim verifiedChain=true");
+        assert_eq!(
+            p_png.base.ai.as_ref().and_then(|a| a.generator.as_deref()),
+            Some("OpenAI DALL-E 3")
+        );
+
+        // 3. WebP `C2PA` chunk with `c2pa.edited` action => digitalSourceType="edited"
+        let jumbf_edit = build_synthetic_c2pa_jumbf(
+            "Adobe Photoshop",
+            "26.0",
+            "c2pa.edited",
+            "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
+            &[leaf, root_ca],
+            None,
+        );
+        let mut webp = Vec::new();
+        let riff_payload_len = 4 + 8 + jumbf_edit.len() + (jumbf_edit.len() & 1);
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&(riff_payload_len as u32).to_be_bytes()); // note: WebP uses LE!
+        // Fix LE length
+        let le_len = (riff_payload_len as u32).to_le_bytes();
+        webp[4..8].copy_from_slice(&le_len);
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"C2PA");
+        webp.extend_from_slice(&(jumbf_edit.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&jumbf_edit);
+        if (jumbf_edit.len() & 1) == 1 {
+            webp.push(0);
+        }
+        let p_webp = probe_bytes_v3(&webp, "webp");
+        let c_ed = p_webp.base.c2pa.as_ref().unwrap();
+        assert_eq!(c_ed.digital_source_type, "edited");
+        assert_eq!(c_ed.claim_generator.as_deref(), Some("Adobe Photoshop 26.0"));
+        assert!(c_ed.verified_chain);
+
+        // 4. MP4 top-level `uuid(C2PA_JUMBF_UUID)` box
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&make_jumbf_box(b"ftyp", b"isom\0\0\x02\0isommp41"));
+        let mut uuid_body = Vec::new();
+        uuid_body.extend_from_slice(&super::isobmff::C2PA_JUMBF_UUID);
+        uuid_body.extend_from_slice(&[0, 0, 0, 0]); // FullBox version/flags
+        uuid_body.extend_from_slice(&jumbf_cam);
+        mp4.extend_from_slice(&make_jumbf_box(b"uuid", &uuid_body));
+        let p_mp4 = probe_bytes_v3(&mp4, "mp4");
+        let c_mp4 = p_mp4.base.c2pa.as_ref().unwrap();
+        assert_eq!(c_mp4.issuer.as_deref(), Some("Leica Camera AG"));
+        assert_eq!(c_mp4.digital_source_type, "camera");
+        assert!(c_mp4.verified_chain);
+
+        // 5. Malformed / overflow / deeply nested JUMBF & CBOR inputs must never panic
+        assert!(super::parse_c2pa_jumbf(&[]).is_none());
+        assert!(super::parse_c2pa_jumbf(&[0xFF, 0xFF, 0xFF, 0xFF, b'j', b'u', b'm', b'b']).is_some());
+        let mut deep_cbor = vec![0x9F; 128]; // 128 nested indefinite arrays
+        deep_cbor.extend_from_slice(&[0xFF; 128]);
+        let bad_box = make_jumbf_box(b"jumb", &make_jumbf_box(b"cbor", &deep_cbor));
+        let parsed_bad = super::parse_c2pa_jumbf(&bad_box).unwrap();
+        assert_eq!(parsed_bad.digital_source_type, "unknown");
+        assert!(!parsed_bad.verified_chain);
+    }

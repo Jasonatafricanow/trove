@@ -111,6 +111,55 @@ pub trait EvalItem {
     fn item_play_count(&self) -> u32 { 0 }
     /// Unix epoch milliseconds of last view, or `None` if never viewed (unwatched).
     fn item_last_viewed_at_ms(&self) -> Option<i64> { None }
+    // === v0.9.5 Comments / Quality / VLM / Lineage / Revisions / C2PA accessors ===
+    fn item_video_bookmark_text(&self) -> Option<&str> { None }
+    fn item_comments(&self) -> Option<&str> { None }
+    fn item_qual_aesthetic(&self) -> Option<f64> { None }
+    fn item_qual_sharp(&self) -> Option<f64> { None }
+    fn item_qual_blur(&self) -> Option<f64> { None }
+    fn item_qual_eyes_closed(&self) -> bool { false }
+    fn item_qual_is_utility(&self) -> bool { false }
+    fn item_vlm_caption(&self) -> Option<&str> { None }
+    fn item_vlm_style(&self) -> Option<&str> { None }
+    fn item_vlm_lighting(&self) -> Option<&str> { None }
+    fn item_vlm_mood(&self) -> Option<&str> { None }
+    /// 7-bit mask of `asset_links.link_kind` values attached to this asset (bits 0..=6).
+    fn item_link_kinds_mask(&self) -> u8 { 0 }
+    fn item_revision_count(&self) -> u16 { 0 }
+    /// Canonical C2PA source string (`"none"|"camera"|"ai_generated"|"edited"|"unknown"`).
+    fn item_c2pa_source(&self) -> &str {
+        if (self.item_traits() & trait_bits::HAS_C2PA) != 0 {
+            "unknown"
+        } else {
+            "none"
+        }
+    }
+}
+
+/// Map canonical `asset_links.link_kind` string into its 7-bit bitmask position (`0..=6`).
+pub fn link_kind_bit(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prompt_output" => Some(1 << 0),
+        "workflow_output" => Some(1 << 1),
+        "model_sample" => Some(1 << 2),
+        "book_excerpt" => Some(1 << 3),
+        "lut_reference" => Some(1 << 4),
+        "derived_from" => Some(1 << 5),
+        "related" => Some(1 << 6),
+        _ => None,
+    }
+}
+
+/// Normalize a `c2paSource` enum value (`none|camera|ai_generated|edited|unknown`).
+pub fn normalize_c2pa_source(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "false" | "0" => Some("none"),
+        "camera" | "digitalcapture" | "digital_capture" => Some("camera"),
+        "ai_generated" | "aigenerated" | "ai" => Some("ai_generated"),
+        "edited" | "composite" => Some("edited"),
+        "unknown" => Some("unknown"),
+        _ => None,
+    }
 }
 
 /// Pre-compiled aspect ratio target for zero-allocation 500k evaluation.
@@ -471,6 +520,10 @@ enum StrField {
     AigcArch,
     CodeLang,
     VideoCodec,
+    VlmCaption,
+    VlmStyle,
+    VlmLighting,
+    VlmMood,
 }
 
 enum StrOp {
@@ -543,6 +596,10 @@ enum NumField {
     AiSteps,
     AiCfg,
     MemberCount,
+    QualAesthetic,
+    QualSharp,
+    QualBlur,
+    RevisionCount,
 }
 
 #[derive(Clone, Copy)]
@@ -600,6 +657,7 @@ enum DateOp {
 enum MaskKind {
     Traits,
     PbrSlots,
+    LinkKinds,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -650,6 +708,8 @@ enum BoolField {
     IsMissing,
     AiPrivacyBlocked,
     FontActivated,
+    QualEyesClosed,
+    QualIsUtility,
 }
 
 #[derive(Clone, Copy)]
@@ -673,6 +733,7 @@ enum PredNode {
     Or(Box<[PredNode]>),
     Not(Box<PredNode>),
     Str { field: StrField, op: StrOp },
+    Comments { op: StrOp },
     FolderName { names: HashMap<String, String>, op: StrOp },
     AudioKeyCamelot { target: &'static str, neg: bool },
     VideoLogProfile { op: StrOp },
@@ -693,6 +754,7 @@ enum PredNode {
     ResolutionTier { want_rank: u8, neg: bool },
     FontStyle { target: String, neg: bool },
     FontCjk { mode: FontCjkMode, neg: bool },
+    C2paSource { target: &'static str, neg: bool },
     ColorGrayscale,
     ColorOklab { target_rgb: [u8; 3], target_ok: [f32; 3], dist_sq_lim: f32 },
 }
@@ -703,6 +765,39 @@ impl PredNode {
             Self::Num { field: NumField::PlayCount, .. } | Self::LastViewedDays { .. } => true,
             Self::And(xs) | Self::Or(xs) => xs.iter().any(Self::uses_watch_stats),
             Self::Not(inner) => inner.uses_watch_stats(),
+            _ => false,
+        }
+    }
+
+    fn uses_sparse_maps(&self) -> bool {
+        match self {
+            Self::Comments { .. }
+            | Self::LastViewedDays { .. }
+            | Self::C2paSource { .. }
+            | Self::Bitmask { kind: MaskKind::LinkKinds, .. }
+            | Self::BoolEq {
+                field: BoolField::QualEyesClosed | BoolField::QualIsUtility,
+                ..
+            }
+            | Self::Num {
+                field:
+                    NumField::PlayCount
+                    | NumField::QualAesthetic
+                    | NumField::QualSharp
+                    | NumField::QualBlur
+                    | NumField::RevisionCount,
+                ..
+            }
+            | Self::Str {
+                field:
+                    StrField::VlmCaption
+                    | StrField::VlmStyle
+                    | StrField::VlmLighting
+                    | StrField::VlmMood,
+                ..
+            } => true,
+            Self::And(xs) | Self::Or(xs) => xs.iter().any(Self::uses_sparse_maps),
+            Self::Not(inner) => inner.uses_sparse_maps(),
             _ => false,
         }
     }
@@ -740,8 +835,41 @@ impl PredNode {
                     StrField::AigcArch => m.item_aigc_arch().map_or(Cow::Borrowed(""), to_lower_cow),
                     StrField::CodeLang => m.item_code_lang().map_or(Cow::Borrowed(""), to_lower_cow),
                     StrField::VideoCodec => m.item_video_codec().map_or(Cow::Borrowed(""), to_lower_cow),
+                    StrField::VlmCaption => m.item_vlm_caption().map_or(Cow::Borrowed(""), to_lower_cow),
+                    StrField::VlmStyle => m.item_vlm_style().map_or(Cow::Borrowed(""), to_lower_cow),
+                    StrField::VlmLighting => m.item_vlm_lighting().map_or(Cow::Borrowed(""), to_lower_cow),
+                    StrField::VlmMood => m.item_vlm_mood().map_or(Cow::Borrowed(""), to_lower_cow),
                 };
                 op.matches(cow.as_ref())
+            }
+            Self::Comments { op } => {
+                let ann = m.item_annotation().trim();
+                let bm = m.item_video_bookmark_text().map(str::trim).unwrap_or("");
+                let extra = m.item_comments().map(str::trim).unwrap_or("");
+                let mut non_empty: [&str; 3] = [""; 3];
+                let mut n = 0usize;
+                for s in [ann, bm, extra] {
+                    if !s.is_empty() {
+                        non_empty[n] = s;
+                        n += 1;
+                    }
+                }
+                match n {
+                    0 => op.matches(""),
+                    1 => op.matches(to_lower_cow(non_empty[0]).as_ref()),
+                    _ => {
+                        let mut buf = String::with_capacity(
+                            non_empty[..n].iter().map(|s| s.len() + 1).sum(),
+                        );
+                        for (i, s) in non_empty[..n].iter().enumerate() {
+                            if i > 0 {
+                                buf.push(' ');
+                            }
+                            buf.push_str(s);
+                        }
+                        op.matches(to_lower_cow(&buf).as_ref())
+                    }
+                }
             }
             Self::FolderName { names, op } => {
                 let fids = m.item_folders();
@@ -793,6 +921,10 @@ impl PredNode {
                     NumField::AiSteps => m.item_ai_steps(),
                     NumField::AiCfg => m.item_ai_cfg(),
                     NumField::MemberCount => Some(m.item_member_count() as f64),
+                    NumField::QualAesthetic => m.item_qual_aesthetic(),
+                    NumField::QualSharp => m.item_qual_sharp(),
+                    NumField::QualBlur => m.item_qual_blur(),
+                    NumField::RevisionCount => Some(m.item_revision_count() as f64),
                 };
                 val.is_some_and(|x| op.matches(x, *t1, *t2, *eq_tol))
             }
@@ -829,6 +961,7 @@ impl PredNode {
                 let actual = match kind {
                     MaskKind::Traits => m.item_traits(),
                     MaskKind::PbrSlots => m.item_pbr_slots_mask() as u64,
+                    MaskKind::LinkKinds => m.item_link_kinds_mask() as u64,
                 };
                 match op {
                     SetOp::Empty => actual == 0,
@@ -912,6 +1045,8 @@ impl PredNode {
                     BoolField::IsMissing => m.item_is_missing(),
                     BoolField::AiPrivacyBlocked => m.item_ai_privacy_blocked(),
                     BoolField::FontActivated => m.item_font_activated(),
+                    BoolField::QualEyesClosed => m.item_qual_eyes_closed(),
+                    BoolField::QualIsUtility => m.item_qual_is_utility(),
                 };
                 (actual == *want) ^ *neg
             }
@@ -939,6 +1074,9 @@ impl PredNode {
                     }
                 };
                 hit ^ *neg
+            }
+            Self::C2paSource { target, neg } => {
+                (m.item_c2pa_source().eq_ignore_ascii_case(target)) ^ *neg
             }
             Self::ColorGrayscale => eval_color_grayscale(m),
             Self::ColorOklab { target_rgb, target_ok, dist_sq_lim } => {
@@ -1064,6 +1202,7 @@ fn eval_color_oklab<T: EvalItem + ?Sized>(
 pub struct CompiledConditions {
     root: PredNode,
     uses_watch: bool,
+    uses_sparse: bool,
 }
 
 impl CompiledConditions {
@@ -1083,6 +1222,13 @@ impl CompiledConditions {
     #[inline]
     pub fn uses_watch_stats(&self) -> bool {
         self.uses_watch
+    }
+
+    /// `true` iff any compiled rule reads any `Library` sparse map (`watch_stats`, `comments`/bookmarks,
+    /// Vision quality, VLM enrichment, `linkKind`, `revisionCount`, `c2paSource`).
+    #[inline]
+    pub fn uses_sparse_maps(&self) -> bool {
+        self.uses_sparse
     }
 }
 
@@ -1173,6 +1319,12 @@ fn compile_rule(rule: &Value, ctx: &EvalContext<'_>, now_ms: f64) -> PredNode {
     match d.kind {
         PropKind::String => {
             let field_name = d.field.unwrap_or("");
+            if field_name == "comments" {
+                return match StrOp::compile(method, raw_str) {
+                    Some(op) => PredNode::Comments { op },
+                    None => PredNode::False,
+                };
+            }
             if field_name == "_audio_key" && matches!(method, "equal" | "unequal" | "contain") {
                 if let Some(target) = normalize_key_to_camelot(raw_str) {
                     return PredNode::AudioKeyCamelot { target, neg: method == "unequal" };
@@ -1204,6 +1356,10 @@ fn compile_rule(rule: &Value, ctx: &EvalContext<'_>, now_ms: f64) -> PredNode {
                 "_aigc_arch" => StrField::AigcArch,
                 "_code_lang" => StrField::CodeLang,
                 "_video_codec" => StrField::VideoCodec,
+                "_vlm_caption" => StrField::VlmCaption,
+                "_vlm_style" => StrField::VlmStyle,
+                "_vlm_lighting" => StrField::VlmLighting,
+                "_vlm_mood" => StrField::VlmMood,
                 _ => return PredNode::False,
             };
             match StrOp::compile(method, raw_str) {
@@ -1260,9 +1416,22 @@ fn compile_rule(rule: &Value, ctx: &EvalContext<'_>, now_ms: f64) -> PredNode {
                 "_ai_steps" => NumField::AiSteps,
                 "_ai_cfg" => NumField::AiCfg,
                 "_memberCount" => NumField::MemberCount,
+                "_qual_aesthetic" => NumField::QualAesthetic,
+                "_qual_sharp" => NumField::QualSharp,
+                "_qual_blur" => NumField::QualBlur,
+                "_rev_count" => NumField::RevisionCount,
                 _ => return PredNode::False,
             };
-            let eq_tol = if matches!(field, NumField::VideoFps) { 0.15 } else { 0.0 };
+            let eq_tol = if matches!(field, NumField::VideoFps) {
+                0.15
+            } else if matches!(
+                field,
+                NumField::QualAesthetic | NumField::QualSharp | NumField::QualBlur
+            ) {
+                1e-4
+            } else {
+                0.0
+            };
             PredNode::Num { field, op, t1, t2, eq_tol }
         }
         PropKind::Date => {
@@ -1289,6 +1458,9 @@ fn compile_rule(rule: &Value, ctx: &EvalContext<'_>, now_ms: f64) -> PredNode {
         }
         PropKind::Set if d.field == Some("_pbr_slots") => {
             compile_bitmask_rule(MaskKind::PbrSlots, method, rule, |t| pbr_slot_name_to_mask(t).map(u64::from))
+        }
+        PropKind::Set if d.field == Some("_link_kinds") => {
+            compile_bitmask_rule(MaskKind::LinkKinds, method, rule, |t| link_kind_bit(t).map(u64::from))
         }
         PropKind::Set => {
             let Some(op) = SetOp::from_method(method) else {
@@ -1453,6 +1625,26 @@ fn compile_rule(rule: &Value, ctx: &EvalContext<'_>, now_ms: f64) -> PredNode {
                     };
                     PredNode::FontCjk { mode, neg }
                 }
+                "eyesClosed" => PredNode::BoolEq {
+                    field: BoolField::QualEyesClosed,
+                    want: rule
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("true")
+                        .eq_ignore_ascii_case("true"),
+                    neg,
+                },
+                "isUtility" => PredNode::BoolEq {
+                    field: BoolField::QualIsUtility,
+                    want: rule
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("true")
+                        .eq_ignore_ascii_case("true"),
+                    neg,
+                },
+                "c2paSource" => normalize_c2pa_source(raw_str)
+                    .map_or(PredNode::False, |target| PredNode::C2paSource { target, neg }),
                 _ => PredNode::False,
             }
         }
@@ -1500,7 +1692,11 @@ fn compile_cond(cond: &Value, ctx: &EvalContext<'_>, now_ms: f64, depth: usize) 
 pub fn compile_conditions(conditions: &Value, ctx: &EvalContext<'_>) -> CompiledConditions {
     let arr = conditions_roots(conditions);
     if arr.is_empty() {
-        return CompiledConditions { root: PredNode::True, uses_watch: false };
+        return CompiledConditions {
+            root: PredNode::True,
+            uses_watch: false,
+            uses_sparse: false,
+        };
     }
     let now_ms = Local::now().timestamp_millis() as f64;
     let mut preds: Vec<PredNode> = arr.iter().map(|c| compile_cond(c, ctx, now_ms, 0)).collect();
@@ -1510,7 +1706,12 @@ pub fn compile_conditions(conditions: &Value, ctx: &EvalContext<'_>) -> Compiled
         PredNode::And(preds.into_boxed_slice())
     };
     let uses_watch = root.uses_watch_stats();
-    CompiledConditions { root, uses_watch }
+    let uses_sparse = root.uses_sparse_maps();
+    CompiledConditions {
+        root,
+        uses_watch,
+        uses_sparse,
+    }
 }
 
 /// Helper for direct evaluation against raw JSON item dicts (used by unit tests & CLI).
@@ -1628,6 +1829,105 @@ impl EvalItem for JsonEvalItem<'_> {
             .filter(|v| v.is_finite() && *v >= 0.0)
             .map(|days| (chrono::Utc::now().timestamp_millis() as f64 - days * (DAY_MS as f64)).round() as i64)
             .filter(|&ts| ts > 0)
+    }
+    fn item_video_bookmark_text(&self) -> Option<&str> {
+        self.0.get("videoBookmarkText").and_then(Value::as_str)
+    }
+    fn item_comments(&self) -> Option<&str> {
+        self.0.get("comments").and_then(Value::as_str)
+    }
+    fn item_qual_aesthetic(&self) -> Option<f64> {
+        self.0
+            .get("aestheticScore")
+            .or_else(|| self.0.get("quality").and_then(|q| q.get("aestheticScore")))
+            .and_then(Value::as_f64)
+    }
+    fn item_qual_sharp(&self) -> Option<f64> {
+        self.0
+            .get("sharpScore")
+            .or_else(|| self.0.get("quality").and_then(|q| q.get("sharpScore")))
+            .and_then(Value::as_f64)
+    }
+    fn item_qual_blur(&self) -> Option<f64> {
+        self.0
+            .get("blurScore")
+            .or_else(|| self.0.get("quality").and_then(|q| q.get("blurScore")))
+            .and_then(Value::as_f64)
+    }
+    fn item_qual_eyes_closed(&self) -> bool {
+        self.0
+            .get("eyesClosed")
+            .or_else(|| self.0.get("quality").and_then(|q| q.get("eyesClosed")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+    fn item_qual_is_utility(&self) -> bool {
+        self.0
+            .get("isUtility")
+            .or_else(|| self.0.get("quality").and_then(|q| q.get("isUtility")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+    fn item_vlm_caption(&self) -> Option<&str> {
+        self.0
+            .get("vlmCaption")
+            .or_else(|| self.0.get("aiEnrichment").and_then(|a| a.get("caption")))
+            .and_then(Value::as_str)
+    }
+    fn item_vlm_style(&self) -> Option<&str> {
+        self.0
+            .get("vlmStyle")
+            .or_else(|| self.0.get("aiEnrichment").and_then(|a| a.get("style")))
+            .and_then(Value::as_str)
+    }
+    fn item_vlm_lighting(&self) -> Option<&str> {
+        self.0
+            .get("vlmLighting")
+            .or_else(|| self.0.get("aiEnrichment").and_then(|a| a.get("lighting")))
+            .and_then(Value::as_str)
+    }
+    fn item_vlm_mood(&self) -> Option<&str> {
+        self.0
+            .get("vlmMood")
+            .or_else(|| self.0.get("aiEnrichment").and_then(|a| a.get("mood")))
+            .and_then(Value::as_str)
+    }
+    fn item_link_kinds_mask(&self) -> u8 {
+        if let Some(m) = self.0.get("linkKindsMask").and_then(Value::as_u64) {
+            return m.min(255) as u8;
+        }
+        let mut mask = 0u8;
+        if let Some(arr) = self.0.get("linkKinds").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(b) = v.as_str().and_then(link_kind_bit) {
+                    mask |= b;
+                }
+            }
+        }
+        mask
+    }
+    fn item_revision_count(&self) -> u16 {
+        self.0
+            .get("revisionCount")
+            .and_then(Value::as_u64)
+            .map_or(0, |n| n.min(u16::MAX as u64) as u16)
+    }
+    fn item_c2pa_source(&self) -> &str {
+        if let Some(s) = self
+            .0
+            .get("c2paSource")
+            .or_else(|| self.0.get("c2pa").and_then(|c| c.get("digitalSourceType")))
+            .and_then(Value::as_str)
+        {
+            if let Some(norm) = normalize_c2pa_source(s) {
+                return norm;
+            }
+        }
+        if (self.item_traits() & trait_bits::HAS_C2PA) != 0 {
+            "unknown"
+        } else {
+            "none"
+        }
     }
 }
 
@@ -1982,5 +2282,105 @@ mod tests {
         assert!(p_recent.matches(&JsonEvalItem::wrap(&watched_recent)));
         assert!(!p_recent.matches(&JsonEvalItem::wrap(&watched_old)));
         assert!(!p_recent.matches(&JsonEvalItem::wrap(&unwatched)));
+    }
+
+    #[test]
+    fn wave2_82_properties_comments_quality_vlm_links_revs_and_c2pa() {
+        use crate::spec::{fields_meta, prop_def, PROPERTY_ORDER};
+        use crate::validate::{unsupported_properties, validate_rule};
+
+        assert_eq!(PROPERTY_ORDER.len(), 82, "expected 70 -> 82 condition properties");
+        for def in PROPERTY_ORDER {
+            assert!(!def.unsupported, "property {} must be supported", def.name);
+        }
+        let all_meta = fields_meta();
+        assert_eq!(all_meta.len(), 82);
+        for f in &all_meta {
+            let p = f["property"].as_str().unwrap();
+            assert_eq!(f["unsupported"], json!(false), "{p} must not be unsupported");
+            assert!(
+                validate_rule(&f["default"]).is_ok(),
+                "invalid default rule for {p}: {:?}",
+                f["default"]
+            );
+        }
+
+        let new_props = [
+            "comments",
+            "aestheticScore",
+            "sharpScore",
+            "blurScore",
+            "eyesClosed",
+            "isUtility",
+            "vlmCaption",
+            "vlmStyle",
+            "vlmLighting",
+            "vlmMood",
+            "linkKind",
+            "revisionCount",
+            "c2paSource",
+        ];
+        for p in new_props {
+            assert!(prop_def(p).is_some(), "missing prop {p}");
+        }
+
+        let conds = json!([{
+            "match": "AND",
+            "rules": [
+                {"property": "comments", "method": "contain", "value": "导演剪辑"},
+                {"property": "aestheticScore", "method": ">=", "value": [0.8]},
+                {"property": "sharpScore", "method": ">=", "value": [0.7]},
+                {"property": "blurScore", "method": "<=", "value": [0.2]},
+                {"property": "eyesClosed", "method": "equal", "value": "false"},
+                {"property": "isUtility", "method": "equal", "value": "false"},
+                {"property": "vlmCaption", "method": "contain", "value": "neon"},
+                {"property": "vlmStyle", "method": "equal", "value": "noir"},
+                {"property": "vlmLighting", "method": "contain", "value": "rim"},
+                {"property": "vlmMood", "method": "contain", "value": "melancholic"},
+                {"property": "linkKind", "method": "intersection", "value": ["model_sample", "prompt_output"]},
+                {"property": "revisionCount", "method": ">=", "value": [2]},
+                {"property": "c2paSource", "method": "equal", "value": "camera"}
+            ]
+        }]);
+        assert!(validate_conditions(&conds).is_ok());
+        assert!(unsupported_properties(&conds).is_empty());
+
+        let fnames = HashMap::new();
+        let compiled = compile_conditions(&conds, &EvalContext::simple(&fnames));
+        assert!(compiled.uses_sparse_maps());
+        assert!(!compiled.uses_watch_stats());
+
+        let hit = json!({
+            "name": "hero",
+            "annotation": "初稿备注",
+            "videoBookmarkText": "00:12 导演剪辑终版",
+            "aestheticScore": 0.91,
+            "sharpScore": 0.85,
+            "blurScore": 0.12,
+            "eyesClosed": false,
+            "isUtility": false,
+            "vlmCaption": "Neon cyberpunk rain street",
+            "vlmStyle": "noir",
+            "vlmLighting": "volumetric rim light",
+            "vlmMood": "melancholic",
+            "linkKinds": ["model_sample", "prompt_output", "workflow_output"],
+            "revisionCount": 3,
+            "c2paSource": "camera"
+        });
+        assert!(compiled.matches(&JsonEvalItem::wrap(&hit)));
+
+        // Non-matching c2paSource
+        let mut miss_c2pa = hit.clone();
+        miss_c2pa["c2paSource"] = json!("ai_generated");
+        assert!(!compiled.matches(&JsonEvalItem::wrap(&miss_c2pa)));
+
+        // Comments empty / not-empty checks both annotation and videoBookmarkText
+        let c_empty = compile_conditions(
+            &json!([{"match": "AND", "rules": [{"property": "comments", "method": "empty"}]}]),
+            &EvalContext::simple(&fnames),
+        );
+        assert!(c_empty.matches(&JsonEvalItem::wrap(&json!({"name": "a"}))));
+        assert!(!c_empty.matches(&JsonEvalItem::wrap(&json!({"name": "a", "videoBookmarkText": "cut here"}))));
+        assert!(!c_empty.matches(&JsonEvalItem::wrap(&json!({"name": "a", "annotation": "note"}))));
     }
 }

@@ -5,6 +5,9 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use trove_conditions::validate_conditions;
 use trove_core::dup::{find_duplicates_ex, find_similar_duplicates_ex};
 use trove_core::extract_prompt_vars;
@@ -12,8 +15,12 @@ use trove_core::library::load_item_raw;
 use trove_core::phash::{
     DEFAULT_THRESHOLD as PHASH_DEFAULT_THRESHOLD, MAX_THRESHOLD as PHASH_MAX_THRESHOLD,
 };
+use trove_core::platform::{
+    legacy_library_key, norm_path_str, same_path, stable_library_key_in,
+};
 use trove_core::query::split_query;
-use trove_core::{ItemRecord, Library, LibraryMode, QueryParams};
+use trove_core::{is_valid_library_dir, ItemRecord, Library, LibraryMode, QueryParams};
+use trove_store::{probe_library, LibraryKind};
 use trove_types::{
     color_bucket_of_rgb, hex_to_rgb, oklab_dist_sq, oklab_to_oklch, rgb_to_oklab,
     traits_to_names, value_to_rgb, AssetRepresentation, CompoundKind, ASSET_DOMAIN_COUNT,
@@ -21,10 +28,13 @@ use trove_types::{
 };
 use trove_write::actions::list_actions;
 
+use crate::contact_sheet::{render_contact_sheet, DEFAULT_CELL_SIZE, MAX_CONTACT_SHEET_ITEMS};
 use crate::privacy::{
     check_visible_item, filter_mcp_visible_corrupt, is_mcp_restricted_action,
     is_smart_folder_mcp_visible, resolve_mcp_visible_person_item_ids, McpItemFilter,
 };
+use crate::roots::forbidden_host_path_reason;
+use crate::semantic_client::read_discovery;
 use crate::thumb::{load_item_thumbnail_base64, DEFAULT_THUMB_MAX_PX};
 use crate::{
     Session, ToolOutput, DEFAULT_COLOR_SEARCH_TOLERANCE, DEFAULT_COLOR_SIMILAR_DIST, DEFAULT_LIMIT,
@@ -2211,4 +2221,655 @@ pub(crate) fn tool_actions(sess: &Session) -> ToolOutput {
         "writeEnabled": sess.allow_write,
         "notes": notes,
     }))
+}
+
+// ============================================================================
+// MCP 2.5 Read-Only Tools: Multi-Library Discovery & Switching, Contact Sheet,
+// GUI Reveal, and Video Bookmarks Reader
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct DiscoveredLibrary {
+    path: PathBuf,
+    norm_key: String,
+    name: Option<String>,
+    library_id: Option<String>,
+    library_kind: &'static str,
+    exists: bool,
+    writable: bool,
+    has_sync_conflict: bool,
+    cloud_provider: Option<String>,
+    is_current: bool,
+    is_running_in_gui: bool,
+    is_pinned: bool,
+    last_opened: Option<f64>,
+    visible_item_count: Option<usize>,
+    sources: Vec<&'static str>,
+}
+
+fn wire_kind_for_probe(kind: LibraryKind) -> &'static str {
+    match kind {
+        LibraryKind::TroveManaged => "trove_managed",
+        LibraryKind::InPlace => "in_place",
+        LibraryKind::EagleLegacy => "eagle_legacy",
+        _ => "unknown",
+    }
+}
+
+fn discover_known_libraries(sess: &Session) -> (Value, Vec<DiscoveredLibrary>) {
+    let state_dir = sess.effective_state_dir();
+    let discovery = read_discovery(&state_dir);
+    let running_gui_path: Option<PathBuf> = discovery
+        .as_ref()
+        .and_then(|d| d.library_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let mut entries: Vec<DiscoveredLibrary> = Vec::new();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+
+    let mut upsert = |raw_path: PathBuf,
+                      source: &'static str,
+                      hint_name: Option<String>,
+                      hint_id: Option<String>,
+                      pinned: bool,
+                      last_opened: Option<f64>| {
+        if raw_path.as_os_str().is_empty() {
+            return;
+        }
+        let canon = fs::canonicalize(&raw_path).unwrap_or(raw_path);
+        let nk = norm_path_str(&canon);
+        if let Some(&idx) = by_key.get(&nk) {
+            let e = &mut entries[idx];
+            if !e.sources.contains(&source) {
+                e.sources.push(source);
+            }
+            if e.name.is_none() {
+                e.name = hint_name;
+            }
+            if e.library_id.is_none() {
+                e.library_id = hint_id;
+            }
+            if pinned {
+                e.is_pinned = true;
+            }
+            if let Some(lo) = last_opened {
+                e.last_opened = Some(e.last_opened.map_or(lo, |cur| cur.max(lo)));
+            }
+            return;
+        }
+
+        let probe = probe_library(&canon, Some(&state_dir));
+        let is_current = same_path(&canon, &sess.path);
+        let is_running_in_gui = running_gui_path
+            .as_ref()
+            .is_some_and(|gp| same_path(&canon, gp));
+        let name = probe
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .or(hint_name)
+            .or_else(|| {
+                canon
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string())
+            });
+        let visible_item_count = if is_current {
+            sess.lib.as_ref().map(|l| l.mcp_item_counts().1)
+        } else {
+            None
+        };
+        let idx = entries.len();
+        by_key.insert(nk.clone(), idx);
+        entries.push(DiscoveredLibrary {
+            path: canon,
+            norm_key: nk,
+            name,
+            library_id: probe.library_id.or(hint_id),
+            library_kind: wire_kind_for_probe(probe.library_kind),
+            exists: probe.exists,
+            writable: probe.writable,
+            has_sync_conflict: probe.has_sync_conflict,
+            cloud_provider: probe.cloud_provider,
+            is_current,
+            is_running_in_gui,
+            is_pinned: pinned,
+            last_opened,
+            visible_item_count,
+            sources: vec![source],
+        });
+    };
+
+    // 1. Current active MCP session library
+    upsert(sess.path.clone(), "current", None, None, false, None);
+
+    // 2. Running TroveNative.app active library (`STATE_DIR/ingest-runtime.json`)
+    if let Some(ref gp) = running_gui_path {
+        upsert(gp.clone(), "running_gui", None, None, false, None);
+    }
+
+    // 3. Recent libraries (`STATE_DIR/recent-libraries.json`)
+    if let Ok(raw) = fs::read(state_dir.join("recent-libraries.json")) {
+        if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&raw) {
+            for item in arr {
+                let Some(p) = item
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let lid = item
+                    .get("libraryId")
+                    .or_else(|| item.get("library_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let pinned = item
+                    .get("isPinned")
+                    .or_else(|| item.get("pinned"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let last_opened = item.get("lastOpened").and_then(|v| v.as_f64());
+                upsert(PathBuf::from(p), "recent", name, lid, pinned, last_opened);
+            }
+        }
+    }
+
+    // 4. Registered In-Place roots (`STATE_DIR/inplace_registry.json`)
+    if let Ok(raw) = fs::read(state_dir.join("inplace_registry.json")) {
+        if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&raw) {
+            if let Some(roots) = obj.get("roots").and_then(|v| v.as_array()) {
+                for r in roots {
+                    let p_opt = r
+                        .get("abs_path")
+                        .or_else(|| r.get("absPath"))
+                        .or_else(|| r.get("norm_path"))
+                        .or_else(|| r.get("normPath"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let Some(p) = p_opt else {
+                        continue;
+                    };
+                    let lid = r
+                        .get("library_id")
+                        .or_else(|| r.get("libraryId"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let name = r
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let ts_sec = r
+                        .get("updated_at_ms")
+                        .or_else(|| r.get("updatedAtMs"))
+                        .and_then(|v| v.as_i64())
+                        .filter(|&v| v > 0)
+                        .map(|ms| ms as f64 / 1000.0);
+                    upsert(PathBuf::from(p), "inplace_registry", name, lid, false, ts_sec);
+                }
+            }
+        }
+    }
+
+    // 5. Stable library registry (`STATE_DIR/library_registry.json`)
+    if let Ok(raw) = fs::read(state_dir.join("library_registry.json")) {
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&raw) {
+            let arr = parsed
+                .get("entries")
+                .and_then(|v| v.as_array())
+                .or_else(|| parsed.as_array());
+            if let Some(list) = arr {
+                for r in list {
+                    let Some(p) = r
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let ts_sec = r
+                        .get("updated_at_ms")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&v| v > 0)
+                        .map(|ms| ms as f64 / 1000.0);
+                    upsert(PathBuf::from(p), "library_registry", None, None, false, ts_sec);
+                }
+            }
+        }
+    }
+
+    // 6. Remembered last library (`STATE_DIR/library.txt`)
+    if let Ok(txt) = fs::read_to_string(state_dir.join("library.txt")) {
+        let p = txt.trim();
+        if !p.is_empty() {
+            upsert(PathBuf::from(p), "remembered", None, None, false, None);
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_current
+            .cmp(&a.is_current)
+            .then_with(|| b.is_running_in_gui.cmp(&a.is_running_in_gui))
+            .then_with(|| b.is_pinned.cmp(&a.is_pinned))
+            .then_with(|| {
+                b.last_opened
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.last_opened.unwrap_or(0.0))
+            })
+            .then_with(|| a.norm_key.cmp(&b.norm_key))
+    });
+
+    let running_gui_info = match (&discovery, &running_gui_path) {
+        (Some(d), gp) => json!({
+            "running": true,
+            "pid": d.pid,
+            "host": d.host,
+            "port": d.port,
+            "authRequired": d.auth_required,
+            "libraryPath": gp.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "matchesCurrent": gp.as_ref().is_some_and(|p| same_path(p, &sess.path)),
+        }),
+        (None, _) => json!({
+            "running": false,
+            "libraryPath": Value::Null,
+            "matchesCurrent": false,
+        }),
+    };
+
+    (running_gui_info, entries)
+}
+
+pub(crate) fn tool_list_libraries(sess: &Session) -> Result<ToolOutput, String> {
+    let (running_gui, discovered) = discover_known_libraries(sess);
+    let libs_json: Vec<Value> = discovered
+        .into_iter()
+        .map(|d| {
+            let mut obj = json!({
+                "path": d.path.to_string_lossy(),
+                "name": d.name,
+                "libraryId": d.library_id,
+                "libraryKind": d.library_kind,
+                "exists": d.exists,
+                "writable": d.writable,
+                "hasSyncConflict": d.has_sync_conflict,
+                "cloudProvider": d.cloud_provider,
+                "isCurrent": d.is_current,
+                "isRunningInGui": d.is_running_in_gui,
+                "isPinned": d.is_pinned,
+                "lastOpened": d.last_opened,
+                "sources": d.sources,
+            });
+            if let Some(vis_cnt) = d.visible_item_count {
+                obj.as_object_mut()
+                    .unwrap()
+                    .insert("visibleAliveCount".into(), json!(vis_cnt));
+            }
+            obj
+        })
+        .collect();
+
+    Ok(ToolOutput::json(json!({
+        "currentPath": sess.path.to_string_lossy(),
+        "currentMode": sess.library_mode_label(),
+        "runningGui": running_gui,
+        "count": libs_json.len(),
+        "libraries": libs_json,
+    })))
+}
+
+pub(crate) fn tool_switch_library(
+    sess: &mut Session,
+    args: &Map<String, Value>,
+) -> Result<ToolOutput, String> {
+    let want_path = arg_opt_str(args, &["path"]).map(PathBuf::from);
+    let want_lib_id = arg_opt_str(args, &["library_id", "libraryId"]);
+    let want_running = arg_bool(args, &["running"], false);
+    let want_inplace = arg_bool(args, &["inplace"], false);
+
+    let state_dir = sess.effective_state_dir();
+    let target_raw: PathBuf = if let Some(p) = want_path {
+        p
+    } else if let Some(lid) = want_lib_id {
+        let (_, discovered) = discover_known_libraries(sess);
+        discovered
+            .into_iter()
+            .find(|d| d.library_id.as_deref() == Some(lid))
+            .map(|d| d.path)
+            .ok_or_else(|| format!("未找到 library_id 为 {lid:?} 的已知资源库（请先调用 list_libraries 查看）"))?
+    } else if want_running {
+        read_discovery(&state_dir)
+            .and_then(|d| d.library_path)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "未检测到运行中的 TroveNative.app 活跃库（STATE_DIR/ingest-runtime.json 缺失）".to_string())?
+    } else {
+        return Err("switch_library 需要提供 path、library_id 或 running=true".into());
+    };
+
+    if !target_raw.is_absolute() {
+        return Err(format!(
+            "switch_library：资源库路径必须是绝对路径（收到 {:?}）",
+            target_raw
+        ));
+    }
+    if !target_raw.is_dir() {
+        return Err(format!("switch_library：资源库目录不存在：{}", target_raw.display()));
+    }
+
+    let resolved = fs::canonicalize(&target_raw).unwrap_or(target_raw);
+    let probed = probe_library(&resolved, Some(&state_dir));
+    let probed_inplace = probed.library_kind == LibraryKind::InPlace;
+    let is_valid = is_valid_library_dir(&resolved) || probed_inplace;
+
+    if !is_valid {
+        if !want_inplace {
+            return Err(format!(
+                "switch_library：不是有效的 Trove/Eagle/原位资源库（若需以原位模式打开普通目录，请显式传 inplace=true）：{}",
+                resolved.display()
+            ));
+        }
+        // Guard plain-directory inplace switching against mounting sensitive system/STATE_DIR trees.
+        let dummy_lib = Path::new("/__trove_nonexistent_sentinel__");
+        if let Some(reason) = forbidden_host_path_reason(&resolved, dummy_lib, &state_dir) {
+            return Err(reason);
+        }
+    }
+
+    let previous_path = sess.path.to_string_lossy().into_owned();
+    let use_inplace = probed_inplace || (want_inplace && !is_valid_library_dir(&resolved));
+    sess.switch_library(resolved.clone(), use_inplace)?;
+
+    let summary = build_library_summary_value(sess.lib_mut()?);
+    let matches_running_gui = read_discovery(&state_dir)
+        .and_then(|d| d.library_path)
+        .filter(|s| !s.trim().is_empty())
+        .is_some_and(|gp| same_path(Path::new(&gp), &sess.path));
+
+    Ok(ToolOutput::json(json!({
+        "switched": true,
+        "previousPath": previous_path,
+        "path": sess.path.to_string_lossy(),
+        "mode": sess.library_mode_label(),
+        "name": summary.get("name").cloned().unwrap_or(Value::Null),
+        "libraryKind": summary.get("libraryKind").cloned().unwrap_or(Value::Null),
+        "libraryId": summary.get("libraryId").cloned().unwrap_or(Value::Null),
+        "itemCount": summary.get("itemCount").cloned().unwrap_or(json!(0)),
+        "aliveCount": summary.get("aliveCount").cloned().unwrap_or(json!(0)),
+        "matchesRunningGui": matches_running_gui,
+        "summary": summary,
+    })))
+}
+
+pub(crate) fn tool_item_contact_sheet(
+    sess: &mut Session,
+    args: &Map<String, Value>,
+) -> Result<ToolOutput, String> {
+    let raw_ids = parse_str_list_arg(args.get("ids"));
+    let mut seen = HashSet::with_capacity(raw_ids.len());
+    let mut unique_ids = Vec::with_capacity(raw_ids.len());
+    for id in raw_ids {
+        if seen.insert(id.clone()) {
+            unique_ids.push(id);
+        }
+    }
+    if unique_ids.is_empty() || unique_ids.len() > MAX_CONTACT_SHEET_ITEMS {
+        return Err(format!(
+            "item_contact_sheet 需要 1..={MAX_CONTACT_SHEET_ITEMS} 个不重复条目 ID（收到 {}）",
+            unique_ids.len()
+        ));
+    }
+
+    let cols_opt = args
+        .get("columns")
+        .and_then(|v| v.as_i64())
+        .map(|c| c.clamp(1, 4) as u32);
+    let cell_size = arg_u64(args, &["cell_size", "cellSize"], DEFAULT_CELL_SIZE as u64) as u32;
+    let fmt = arg_opt_str(args, &["format"])
+        .unwrap_or("jpeg")
+        .to_ascii_lowercase();
+    let prefer_png = match fmt.as_str() {
+        "jpeg" | "jpg" => false,
+        "png" => true,
+        other => {
+            return Err(format!(
+                "item_contact_sheet.format 仅支持 jpeg 或 png（收到 {other:?}）"
+            ));
+        }
+    };
+
+    let lib = sess.lib_mut()?;
+    let mut recs: Vec<&ItemRecord> = Vec::with_capacity(unique_ids.len());
+    for iid in &unique_ids {
+        // Strict NO_MCP zero-oracle barrier: identical error for missing & hidden items.
+        let (_, rec) = check_visible_item(lib, iid)?;
+        recs.push(rec);
+    }
+
+    let sheet = render_contact_sheet(&recs, cols_opt, cell_size, prefer_png)?;
+    let mapping: Vec<Value> = sheet
+        .tiles
+        .iter()
+        .zip(recs.iter())
+        .map(|(tile, rec)| {
+            json!({
+                "index": tile.index,
+                "label": tile.label,
+                "id": rec.id,
+                "name": rec.name,
+                "ext": rec.ext.as_str(),
+                "star": rec.star.unwrap_or(0),
+                "triage": triage_label(rec.triage),
+                "width": rec.width,
+                "height": rec.height,
+                "hasImage": tile.has_image,
+            })
+        })
+        .collect();
+
+    let payload = json!({
+        "count": mapping.len(),
+        "columns": sheet.columns,
+        "rows": sheet.rows,
+        "cellSize": sheet.cell_size,
+        "width": sheet.width,
+        "height": sheet.height,
+        "mimeType": sheet.mime_type,
+        "bytes": sheet.byte_len,
+        "mapping": mapping,
+    });
+    Ok(ToolOutput::with_image(payload, sheet.mime_type, sheet.base64_data))
+}
+
+pub(crate) fn tool_item_reveal_in_gui(
+    sess: &mut Session,
+    args: &Map<String, Value>,
+) -> Result<ToolOutput, String> {
+    let iid = arg_opt_str(args, &["id"]).unwrap_or("");
+    let dry_run = arg_bool(args, &["dry_run"], false);
+    let hook = sess.reveal_hook;
+
+    let (id_owned, name_owned) = {
+        let lib = sess.lib_mut()?;
+        // Strict NO_MCP barrier BEFORE ever touching GUI / URL launcher (zero existence oracle).
+        let (_, rec) = check_visible_item(lib, iid)?;
+        (rec.id.clone(), rec.name.clone())
+    };
+
+    let url = format!("trove://item/{id_owned}");
+    if dry_run {
+        return Ok(ToolOutput::json(json!({
+            "revealed": false,
+            "dry_run": true,
+            "id": id_owned,
+            "name": name_owned,
+            "url": url,
+        })));
+    }
+
+    if let Some(cb) = hook {
+        cb(&url)?;
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            let status = Command::new("/usr/bin/open")
+                .arg(&url)
+                .status()
+                .map_err(|e| format!("无法调用本机 open 唤起 GUI：{e}"))?;
+            if !status.success() {
+                return Err(format!(
+                    "唤起 TroveNative GUI 高亮失败（退出码 {:?}），请确认 TroveNative.app 已安装并注册 trove:// 协议",
+                    status.code()
+                ));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err("item_reveal_in_gui 仅在 macOS 本地桌面环境支持唤起 TroveNative.app".into());
+        }
+    }
+
+    Ok(ToolOutput::json(json!({
+        "revealed": true,
+        "dry_run": false,
+        "id": id_owned,
+        "name": name_owned,
+        "url": url,
+    })))
+}
+
+/// Normalize persisted video bookmark JSON entries into a consistent shape aligned with
+/// Swift `ExtendedMetadataStore` (`id`, `ts`, `timestampSeconds`, optional `endTs`/`endTimestampSeconds`,
+/// `label`, `note`, `color`).
+pub(crate) fn normalize_video_bookmark_entries(raw: Option<Value>) -> Vec<Value> {
+    let Some(val) = raw else {
+        return Vec::new();
+    };
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("bookmarks").and_then(|v| v.as_array()))
+        .cloned()
+        .unwrap_or_default();
+    let mut out: Vec<(f64, Value)> = Vec::with_capacity(arr.len());
+    for (idx, entry) in arr.into_iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let ts = obj
+            .get("timestampSeconds")
+            .or_else(|| obj.get("ts"))
+            .or_else(|| obj.get("time"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let end_ts = obj
+            .get("endTimestampSeconds")
+            .or_else(|| obj.get("endTs"))
+            .or_else(|| obj.get("end_ts"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > ts + 0.02);
+        let bid = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("bm_{idx}"));
+        let label = obj
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let note = obj
+            .get("note")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let color = obj
+            .get("color")
+            .and_then(|v| v.as_str())
+            .unwrap_or("amber")
+            .to_string();
+        let mut norm = json!({
+            "id": bid,
+            "ts": ts,
+            "timestampSeconds": ts,
+            "label": label,
+            "note": note,
+            "color": color,
+        });
+        if let Some(et) = end_ts {
+            let m = norm.as_object_mut().unwrap();
+            m.insert("endTs".into(), json!(et));
+            m.insert("endTimestampSeconds".into(), json!(et));
+        }
+        out.push((ts, norm));
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Load normalized video bookmarks for a ALREADY-VERIFIED MCP-visible item.
+pub(crate) fn load_video_bookmarks_for_visible_item(
+    lib: &Library,
+    state_dir: &Path,
+    rec: &ItemRecord,
+) -> Value {
+    let raw = if let Some(ref mtx) = lib.store {
+        let store = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .load_video_bookmarks_for_asset(&rec.id)
+            .ok()
+            .flatten()
+    } else {
+        // Legacy `.library`: check out-of-library `STATE_DIR/video_bookmarks/<key>.json`
+        let bm_dir = state_dir.join("video_bookmarks");
+        let stable_k = stable_library_key_in(state_dir, &lib.path);
+        let legacy_k = legacy_library_key(&lib.path, 16);
+        let mut found = None;
+        for key in [stable_k, legacy_k] {
+            let p = bm_dir.join(format!("{key}.json"));
+            if let Ok(bytes) = fs::read(&p) {
+                if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(v) = map.get(&rec.id) {
+                        found = Some(v.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    };
+    let bookmarks = normalize_video_bookmark_entries(raw);
+    json!({
+        "id": rec.id,
+        "name": rec.name,
+        "count": bookmarks.len(),
+        "bookmarks": bookmarks,
+    })
+}
+
+pub(crate) fn tool_video_bookmarks_get(
+    sess: &mut Session,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let iid = arg_opt_str(args, &["id", "asset_id", "assetId"]).unwrap_or("");
+    let state_dir = sess.effective_state_dir();
+    let lib = sess.lib_mut()?;
+    let (_, rec) = check_visible_item(lib, iid)?;
+    Ok(load_video_bookmarks_for_visible_item(lib, &state_dir, rec))
 }

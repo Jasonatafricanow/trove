@@ -360,17 +360,21 @@ extension AppState {
         #"[{"match":"AND","rules":[{"property":"rating","method":"equal","value":"none"}]}]"#
 
     private static let knownQueryFilterFields: Set<String> = [
-        "tag", "ext", "type", "name", "url", "annotation", "folder", "person",
-        "domain", "rep", "representation", "subtype", "trait", "has", "compound", "members",
+        "tag", "ext", "type", "name", "url", "annotation", "comments", "folder", "person",
+        "domain", "rep", "representation", "subtype", "trait", "has", "is", "compound", "members",
         "font", "license", "cjk", "fontstyle",
         "lang", "pages", "site",
         "bpm", "key", "ucs", "lufs",
         "fps", "codec", "ratio", "res", "bitrate", "hasaudio", "silent", "mute", "log", "markers", "bookmarks", "duration",
         "unwatched", "watched", "playcount", "lastviewed",
         "pbr", "tris", "triangles", "arch",
-        "star", "w", "h", "px", "size", "btime", "mtime", "createtime", "timestamp", "taken", "color", "triage",
+        "star", "w", "h", "px", "size", "btime", "mtime", "createtime", "timestamp", "taken", "date", "after", "before", "created", "modified", "in",
+        "color", "triage",
         "prompt", "model", "generator", "lora", "seed", "sampler", "steps", "cfg",
-        "camera", "lens", "iso", "aperture", "focal", "focallength", "shutter",
+        "camera", "cam", "lens", "iso", "aperture", "focal", "focallength", "shutter",
+        // v0.9.5 DSL v3 AI Quality / VLM / Graph / Revisions / C2PA
+        "aesthetic", "sharp", "blur", "vlm", "style", "lighting", "mood",
+        "link", "revs", "rev", "revisions", "c2pa",
     ]
 
     /// Computes `.inbox` count: unfiled (`folders.isEmpty`) AND unrated (`star == 0`) AND untriaged (`triage == .none`).
@@ -527,6 +531,16 @@ extension AppState {
             negPrefix = true
             s = s.dropFirst()
         }
+        if s.hasPrefix("#") {
+            let val = String(s.dropFirst())
+            guard !val.isEmpty else { return nil }
+            return ParsedFilterToken(negatedPrefix: negPrefix, field: "tag", op: ":", value: val)
+        }
+        if s.hasPrefix("@") {
+            let val = String(s.dropFirst())
+            guard !val.isEmpty else { return nil }
+            return ParsedFilterToken(negatedPrefix: negPrefix, field: "person", op: ":", value: val)
+        }
         var idx = s.startIndex
         while idx < s.endIndex && s[idx].isASCII && s[idx].isLetter {
             idx = s.index(after: idx)
@@ -547,6 +561,239 @@ extension AppState {
         let value = String(rest)
         guard !value.isEmpty else { return nil }
         return ParsedFilterToken(negatedPrefix: negPrefix, field: field, op: op, value: value)
+    }
+
+    // MARK: - v0.9.5 Hybrid Capsule DSL Token Engine & Recent Searches (Last 8 per Library)
+
+    struct SearchDSLChipToken: Identifiable, Equatable, Hashable, Sendable {
+        let index: Int
+        let rawText: String
+        let isNegated: Bool
+        let field: String
+        let op: String
+        let value: String
+        let isStructuredOrNegated: Bool
+
+        var id: String { "\(index):\(rawText)" }
+
+        var displayLabel: String {
+            if field == "#" {
+                return (isNegated ? "-#" : "#") + value
+            }
+            if field == "@" {
+                return (isNegated ? "-@" : "@") + value
+            }
+            if !field.isEmpty {
+                return "\(isNegated ? "-" : "")\(field)\(op)\(value)"
+            }
+            return isNegated ? "-\(value)" : value
+        }
+    }
+
+    /// Splits a query string preserving quoted segments intact (including quotes) for lossless token editing.
+    static func splitSearchRawTokensPreservingQuotes(_ q: String) -> [String] {
+        var out: [String] = []
+        var buf = ""
+        var quoted = false
+        for ch in q {
+            if ch == "\"" {
+                quoted.toggle()
+                buf.append(ch)
+            } else if ch.isWhitespace && !quoted {
+                if !buf.isEmpty {
+                    out.append(buf)
+                    buf.removeAll(keepingCapacity: true)
+                }
+            } else {
+                buf.append(ch)
+            }
+        }
+        if !buf.isEmpty {
+            out.append(buf)
+        }
+        return out
+    }
+
+    static func parseSearchDSLTokens(_ q: String) -> [SearchDSLChipToken] {
+        let rawTokens = splitSearchRawTokensPreservingQuotes(q)
+        var out: [SearchDSLChipToken] = []
+        out.reserveCapacity(rawTokens.count)
+        for (i, raw) in rawTokens.enumerated() {
+            let unquoted = raw.replacingOccurrences(of: "\"", with: "")
+            var sub = Substring(unquoted)
+            var neg = false
+            if sub.hasPrefix("-") && sub.count > 1 {
+                neg = true
+                sub = sub.dropFirst()
+            }
+            if sub.hasPrefix("#") && sub.count > 1 {
+                out.append(SearchDSLChipToken(
+                    index: i,
+                    rawText: raw,
+                    isNegated: neg,
+                    field: "#",
+                    op: "",
+                    value: String(sub.dropFirst()),
+                    isStructuredOrNegated: true
+                ))
+                continue
+            }
+            if sub.hasPrefix("@") && sub.count > 1 {
+                out.append(SearchDSLChipToken(
+                    index: i,
+                    rawText: raw,
+                    isNegated: neg,
+                    field: "@",
+                    op: "",
+                    value: String(sub.dropFirst()),
+                    isStructuredOrNegated: true
+                ))
+                continue
+            }
+            var idx = sub.startIndex
+            while idx < sub.endIndex && sub[idx].isASCII && sub[idx].isLetter {
+                idx = sub.index(after: idx)
+            }
+            if idx > sub.startIndex {
+                let field = String(sub[sub.startIndex..<idx]).lowercased()
+                let rest = sub[idx...]
+                let ops = [">=", "<=", "!=", ">", "<", "=", ":"]
+                if let op = ops.first(where: { rest.hasPrefix($0) }) {
+                    let val = String(rest.dropFirst(op.count))
+                    if !val.isEmpty {
+                        out.append(SearchDSLChipToken(
+                            index: i,
+                            rawText: raw,
+                            isNegated: neg || op == "!=",
+                            field: field,
+                            op: op,
+                            value: val,
+                            isStructuredOrNegated: true
+                        ))
+                        continue
+                    }
+                }
+            }
+            out.append(SearchDSLChipToken(
+                index: i,
+                rawText: raw,
+                isNegated: neg,
+                field: "",
+                op: "",
+                value: String(sub),
+                isStructuredOrNegated: neg
+            ))
+        }
+        return out
+    }
+
+    /// Click a capsule chip to toggle between inclusion and exclusion (`key:v` <-> `-key:v`, `k!=v` <-> `k:v`, `-word` <-> `word`).
+    static func togglingSearchToken(at index: Int, in query: String) -> String {
+        var rawTokens = splitSearchRawTokensPreservingQuotes(query)
+        guard index >= 0, index < rawTokens.count else { return query }
+        let tok = rawTokens[index]
+        if tok.hasPrefix("-") {
+            rawTokens[index] = String(tok.dropFirst())
+        } else if let range = tok.range(of: "!=") {
+            var mutated = tok
+            mutated.replaceSubrange(range, with: ":")
+            rawTokens[index] = mutated
+        } else {
+            rawTokens[index] = "-" + tok
+        }
+        return rawTokens.joined(separator: " ")
+    }
+
+    static func removingSearchToken(at index: Int, in query: String) -> String {
+        var rawTokens = splitSearchRawTokensPreservingQuotes(query)
+        guard index >= 0, index < rawTokens.count else { return query }
+        rawTokens.remove(at: index)
+        return rawTokens.joined(separator: " ")
+    }
+
+    /// Inserts a DSL snippet or replaces the trailing incomplete token being typed by the user.
+    static func applyingDSLToken(_ tokenText: String, to query: String, replacingTrailingPartial: Bool = true) -> String {
+        let trimmedNew = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNew.isEmpty else { return query }
+        let endsWithWhitespace = query.last?.isWhitespace ?? false
+        var tokens = splitSearchRawTokensPreservingQuotes(query)
+        if replacingTrailingPartial && !endsWithWhitespace && !tokens.isEmpty {
+            tokens[tokens.count - 1] = trimmedNew
+        } else {
+            tokens.append(trimmedNew)
+        }
+        let needsTrailingSpace = !trimmedNew.hasSuffix(":") && !trimmedNew.hasSuffix(">=") && !trimmedNew.hasSuffix("<=") && !trimmedNew.hasSuffix("=")
+        return tokens.joined(separator: " ") + (needsTrailingSpace ? " " : "")
+    }
+
+    private static let maxRecentSearchesPerLibrary = 8
+
+    private var recentSearchesDefaultsKey: String? {
+        let key: String
+        if !extendedMeta.currentLibraryKey.isEmpty {
+            key = extendedMeta.currentLibraryKey
+        } else if !libraryPath.isEmpty {
+            key = TrovePaths.libraryKey(for: URL(fileURLWithPath: libraryPath))
+        } else {
+            return nil
+        }
+        return "trove.v095.recentSearches.\(key)"
+    }
+
+    func loadRecentSearchesForCurrentLibrary() {
+        guard let udKey = recentSearchesDefaultsKey,
+              let saved = UserDefaults.standard.stringArray(forKey: udKey)
+        else {
+            if !recentSearches.isEmpty { recentSearches = [] }
+            return
+        }
+        let cleaned = Array(saved.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(Self.maxRecentSearchesPerLibrary))
+        if recentSearches != cleaned {
+            recentSearches = cleaned
+        }
+    }
+
+    func recordRecentSearch(_ raw: String) {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 240 else { return }
+        var next = recentSearches.filter { $0.caseInsensitiveCompare(clean) != .orderedSame }
+        next.insert(clean, at: 0)
+        if next.count > Self.maxRecentSearchesPerLibrary {
+            next = Array(next.prefix(Self.maxRecentSearchesPerLibrary))
+        }
+        if recentSearches != next {
+            recentSearches = next
+        }
+        if shouldPersistUserPreferences, let udKey = recentSearchesDefaultsKey {
+            UserDefaults.standard.set(next, forKey: udKey)
+        }
+    }
+
+    func removeRecentSearch(_ query: String) {
+        recentSearches.removeAll { $0 == query }
+        if shouldPersistUserPreferences, let udKey = recentSearchesDefaultsKey {
+            UserDefaults.standard.set(recentSearches, forKey: udKey)
+        }
+    }
+
+    func clearRecentSearches() {
+        recentSearches = []
+        if shouldPersistUserPreferences, let udKey = recentSearchesDefaultsKey {
+            UserDefaults.standard.removeObject(forKey: udKey)
+        }
+    }
+
+    func applyRecentSearch(_ query: String) {
+        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        searchText = clean
+        recordRecentSearch(clean)
+        if isSemanticInputActive {
+            runSemanticSearch()
+        } else {
+            runQueryAndLayout()
+        }
+        recordNavigationStateSnapshot(captureScrollAnchor: true)
     }
 
     /// Splits a search bar query into free-text terms (for semantic embedding + FTS5/OCR/Prompt lexical RRF)
@@ -1004,6 +1251,9 @@ extension AppState {
             lensState.suggestedLens = nil
         }
         recomputeLayoutOnly(animateTransition: false)
+        if !isRestoringNavigationSnapshot {
+            scheduleNavigationStateSnapshotCommit(delayNs: 450_000_000)
+        }
     }
 
     private struct AsyncQueryLayoutOutcome: @unchecked Sendable {
@@ -1193,6 +1443,9 @@ extension AppState {
                         wv.syncLayoutAndDocument(anchor: self.pendingScrollAnchor)
                         self.pendingScrollAnchor = nil
                     }
+                }
+                if !self.isRestoringNavigationSnapshot {
+                    self.scheduleNavigationStateSnapshotCommit(delayNs: 650_000_000)
                 }
             }
         }

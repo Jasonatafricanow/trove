@@ -164,10 +164,18 @@ struct VideoKeyframeRecord: Codable, Hashable, Sendable {
     let itemId: String
     let timestampSeconds: Double
     let row: Int
+    var frameIdx: Int? = nil
+    var isShotCut: Bool? = nil
+
+    var resolvedFrameIdx: Int { frameIdx ?? row }
+
+    var vecUid: UInt64 {
+        TroveVecIndexHandle.keyframeUid(assetId: itemId, frameIdx: resolvedFrameIdx)
+    }
 }
 
 struct VideoKeyframeIndexMeta: Codable, Sendable {
-    var version: Int = 1
+    var version: Int = 2
     var modelId: String
     var dim: Int
     var frames: [VideoKeyframeRecord]
@@ -181,6 +189,122 @@ struct VideoKeyframeHit: Identifiable, Hashable, Sendable {
     let timestampSeconds: Double
     let cosine: Float
     let probability: Float
+}
+
+/// Interactive reference term for positive/negative visual recipe retrieval (`w₁·A + w₂·B - w₃·C`).
+struct VisualRecipeEntry: Identifiable, Hashable, Sendable {
+    var id: String { itemId }
+    let itemId: String
+    var itemIdx: UInt32?
+    var displayName: String
+    var thumbPath: String?
+    /// Signed weight in `[-1.5, +1.5]` (positive adds visual traits, negative suppresses them).
+    var weight: Float
+
+    var isPositive: Bool { weight >= 0 }
+    var magnitude: Float { abs(weight) }
+}
+
+struct VisualRecipeSearchOutput: Sendable {
+    let hits: [SemanticHit]
+    let missingItemIds: [String]
+}
+
+/// Per-window session state holding active positive/negative visual recipe terms (`w₁·A + w₂·B - w₃·C`).
+@MainActor
+final class VisualRecipeSessionStore: ObservableObject {
+    @Published var entries: [VisualRecipeEntry] = []
+    @Published var textOverlay: String = ""
+    @Published var textWeight: Float = 0.35
+    @Published var excludeInputItems: Bool = true
+    @Published var isSearching: Bool = false
+    @Published var lastMissingCount: Int = 0
+    @Published var lastResultCount: Int? = nil
+
+    private final class WeakBox {
+        weak var owner: AppState?
+        let store: VisualRecipeSessionStore
+
+        init(owner: AppState, store: VisualRecipeSessionStore) {
+            self.owner = owner
+            self.store = store
+        }
+    }
+
+    private static var storesByOwner: [ObjectIdentifier: WeakBox] = [:]
+
+    static func store(for appState: AppState) -> VisualRecipeSessionStore {
+        storesByOwner = storesByOwner.filter { $0.value.owner != nil }
+        let key = ObjectIdentifier(appState)
+        if let existing = storesByOwner[key] {
+            return existing.store
+        }
+        let created = VisualRecipeSessionStore()
+        storesByOwner[key] = WeakBox(owner: appState, store: created)
+        return created
+    }
+
+    var hasActiveTerms: Bool {
+        entries.contains { abs($0.weight) > 0.01 }
+            || !textOverlay.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func upsertEntry(itemId: String, itemIdx: UInt32?, displayName: String, thumbPath: String?, weight: Float) {
+        let clamped = max(-1.5, min(1.5, weight))
+        if let idx = entries.firstIndex(where: { $0.itemId == itemId }) {
+            entries[idx].weight = clamped
+            entries[idx].itemIdx = itemIdx ?? entries[idx].itemIdx
+            if !displayName.isEmpty { entries[idx].displayName = displayName }
+            if let thumbPath, !thumbPath.isEmpty { entries[idx].thumbPath = thumbPath }
+        } else {
+            entries.append(VisualRecipeEntry(
+                itemId: itemId,
+                itemIdx: itemIdx,
+                displayName: displayName.isEmpty ? itemId : displayName,
+                thumbPath: thumbPath,
+                weight: clamped
+            ))
+        }
+    }
+
+    func setSign(itemId: String, positive: Bool) {
+        guard let idx = entries.firstIndex(where: { $0.itemId == itemId }) else { return }
+        let mag = max(0.1, abs(entries[idx].weight))
+        entries[idx].weight = positive ? mag : -mag
+    }
+
+    func setMagnitude(itemId: String, magnitude: Float) {
+        guard let idx = entries.firstIndex(where: { $0.itemId == itemId }) else { return }
+        let mag = max(0.1, min(1.5, magnitude))
+        entries[idx].weight = entries[idx].isPositive ? mag : -mag
+    }
+
+    func removeEntry(itemId: String) {
+        entries.removeAll { $0.itemId == itemId }
+    }
+
+    func clear() {
+        entries.removeAll()
+        textOverlay = ""
+        textWeight = 0.35
+        lastMissingCount = 0
+        lastResultCount = nil
+    }
+
+    var formulaSummary: String {
+        let letters = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        var parts: [String] = []
+        for (i, entry) in entries.prefix(8).enumerated() {
+            let sym = i < letters.count ? letters[i] : "#\(i + 1)"
+            let sign = entry.isPositive ? "+" : "-"
+            parts.append(String(format: "%@%.1f·%@", sign, entry.magnitude, sym))
+        }
+        let cleanText = textOverlay.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanText.isEmpty && textWeight > 0.01 {
+            parts.append(String(format: "+%.2f·\"%@\"", textWeight, String(cleanText.prefix(16))))
+        }
+        return parts.joined(separator: " ")
+    }
 }
 
 struct SemanticNearDuplicateCluster: Identifiable, Hashable, Sendable {
@@ -204,6 +328,7 @@ final class SemanticSearchEngine: ObservableObject {
     @Published var indexedVideoKeyframeCount: Int = 0
     @Published var isIndexingVideoKeyframes: Bool = false
     @Published var isRustVecIndexActive: Bool = false
+    @Published var isRustKeyframeVecIndexActive: Bool = false
     @Published var lastMatchedTimestampById: [String: Double] = [:]
 
     let runtime = SemanticCoreMLRuntime()
@@ -223,16 +348,26 @@ final class SemanticSearchEngine: ObservableObject {
     private var buildTask: Task<Void, Never>?
     private var silentSaveWork: DispatchWorkItem?
     private var silentDirtyDir: URL?
+    private var silentVideoDirtyDir: URL?
 
     private nonisolated static let vecIndexFileNames: [String] = [
         "header.bin", "uids.bin", "bits.bin", "scales.bin", "int8.bin", "wal.bin",
     ]
 
-    // Video keyframe semantic vectors (8-16 frames per video)
+    // Video keyframe semantic vectors migrated to partitioned Rust mmap VecIndex
+    // (`STATE_DIR/semantic/<libKey>/keyframes/`, UID = `keyframeUid(assetId:frameIdx:)`)
+    // so Swift never holds a resident float32 `videoFrameMatrix` in heap RAM.
     private var videoFrames: [VideoKeyframeRecord] = []
-    private var videoFrameMatrix: [Float] = []
+    private var videoFramesByItemId: [String: [VideoKeyframeRecord]] = [:]
+    private var keyframeUidToRecord: [UInt64: VideoKeyframeRecord] = [:]
+    private var keyframeVecIndex: TroveVecIndexHandle?
+    private var videoFrameMatrix: [Float] = [] // empty whenever `keyframeVecIndex != nil`
     private var videoIndexedStamps: [String: String] = [:]
     private var videoTask: Task<Void, Never>?
+
+    nonisolated static func keyframesDirectory(for semanticDir: URL) -> URL {
+        semanticDir.appendingPathComponent("keyframes", isDirectory: true)
+    }
 
     nonisolated static var supportedVideoExts: Set<String> {
         AssetTaxonomy.videoExts
@@ -265,6 +400,7 @@ final class SemanticSearchEngine: ObservableObject {
         silentSaveWork?.cancel()
         silentSaveWork = nil
         silentDirtyDir = nil
+        silentVideoDirtyDir = nil
         buildTask?.cancel()
         buildTask = nil
         isBuilding = false
@@ -285,6 +421,9 @@ final class SemanticSearchEngine: ObservableObject {
                 vecIndex = nil
                 uidToItemId = [:]
                 videoFrames = []
+                videoFramesByItemId = [:]
+                keyframeUidToRecord = [:]
+                keyframeVecIndex = nil
                 videoFrameMatrix = []
                 videoIndexedStamps = [:]
             }
@@ -293,6 +432,7 @@ final class SemanticSearchEngine: ObservableObject {
             lastBuiltAt = nil
             indexedVideoKeyframeCount = 0
             isRustVecIndexActive = false
+            isRustKeyframeVecIndexActive = false
             lastMatchedTimestampById.removeAll()
             return
         }
@@ -307,7 +447,7 @@ final class SemanticSearchEngine: ObservableObject {
 
         Task { @MainActor [weak self] in
             let loaded = await Task.detached(priority: .utility) {
-                (Self.loadOrMigrateStore(dir: dir), Self.readVideoKeyframesFromDisk(dir: dir))
+                (Self.loadOrMigrateStore(dir: dir), Self.loadOrMigrateVideoKeyframes(dir: dir))
             }.value
             guard let self else { return }
 
@@ -331,10 +471,16 @@ final class SemanticSearchEngine: ObservableObject {
                 }
                 if let vid = loaded.1 {
                     self.videoFrames = vid.meta.frames
+                    self.videoFramesByItemId = vid.byItem
+                    self.keyframeUidToRecord = vid.uidMap
+                    self.keyframeVecIndex = vid.vecIndex
                     self.videoFrameMatrix = vid.matrix
                     self.videoIndexedStamps = vid.meta.indexedVideoStamps
                 } else {
                     self.videoFrames = []
+                    self.videoFramesByItemId = [:]
+                    self.keyframeUidToRecord = [:]
+                    self.keyframeVecIndex = nil
                     self.videoFrameMatrix = []
                     self.videoIndexedStamps = [:]
                 }
@@ -354,6 +500,7 @@ final class SemanticSearchEngine: ObservableObject {
                 self.isRustVecIndexActive = false
             }
             self.indexedVideoKeyframeCount = loaded.1?.meta.frames.count ?? 0
+            self.isRustKeyframeVecIndexActive = loaded.1?.vecIndex != nil
         }
     }
 
@@ -394,6 +541,115 @@ final class SemanticSearchEngine: ObservableObject {
         return out
     }
 
+    /// Thread-safe read-only handle used off-MainActor (e.g. `SmartCullingEngine` burst clustering)
+    /// to fetch SigLIP 2 vectors transparently from in-memory RAM, Rust mmap/WAL `VecIndex`, or
+    /// legacy `embs.bin` while keeping memory strictly `O(|itemIds| * dim)`.
+    struct VectorReadSnapshot: Sendable {
+        let dim: Int
+        fileprivate let itemEntries: [String: SemanticIndexEntry]
+        fileprivate let embMatrix: [Float]
+        fileprivate let vecIndex: TroveVecIndexHandle?
+        fileprivate let cacheDir: URL?
+
+        var isEmpty: Bool {
+            dim <= 0 || (itemEntries.isEmpty && vecIndex == nil)
+        }
+
+        func vectorMatrix(for itemIds: [String]) -> (ids: [String], matrix: [Float], dim: Int) {
+            guard dim > 0, !itemIds.isEmpty else { return ([], [], dim) }
+            var outIds: [String] = []
+            var outMat: [Float] = []
+            outIds.reserveCapacity(itemIds.count)
+            outMat.reserveCapacity(itemIds.count * dim)
+
+            var seen = Set<String>()
+            seen.reserveCapacity(itemIds.count)
+            var uniqueIds: [String] = []
+            uniqueIds.reserveCapacity(itemIds.count)
+            for iid in itemIds where !iid.isEmpty && seen.insert(iid).inserted {
+                uniqueIds.append(iid)
+            }
+
+            // Batch dequantize from Rust mmap VecIndex in 1 C-ABI roundtrip per 2048 UIDs.
+            var vecBatchByUid: [UInt64: [Float]] = [:]
+            if let activeVec = vecIndex {
+                var needBatchUids: [UInt64] = []
+                needBatchUids.reserveCapacity(uniqueIds.count)
+                for iid in uniqueIds {
+                    if let entry = itemEntries[iid] {
+                        let start = entry.row * dim
+                        let end = start + dim
+                        if start >= 0 && end <= embMatrix.count {
+                            continue
+                        }
+                    }
+                    needBatchUids.append(TroveLibraryHandle.itemUid(forId: iid))
+                }
+                if !needBatchUids.isEmpty {
+                    vecBatchByUid = activeVec.getVectorsBatch(uids: needBatchUids)
+                }
+            }
+
+            var legacyFile: FileHandle? = nil
+            var legacyFileTried = false
+            defer { try? legacyFile?.close() }
+
+            for iid in uniqueIds {
+                if let entry = itemEntries[iid] {
+                    let start = entry.row * dim
+                    let end = start + dim
+                    if start >= 0 && end <= embMatrix.count {
+                        outIds.append(iid)
+                        outMat.append(contentsOf: embMatrix[start..<end])
+                        continue
+                    }
+                }
+                if !vecBatchByUid.isEmpty {
+                    let uid = TroveLibraryHandle.itemUid(forId: iid)
+                    if let vec = vecBatchByUid[uid], vec.count == dim {
+                        outIds.append(iid)
+                        outMat.append(contentsOf: vec)
+                        continue
+                    }
+                }
+                if let entry = itemEntries[iid], let dir = cacheDir {
+                    if !legacyFileTried {
+                        legacyFileTried = true
+                        legacyFile = try? FileHandle(forReadingFrom: dir.appendingPathComponent("embs.bin"))
+                    }
+                    if let fh = legacyFile {
+                        let byteOffset = UInt64(entry.row) * UInt64(dim) * 4
+                        let byteCount = dim * 4
+                        if (try? fh.seek(toOffset: byteOffset)) != nil,
+                           let data = try? fh.read(upToCount: byteCount),
+                           data.count == byteCount
+                        {
+                            var rowVec = [Float](repeating: 0, count: dim)
+                            rowVec.withUnsafeMutableBytes { dst in
+                                _ = data.copyBytes(to: dst)
+                            }
+                            outIds.append(iid)
+                            outMat.append(contentsOf: rowVec)
+                        }
+                    }
+                }
+            }
+            return (outIds, outMat, dim)
+        }
+    }
+
+    func vectorReadSnapshot() -> VectorReadSnapshot {
+        storeLock.withLock {
+            VectorReadSnapshot(
+                dim: embDim,
+                itemEntries: itemEntries,
+                embMatrix: embMatrix,
+                vecIndex: vecIndex,
+                cacheDir: cacheDir
+            )
+        }
+    }
+
     func matrixSnapshot() -> (ids: [String], matrix: [Float], dim: Int) {
         let (ids, mat, d, dir) = storeLock.withLock { (rowIds, embMatrix, embDim, cacheDir) }
         if !mat.isEmpty || ids.isEmpty || d <= 0 {
@@ -408,6 +664,68 @@ final class SemanticSearchEngine: ObservableObject {
             return (ids, disk, d)
         }
         return (ids, mat, d)
+    }
+
+    // MARK: - Multimodal Spatial Context Resolution (PBR / HDRI / 3D)
+
+    private nonisolated static let spatialCandidateExts: Set<String> = [
+        "hdr", "exr", "pic", "rgbe",
+        "sbsar", "sbs", "mtlx", "mtl", "mat",
+        "usdz", "usd", "usda", "usdc", "glb", "gltf", "obj", "stl", "dae", "fbx",
+        "ply", "abc", "blend", "c4d", "max", "ma", "mb", "zpr", "ztl", "splat", "vdb",
+        "3dm", "skp", "step", "stp", "iges", "igs",
+    ]
+
+    /// Resolves real `AssetTraits` and compound `AssetMemberRecord`s for `encodeAssetSync`.
+    /// Uses `cardMeta` (from batch `trove_items_card_meta_slab`) + extension gating so ordinary
+    /// 2D raster assets incur zero extra `itemDetailDict` calls on 500k libraries, while 100% of
+    /// PBR material bundles, HDRI 360° environments, and 3D scenes activate multi-view pooling.
+    nonisolated static func resolveMultimodalContext(
+        lib: TroveLibraryHandle?,
+        itemIdx: UInt32,
+        ext: String,
+        cardMeta: WallCardMeta? = nil,
+        checkCardMetaSlabIfNil: Bool = false
+    ) -> (traits: AssetTraits, members: [AssetMemberRecord]) {
+        guard let lib else { return ([], []) }
+        let normExt = AICoreMLSupport.normalizedExtension(ext)
+        let resolvedCardMeta: WallCardMeta? = {
+            if let cardMeta { return cardMeta }
+            guard checkCardMetaSlabIfNil else { return nil }
+            return lib.itemsCardMetaSlab(itemIndices: [itemIdx], fieldsMask: CardMetaSlabMask.compound).first ?? nil
+        }()
+
+        let isCompoundSpatial = (resolvedCardMeta?.compoundKind == .pbrMaterialSet)
+            || (resolvedCardMeta?.compoundKind == .model3dBundle)
+            || ((resolvedCardMeta?.memberCount ?? 0) > 1 && spatialCandidateExts.contains(normExt))
+        let isPotentialSpatial = isCompoundSpatial
+            || spatialCandidateExts.contains(normExt)
+            || LightboxMediaKind.isInteractiveModel3DExt(normExt)
+
+        guard isPotentialSpatial else {
+            return ([], [])
+        }
+
+        guard let detail = lib.itemDetailDict(itemIdx: itemIdx) else {
+            var fallbackTraits: AssetTraits = []
+            if resolvedCardMeta?.compoundKind == .pbrMaterialSet {
+                fallbackTraits.insert(.pbrMaterial)
+            } else if resolvedCardMeta?.compoundKind == .model3dBundle {
+                fallbackTraits.insert(.scene3D)
+            }
+            return (fallbackTraits, [])
+        }
+
+        var traits = TroveLibraryHandle.parseTraits(from: detail)
+        let ckind = TroveLibraryHandle.parseCompoundKind(from: detail)
+        if ckind == .pbrMaterialSet || resolvedCardMeta?.compoundKind == .pbrMaterialSet {
+            traits.insert(.pbrMaterial)
+        }
+        if ckind == .model3dBundle || resolvedCardMeta?.compoundKind == .model3dBundle {
+            traits.insert(.scene3D)
+        }
+        let members = TroveLibraryHandle.parseMembers(from: detail)
+        return (traits, members)
     }
 
     // MARK: - Multimodal Asset Encoding (Video Multi-Keyframe Mean + PDF Page 1 + QuickLook)
@@ -545,7 +863,29 @@ final class SemanticSearchEngine: ObservableObject {
         )
     }
 
-    // MARK: - Scope-Aware Semantic Search, RoI Crop Search & Video Keyframe Search
+    private struct KeyframeSearchSnapshot: Sendable {
+        let vecIndex: TroveVecIndexHandle?
+        let uidToRecord: [UInt64: VideoKeyframeRecord]
+        let byItemId: [String: [VideoKeyframeRecord]]
+        let frames: [VideoKeyframeRecord]
+        let legacyMatrix: [Float]
+
+        var isEmpty: Bool {
+            frames.isEmpty && vecIndex == nil
+        }
+    }
+
+    private func makeKeyframeSnapshotLocked() -> KeyframeSearchSnapshot {
+        KeyframeSearchSnapshot(
+            vecIndex: keyframeVecIndex,
+            uidToRecord: keyframeUidToRecord,
+            byItemId: videoFramesByItemId,
+            frames: videoFrames,
+            legacyMatrix: videoFrameMatrix
+        )
+    }
+
+    // MARK: - Scope-Aware Semantic Search, RoI Crop Search, Recipe Search & Video Keyframe Search
 
     func search(
         query: String,
@@ -562,10 +902,10 @@ final class SemanticSearchEngine: ObservableObject {
         let negText = negativeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !posText.isEmpty || referenceItemIdx != nil else { return [] }
 
-        let (snapshotMatrix, snapshotIds, activeVec, uidMap, d, scale, bias, vidFrames, vidMatrix) = storeLock.withLock {
-            (embMatrix, rowIds, vecIndex, uidToItemId, embDim, logitScale, logitBias, videoFrames, videoFrameMatrix)
+        let (snapshotMatrix, snapshotIds, activeVec, uidMap, d, scale, bias, kfSnap) = storeLock.withLock {
+            (embMatrix, rowIds, vecIndex, uidToItemId, embDim, logitScale, logitBias, makeKeyframeSnapshotLocked())
         }
-        guard (!snapshotIds.isEmpty || activeVec != nil || !vidFrames.isEmpty), d > 0 else {
+        guard (!snapshotIds.isEmpty || activeVec != nil || !kfSnap.isEmpty), d > 0 else {
             return []
         }
 
@@ -595,12 +935,22 @@ final class SemanticSearchEngine: ObservableObject {
             if refId != nil {
                 var imgVec = existingRefVec
                 if imgVec == nil, (refOrigPath != nil || refThumbPath != nil) {
+                    let multimodal = referenceItemIdx.map { rIdx in
+                        Self.resolveMultimodalContext(
+                            lib: lib,
+                            itemIdx: rIdx,
+                            ext: refExt,
+                            checkCardMetaSlabIfNil: true
+                        )
+                    } ?? (traits: [], members: [])
                     imgVec = try Self.encodeAssetSync(
                         runtime: rt,
                         originalPath: refOrigPath,
                         thumbPath: refThumbPath,
                         ext: refExt,
-                        packId: packId
+                        packId: packId,
+                        traits: multimodal.traits,
+                        members: multimodal.members
                     )
                 }
                 if let iv = imgVec {
@@ -637,8 +987,7 @@ final class SemanticSearchEngine: ObservableObject {
                     vecIndex: activeVec,
                     uidToItemId: uidMap,
                     queryVec: finalQ,
-                    vidFrames: vidFrames,
-                    vidMatrix: vidMatrix,
+                    kfSnap: kfSnap,
                     dim: d,
                     scale: scale,
                     bias: bias,
@@ -654,8 +1003,7 @@ final class SemanticSearchEngine: ObservableObject {
                 queryVec: finalQ,
                 snapshotIds: snapshotIds,
                 snapshotMatrix: snapshotMatrix,
-                vidFrames: vidFrames,
-                vidMatrix: vidMatrix,
+                kfSnap: kfSnap,
                 dim: d,
                 scale: scale,
                 bias: bias,
@@ -664,6 +1012,170 @@ final class SemanticSearchEngine: ObservableObject {
                 allowedIds: allowedIds,
                 sensitivity: sensitivity
             )
+        }.value
+    }
+
+    /// Positive/negative visual recipe search (`w₁·A + w₂·B - w₃·C` + optional normalized text overlay)
+    /// powered directly by Rust `TroveVecIndexHandle.recipeSearch` (zero Swift matrix allocation).
+    func recipeSearch(
+        terms: [(itemId: String, weight: Float)],
+        textQuery: String = "",
+        textWeight: Float = 0.35,
+        excludeTermIds: Bool = true,
+        allowedIds: Set<String>? = nil,
+        lexicalRankedIds: [String]? = nil,
+        sensitivity: SemanticSensitivity = .balanced,
+        packId: String = AIModelManager.semanticSigLIP2Id
+    ) async throws -> VisualRecipeSearchOutput {
+        let cleanTerms = terms.filter { !$0.itemId.isEmpty && $0.weight.isFinite && abs($0.weight) > 1e-4 }
+        let cleanText = textQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTerms.isEmpty || !cleanText.isEmpty else {
+            return VisualRecipeSearchOutput(hits: [], missingItemIds: [])
+        }
+
+        let (snapshotMatrix, snapshotIds, itemEntriesSnap, activeVec, uidMap, d, scale, bias, kfSnap) = storeLock.withLock {
+            (embMatrix, rowIds, itemEntries, vecIndex, uidToItemId, embDim, logitScale, logitBias, makeKeyframeSnapshotLocked())
+        }
+        guard (!snapshotIds.isEmpty || activeVec != nil), d > 0 else {
+            return VisualRecipeSearchOutput(hits: [], missingItemIds: cleanTerms.map(\.itemId))
+        }
+
+        let rt = self.runtime
+        let cap = sensitivity.maxResults
+
+        return try await Task.detached(priority: .userInitiated) {
+            var textVec: [Float]? = nil
+            if !cleanText.isEmpty && textWeight.isFinite && abs(textWeight) > 1e-4 {
+                let encoded = try rt.encodeQueryText(cleanText, packId: packId)
+                if encoded.count == d {
+                    textVec = encoded
+                }
+            }
+
+            var inputIdByUid: [UInt64: String] = [:]
+            inputIdByUid.reserveCapacity(cleanTerms.count)
+            var recipeTerms: [TroveVecRecipeTerm] = []
+            recipeTerms.reserveCapacity(cleanTerms.count)
+            for t in cleanTerms {
+                let uid = TroveLibraryHandle.itemUid(forId: t.itemId)
+                inputIdByUid[uid] = t.itemId
+                recipeTerms.append(TroveVecRecipeTerm(itemUid: uid, weight: t.weight))
+            }
+
+            if let activeVec, !uidMap.isEmpty {
+                let allowedUids: [UInt64]? = allowedIds.map { set in
+                    set.compactMap { $0.isEmpty ? nil : TroveLibraryHandle.itemUid(forId: $0) }
+                }
+                var lexIdByUid: [UInt64: String] = [:]
+                let lexUids: [UInt64]? = lexicalRankedIds.flatMap { ids in
+                    guard !ids.isEmpty else { return nil }
+                    var out: [UInt64] = []
+                    out.reserveCapacity(ids.count)
+                    for iid in ids where !iid.isEmpty {
+                        let u = TroveLibraryHandle.itemUid(forId: iid)
+                        out.append(u)
+                        lexIdByUid[u] = iid
+                    }
+                    return out.isEmpty ? nil : out
+                }
+
+                let res = activeVec.recipeSearch(
+                    terms: recipeTerms,
+                    textVec: textVec,
+                    textWeight: textVec != nil ? textWeight : 0.0,
+                    excludeTermUids: excludeTermIds,
+                    topK: cap,
+                    coarseK: max(1024, cap * 4),
+                    minScore: nil,
+                    allowedUids: allowedUids,
+                    lexicalUids: lexUids,
+                    rrfK: 60.0,
+                    vecWeight: 1.15,
+                    lexWeight: 0.85
+                )
+
+                let missingIds: [String] = res.missingUids.compactMap { inputIdByUid[$0] }
+                let hasImageTerms = cleanTerms.count > missingIds.count
+                let minImgCos: Float = sensitivity == .strict ? 0.45 : (sensitivity == .balanced ? 0.30 : 0.16)
+
+                var outHits: [SemanticHit] = []
+                outHits.reserveCapacity(min(cap, res.hits.count))
+                var seen = Set<String>()
+                for rh in res.hits {
+                    guard let iid = uidMap[rh.itemUid] ?? lexIdByUid[rh.itemUid], !iid.isEmpty else { continue }
+                    if let allowedIds, !allowedIds.contains(iid) { continue }
+                    guard seen.insert(iid).inserted else { continue }
+                    let cos = rh.cosine ?? rh.score
+                    if hasImageTerms && cos < minImgCos && outHits.count >= 16 {
+                        continue
+                    }
+                    let prob: Float = hasImageTerms
+                        ? max(0, min(1, (cos - 0.15) / 0.85))
+                        : Float(1.0 / (1.0 + exp(-(scale * Double(cos) + bias))))
+                    outHits.append(SemanticHit(id: iid, cosine: cos, probability: prob))
+                    if outHits.count >= cap { break }
+                }
+                return VisualRecipeSearchOutput(hits: outHits, missingItemIds: missingIds)
+            }
+
+            // Legacy float32 fallback when Rust VecIndex is unavailable.
+            var acc = [Double](repeating: 0, count: d)
+            var missingIds: [String] = []
+            var usedAny = false
+            for t in cleanTerms {
+                guard let entry = itemEntriesSnap[t.itemId],
+                      entry.row >= 0,
+                      (entry.row + 1) * d <= snapshotMatrix.count
+                else {
+                    missingIds.append(t.itemId)
+                    continue
+                }
+                let start = entry.row * d
+                let w = Double(t.weight)
+                for i in 0..<d {
+                    acc[i] += w * Double(snapshotMatrix[start + i])
+                }
+                usedAny = true
+            }
+            if let tv = textVec {
+                let tw = Double(textWeight)
+                for i in 0..<d {
+                    acc[i] += tw * Double(tv[i])
+                }
+                usedAny = true
+            }
+            guard usedAny else {
+                return VisualRecipeSearchOutput(hits: [], missingItemIds: missingIds)
+            }
+            var normSq: Double = 0
+            for v in acc { normSq += v * v }
+            guard normSq > 1e-12 else {
+                return VisualRecipeSearchOutput(hits: [], missingItemIds: missingIds)
+            }
+            let invNorm = 1.0 / sqrt(normSq)
+            let qVec = acc.map { Float($0 * invNorm) }
+
+            let excluded = excludeTermIds ? Set(cleanTerms.map(\.itemId)) : Set<String>()
+            let effectiveAllowed: Set<String>? = {
+                if excluded.isEmpty { return allowedIds }
+                if let allowedIds { return allowedIds.subtracting(excluded) }
+                return Set(snapshotIds).subtracting(excluded)
+            }()
+
+            let hits = Self.scoreAndFilterMatrix(
+                queryVec: qVec,
+                snapshotIds: snapshotIds,
+                snapshotMatrix: snapshotMatrix,
+                kfSnap: kfSnap,
+                dim: d,
+                scale: scale,
+                bias: bias,
+                isImageQuery: cleanTerms.count > missingIds.count,
+                negScaleFactor: 0.85,
+                allowedIds: effectiveAllowed,
+                sensitivity: sensitivity
+            )
+            return VisualRecipeSearchOutput(hits: hits, missingItemIds: missingIds)
         }.value
     }
 
@@ -683,8 +1195,8 @@ final class SemanticSearchEngine: ObservableObject {
               let path = lib.originalPath(itemIdx: itemIdx) ?? lib.thumbPath(itemIdx: itemIdx)
         else { return [] }
 
-        let (snapshotMatrix, snapshotIds, activeVec, uidMap, d, scale, bias, vidFrames, vidMatrix) = storeLock.withLock {
-            (embMatrix, rowIds, vecIndex, uidToItemId, embDim, logitScale, logitBias, videoFrames, videoFrameMatrix)
+        let (snapshotMatrix, snapshotIds, activeVec, uidMap, d, scale, bias, kfSnap) = storeLock.withLock {
+            (embMatrix, rowIds, vecIndex, uidToItemId, embDim, logitScale, logitBias, makeKeyframeSnapshotLocked())
         }
         guard (!snapshotIds.isEmpty || activeVec != nil), d > 0 else { return [] }
 
@@ -710,8 +1222,7 @@ final class SemanticSearchEngine: ObservableObject {
                     vecIndex: activeVec,
                     uidToItemId: uidMap,
                     queryVec: qVec,
-                    vidFrames: vidFrames,
-                    vidMatrix: vidMatrix,
+                    kfSnap: kfSnap,
                     dim: d,
                     scale: scale,
                     bias: bias,
@@ -727,8 +1238,7 @@ final class SemanticSearchEngine: ObservableObject {
                 queryVec: qVec,
                 snapshotIds: snapshotIds,
                 snapshotMatrix: snapshotMatrix,
-                vidFrames: vidFrames,
-                vidMatrix: vidMatrix,
+                kfSnap: kfSnap,
                 dim: d,
                 scale: scale,
                 bias: bias,
@@ -745,8 +1255,7 @@ final class SemanticSearchEngine: ObservableObject {
         vecIndex: TroveVecIndexHandle,
         uidToItemId: [UInt64: String],
         queryVec: [Float],
-        vidFrames: [VideoKeyframeRecord],
-        vidMatrix: [Float],
+        kfSnap: KeyframeSearchSnapshot,
         dim d: Int,
         scale: Double,
         bias: Double,
@@ -792,13 +1301,13 @@ final class SemanticSearchEngine: ObservableObject {
             lexWeight: 0.85
         )
 
-        // Optional video keyframe timestamp enrichment (small matrix)
+        // Optional video keyframe timestamp enrichment via partitioned Rust mmap VecIndex
         let bestVideoById = Self.bestVideoKeyframeScores(
             queryVec: queryVec,
-            vidFrames: vidFrames,
-            vidMatrix: vidMatrix,
+            kfSnap: kfSnap,
             dim: d,
-            allowedIds: allowedIds
+            allowedIds: allowedIds,
+            limit: max(64, cap)
         )
 
         let hasLexical = (lexUids != nil)
@@ -888,8 +1397,7 @@ final class SemanticSearchEngine: ObservableObject {
         queryVec: [Float],
         snapshotIds: [String],
         snapshotMatrix: [Float],
-        vidFrames: [VideoKeyframeRecord],
-        vidMatrix: [Float],
+        kfSnap: KeyframeSearchSnapshot,
         dim d: Int,
         scale: Double,
         bias: Double,
@@ -923,10 +1431,10 @@ final class SemanticSearchEngine: ObservableObject {
         // Fold video keyframe hits (retaining highest-scoring frame's timestampSeconds per video).
         for (iid, v) in Self.bestVideoKeyframeScores(
             queryVec: queryVec,
-            vidFrames: vidFrames,
-            vidMatrix: vidMatrix,
+            kfSnap: kfSnap,
             dim: d,
-            allowedIds: allowedIds
+            allowedIds: allowedIds,
+            limit: max(64, sensitivity.maxResults)
         ) {
             if let prev = bestById[iid] {
                 if v.cosine > prev.cosine {
@@ -1024,15 +1532,60 @@ final class SemanticSearchEngine: ObservableObject {
 
     nonisolated private static func bestVideoKeyframeScores(
         queryVec: [Float],
-        vidFrames: [VideoKeyframeRecord],
-        vidMatrix: [Float],
+        kfSnap: KeyframeSearchSnapshot,
         dim d: Int,
-        allowedIds: Set<String>?
+        allowedIds: Set<String>?,
+        limit: Int = 128
     ) -> [String: (cosine: Float, ts: Double)] {
-        let vn = vidFrames.count
-        guard vn > 0, d > 0, vidMatrix.count == vn * d, queryVec.count == d else { return [:] }
+        guard d > 0, queryVec.count == d, !kfSnap.isEmpty else { return [:] }
+
+        // Primary path: partitioned Rust mmap VecIndex (`STATE_DIR/semantic/<libKey>/keyframes/`)
+        // — zero Swift float32 matrix resident in RAM.
+        if let kfVec = kfSnap.vecIndex, !kfSnap.uidToRecord.isEmpty {
+            let allowedKfUids: [UInt64]? = allowedIds.map { set in
+                var out: [UInt64] = []
+                for (iid, recs) in kfSnap.byItemId where set.contains(iid) {
+                    for rec in recs {
+                        out.append(rec.vecUid)
+                    }
+                }
+                return out
+            }
+            if let allowedKfUids, allowedKfUids.isEmpty {
+                return [:]
+            }
+            let topK = min(2048, max(128, limit * 8))
+            let coarseK = min(16_384, max(512, topK * 4))
+            let hits = kfVec.searchScopedRRF(
+                queryVec: queryVec,
+                topK: topK,
+                coarseK: coarseK,
+                minScore: nil,
+                allowedUids: allowedKfUids,
+                lexicalUids: nil,
+                rrfK: 60.0,
+                vecWeight: 1.0,
+                lexWeight: 0.0
+            )
+            var bestById: [String: (cosine: Float, ts: Double)] = [:]
+            for h in hits {
+                guard let rec = kfSnap.uidToRecord[h.itemUid] else { continue }
+                if let allowedIds, !allowedIds.contains(rec.itemId) { continue }
+                let sc = h.cosine ?? h.score
+                if let prev = bestById[rec.itemId] {
+                    if sc > prev.cosine { bestById[rec.itemId] = (sc, rec.timestampSeconds) }
+                } else {
+                    bestById[rec.itemId] = (sc, rec.timestampSeconds)
+                }
+            }
+            return bestById
+        }
+
+        // Legacy fallback when Rust keyframe VecIndex is unavailable.
+        let vn = kfSnap.frames.count
+        guard vn > 0, kfSnap.legacyMatrix.count == vn * d else { return [:] }
         var vScores = [Float](repeating: 0, count: vn)
-        vidMatrix.withUnsafeBufferPointer { mPtr in
+        kfSnap.legacyMatrix.withUnsafeBufferPointer { mPtr in
             queryVec.withUnsafeBufferPointer { qPtr in
                 vScores.withUnsafeMutableBufferPointer { oPtr in
                     guard let mp = mPtr.baseAddress, let qp = qPtr.baseAddress, let op = oPtr.baseAddress else { return }
@@ -1042,7 +1595,7 @@ final class SemanticSearchEngine: ObservableObject {
         }
         var bestById: [String: (cosine: Float, ts: Double)] = [:]
         for i in 0..<vn {
-            let rec = vidFrames[i]
+            let rec = kfSnap.frames[i]
             if let allowedIds, !allowedIds.contains(rec.itemId) { continue }
             let sc = vScores[i]
             if let prev = bestById[rec.itemId] {
@@ -1120,57 +1673,417 @@ final class SemanticSearchEngine: ObservableObject {
         return box.lock.withLock { box.frames }
     }
 
-    /// Extracts `frameCount` (clamped to 8...16) evenly-spaced keyframes from a local video file or Apple Photos asset
-    /// and encodes each frame via SigLIP 2 ANE.
+    /// Downsamples a `CGImage` into a compact 32×32 normalized luminance vector for ultra-fast
+    /// frame-difference shot-cut detection (`vDSP` L1 MAD).
+    nonisolated private static func lumaFingerprint32x32(_ cgImage: CGImage) -> [Float]? {
+        let side = 32
+        var gray = [UInt8](repeating: 0, count: side * side)
+        let cs = CGColorSpaceCreateDeviceGray()
+        let ok: Bool = gray.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: side,
+                      height: side,
+                      bitsPerComponent: 8,
+                      bytesPerRow: side,
+                      space: cs,
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  )
+            else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard ok else { return nil }
+        var out = [Float](repeating: 0, count: side * side)
+        vDSP_vfltu8(gray, 1, &out, 1, vDSP_Length(out.count))
+        var inv255: Float = 1.0 / 255.0
+        vDSP_vsmul(out, 1, &inv255, &out, 1, vDSP_Length(out.count))
+        return out
+    }
+
+    nonisolated private static func meanAbsDiff(_ a: [Float], _ b: [Float]) -> Float {
+        guard a.count == b.count, !a.isEmpty else { return 0 }
+        var diff = [Float](repeating: 0, count: a.count)
+        vDSP_vsub(b, 1, a, 1, &diff, 1, vDSP_Length(a.count))
+        vDSP_vabs(diff, 1, &diff, 1, vDSP_Length(a.count))
+        var mean: Float = 0
+        vDSP_meanv(diff, 1, &mean, vDSP_Length(a.count))
+        return mean.isFinite ? mean : 0
+    }
+
+    /// Lightweight two-pass shot-cut keyframe extractor:
+    /// Pass 1 probes dense 96×96 luma frames and detects scene-cut peaks via 32×32 `vDSP` frame difference.
+    /// Pass 2 decodes ONLY the winning `targetCount` timestamps (shot cuts + uniform coverage fill) at `maxDimension`.
+    nonisolated static func extractShotCutKeyframeImages(
+        videoPath: String,
+        targetCount: Int = 10,
+        maxDimension: Int = 512
+    ) async throws -> [(timestampSeconds: Double, image: CGImage, isShotCut: Bool)] {
+        if TroveBackgroundScheduler.shouldSkipCloudOnlyAssets && ICloudPlatformService.isDataless(path: videoPath) {
+            return []
+        }
+        let count = max(1, min(16, targetCount))
+        guard let asset = await Self.resolveAVAsset(for: videoPath) else { return [] }
+        let durCM = try await asset.load(.duration)
+        let duration = CMTimeGetSeconds(durCM)
+        guard duration.isFinite, duration > 0.25 else { return [] }
+
+        let selected: [(ts: Double, isShotCut: Bool)]
+        if count <= 2 || duration < 1.8 {
+            selected = (0..<count).map { k in
+                let frac = (Double(k) + 0.5) / Double(count)
+                let sec = max(0.05, min(duration - 0.05, duration * frac))
+                return (sec, false)
+            }
+        } else {
+            // Pass 1: Fast low-res luma scan for shot-boundary detection
+            let probeCount = min(48, max(count * 3, 18))
+            let probeGen = AVAssetImageGenerator(asset: asset)
+            probeGen.appliesPreferredTrackTransform = true
+            probeGen.maximumSize = CGSize(width: 96, height: 96)
+            let probeTol = CMTime(seconds: min(0.45, duration / Double(probeCount * 2)), preferredTimescale: 600)
+            probeGen.requestedTimeToleranceBefore = probeTol
+            probeGen.requestedTimeToleranceAfter = probeTol
+
+            let probeTimes: [CMTime] = (0..<probeCount).map { k in
+                let frac = 0.02 + 0.96 * (Double(k) / Double(max(1, probeCount - 1)))
+                return CMTime(seconds: max(0.04, min(duration - 0.04, duration * frac)), preferredTimescale: 600)
+            }
+
+            var probes: [(ts: Double, luma: [Float])] = []
+            probes.reserveCapacity(probeCount)
+            try await withTaskCancellationHandler {
+                for await item in probeGen.images(for: probeTimes) {
+                    try Task.checkCancellation()
+                    if case .success(requestedTime: let reqTime, image: let cgImg, actualTime: let actTime) = item,
+                       let fp = lumaFingerprint32x32(cgImg)
+                    {
+                        let rawSec = CMTimeGetSeconds(actTime)
+                        let fallbackSec = CMTimeGetSeconds(reqTime)
+                        let sec = rawSec.isFinite && rawSec >= 0 ? rawSec : (fallbackSec.isFinite ? fallbackSec : 0.0)
+                        probes.append((sec, fp))
+                    }
+                }
+            } onCancel: {
+                probeGen.cancelAllCGImageGeneration()
+            }
+            probes.sort { $0.ts < $1.ts }
+
+            if probes.count >= 4 {
+                var diffs: [(index: Int, ts: Double, score: Float)] = []
+                diffs.reserveCapacity(probes.count - 1)
+                var sum: Double = 0
+                var sumSq: Double = 0
+                for i in 1..<probes.count {
+                    let d = meanAbsDiff(probes[i - 1].luma, probes[i].luma)
+                    diffs.append((i, probes[i].ts, d))
+                    sum += Double(d)
+                    sumSq += Double(d * d)
+                }
+                let mean = sum / Double(max(1, diffs.count))
+                let variance = max(0.0, (sumSq / Double(max(1, diffs.count))) - mean * mean)
+                let threshold = Float(max(0.08, mean + 0.75 * sqrt(variance)))
+                let minGap = max(0.35, duration / Double(count * 2))
+
+                // Pick strongest scene-cut boundaries (local maxima above adaptive threshold)
+                let cutCap = max(1, min(count - 2, (count * 2) / 3))
+                var chosen: [(ts: Double, isShotCut: Bool)] = []
+                let rankedCuts = diffs
+                    .enumerated()
+                    .filter { (offset, entry) in
+                        guard entry.score >= threshold else { return false }
+                        let prevScore = offset > 0 ? diffs[offset - 1].score : 0
+                        let nextScore = offset + 1 < diffs.count ? diffs[offset + 1].score : 0
+                        return entry.score >= prevScore && entry.score >= nextScore
+                    }
+                    .map(\.element)
+                    .sorted { $0.score > $1.score }
+
+                for cut in rankedCuts {
+                    if chosen.count >= cutCap { break }
+                    if chosen.allSatisfy({ abs($0.ts - cut.ts) >= minGap }) {
+                        chosen.append((cut.ts, true))
+                    }
+                }
+
+                // Fill remaining slots using farthest-point temporal coverage over uniform anchors
+                let anchorCount = max(count * 2, 16)
+                let anchors: [Double] = (0..<anchorCount).map { k in
+                    let frac = (Double(k) + 0.5) / Double(anchorCount)
+                    return max(0.05, min(duration - 0.05, duration * frac))
+                }
+                while chosen.count < count {
+                    var bestAnchor: Double? = nil
+                    var bestDist: Double = -1
+                    for a in anchors {
+                        let minD = chosen.isEmpty ? Double.greatestFiniteMagnitude : chosen.map { abs($0.ts - a) }.min()!
+                        if minD > bestDist {
+                            bestDist = minD
+                            bestAnchor = a
+                        }
+                    }
+                    guard let picked = bestAnchor else { break }
+                    chosen.append((picked, false))
+                }
+                selected = chosen.sorted { $0.ts < $1.ts }
+            } else {
+                selected = (0..<count).map { k in
+                    let frac = (Double(k) + 0.5) / Double(count)
+                    let sec = max(0.05, min(duration - 0.05, duration * frac))
+                    return (sec, false)
+                }
+            }
+        }
+
+        // Pass 2: Decode only the winning keyframes at full target resolution
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: max(128, maxDimension), height: max(128, maxDimension))
+        let tol = CMTime(seconds: min(0.35, duration / Double(max(1, selected.count) * 3)), preferredTimescale: 600)
+        gen.requestedTimeToleranceBefore = tol
+        gen.requestedTimeToleranceAfter = tol
+
+        let times = selected.map { CMTime(seconds: $0.ts, preferredTimescale: 600) }
+        var isCutByKey: [Int: Bool] = [:]
+        for s in selected {
+            isCutByKey[Int((s.ts * 100.0).rounded())] = s.isShotCut
+        }
+
+        var framesOut: [(timestampSeconds: Double, image: CGImage, isShotCut: Bool)] = []
+        framesOut.reserveCapacity(selected.count)
+        try await withTaskCancellationHandler {
+            for await item in gen.images(for: times) {
+                try Task.checkCancellation()
+                if case .success(requestedTime: let reqTime, image: let cgImg, actualTime: _) = item {
+                    let sec = CMTimeGetSeconds(reqTime)
+                    let cleanSec = sec.isFinite ? sec : 0.0
+                    let key = Int((cleanSec * 100.0).rounded())
+                    let isCut = isCutByKey[key] ?? false
+                    framesOut.append((cleanSec, cgImg, isCut))
+                }
+            }
+        } onCancel: {
+            gen.cancelAllCGImageGeneration()
+        }
+        return framesOut
+    }
+
+    /// Extracts `frameCount` (clamped to 8...16) shot-cut + coverage keyframes from a local video file
+    /// or Apple Photos asset and encodes each frame via SigLIP 2 ANE.
+    nonisolated static func extractAndEncodeShotCutKeyframes(
+        videoPath: String,
+        frameCount: Int = 10,
+        runtime: SemanticCoreMLRuntime,
+        packId: String = AIModelManager.semanticSigLIP2Id
+    ) async throws -> [(timestampSeconds: Double, vector: [Float], isShotCut: Bool)] {
+        let count = max(8, min(16, frameCount))
+        let decoded = try await extractShotCutKeyframeImages(
+            videoPath: videoPath,
+            targetCount: count,
+            maxDimension: 512
+        )
+        var results: [(timestampSeconds: Double, vector: [Float], isShotCut: Bool)] = []
+        results.reserveCapacity(decoded.count)
+        for frame in decoded {
+            try Task.checkCancellation()
+            if let vec = try? runtime.encodeImage(cgImage: frame.image, packId: packId), !vec.isEmpty {
+                results.append((frame.timestampSeconds, vec, frame.isShotCut))
+            }
+        }
+        return results
+    }
+
+    /// Backward-compatible wrapper returning `(timestampSeconds, vector)` tuples.
     nonisolated static func extractAndEncodeVideoKeyframes(
         videoPath: String,
         frameCount: Int = 10,
         runtime: SemanticCoreMLRuntime,
         packId: String = AIModelManager.semanticSigLIP2Id
     ) async throws -> [(timestampSeconds: Double, vector: [Float])] {
-        if TroveBackgroundScheduler.shouldSkipCloudOnlyAssets && ICloudPlatformService.isDataless(path: videoPath) {
-            return []
-        }
-        let count = max(8, min(16, frameCount))
-        guard let asset = await Self.resolveAVAsset(for: videoPath) else { return [] }
-        let durCM = try await asset.load(.duration)
-        let duration = CMTimeGetSeconds(durCM)
-        guard duration.isFinite, duration > 0.25 else { return [] }
-
-        let gen = AVAssetImageGenerator(asset: asset)
-        gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 512, height: 512)
-        let tol = CMTime(seconds: min(0.5, duration / Double(count * 2)), preferredTimescale: 600)
-        gen.requestedTimeToleranceBefore = tol
-        gen.requestedTimeToleranceAfter = tol
-
-        let times: [CMTime] = (0..<count).map { k in
-            let frac = (Double(k) + 0.5) / Double(count)
-            let sec = max(0.05, min(duration - 0.05, duration * frac))
-            return CMTime(seconds: sec, preferredTimescale: 600)
-        }
-
-        var results: [(timestampSeconds: Double, vector: [Float])] = []
-        results.reserveCapacity(count)
-
-        try await withTaskCancellationHandler {
-            for await item in gen.images(for: times) {
-                try Task.checkCancellation()
-                if case .success(requestedTime: let reqTime, image: let cgImg, actualTime: _) = item,
-                   let vec = try? runtime.encodeImage(cgImage: cgImg, packId: packId),
-                   !vec.isEmpty
-                {
-                    let sec = CMTimeGetSeconds(reqTime)
-                    results.append((sec.isFinite ? sec : 0.0, vec))
-                }
-            }
-        } onCancel: {
-            gen.cancelAllCGImageGeneration()
-        }
-        return results
+        let detailed = try await extractAndEncodeShotCutKeyframes(
+            videoPath: videoPath,
+            frameCount: frameCount,
+            runtime: runtime,
+            packId: packId
+        )
+        return detailed.map { ($0.timestampSeconds, $0.vector) }
     }
 
-    /// Indexes 8–16 semantic keyframes for all video items in the current library, respecting thermal pressure.
+    /// Syncs extracted shot-cut keyframes into SQLite `video_keyframes` via `video_keyframes.replace`.
+    nonisolated static func syncVideoKeyframesToSQLite(
+        assetId: String,
+        records: [VideoKeyframeRecord],
+        modelId: String,
+        lib: TroveLibraryHandle,
+        isSQLiteLibrary: Bool
+    ) {
+        guard isSQLiteLibrary, lib.isWritable, !assetId.isEmpty else { return }
+        let keyframesPayload: [[String: Any]] = records.map { rec in
+            [
+                "frameIdx": rec.resolvedFrameIdx,
+                "tsSec": rec.timestampSeconds,
+                "extra": [
+                    "shotCut": rec.isShotCut ?? false,
+                    "modelId": modelId,
+                ],
+            ]
+        }
+        _ = lib.workflowMutate(
+            op: "video_keyframes.replace",
+            payload: [
+                "assetId": assetId,
+                "keyframes": keyframesPayload,
+            ]
+        )
+    }
+
+    /// Silent single-video shot-cut keyframe encoder used by `BackgroundAIQueue` idle queue.
+    /// Upserts vectors directly into partitioned Rust `mmap VecIndex` (`keyframes/`) and syncs
+    /// SQLite `video_keyframes.replace` without retaining a Swift float32 matrix in heap RAM.
+    func indexSingleVideoKeyframesSilently(
+        itemIdx: UInt32,
+        appState: AppState,
+        packId: String? = nil,
+        frameCount: Int = 10
+    ) async -> Bool {
+        let targetPackId = packId ?? appState.aiModels.activeSemanticPackId
+        guard !isIndexingVideoKeyframes,
+              !isBuilding,
+              AIModelManager.isPackReady(targetPackId),
+              let lib = appState.libHandle,
+              let dir = storeLock.withLock({ cacheDir })
+        else { return false }
+
+        guard appState.isAIIndexingAllowed(itemIdx: itemIdx),
+              let brief = lib.itemBrief(itemIdx: itemIdx),
+              brief.isDeleted != true,
+              !brief.id.isEmpty,
+              Self.supportedVideoExts.contains(AICoreMLSupport.normalizedExtension(brief.ext)),
+              let path = lib.originalPath(itemIdx: itemIdx)
+        else { return false }
+
+        if TroveBackgroundScheduler.shouldSkipCloudOnlyAssets && ICloudPlatformService.isDataless(path: path) {
+            return false
+        }
+
+        let mtime = lib.itemMediaInfo(itemIdx: itemIdx)?.mtimeNs ?? (brief.mtime ?? 0)
+        let stamp = "\(mtime):\(brief.size ?? 0)"
+        let (alreadyIndexed, capturedGen, existingKFVec) = storeLock.withLock {
+            (videoIndexedStamps[brief.id] == stamp && videoFramesByItemId[brief.id]?.isEmpty == false,
+             cacheGeneration,
+             keyframeVecIndex)
+        }
+        if alreadyIndexed { return false }
+
+        let rt = self.runtime
+        let isSQLiteLib = (appState.libraryKind != .eagleLegacy)
+        let kfDir = Self.keyframesDirectory(for: dir)
+
+        let worker = Task.detached(priority: .background) { () -> (records: [VideoKeyframeRecord], vecsFlat: [Float], dim: Int, vecHandle: TroveVecIndexHandle?)? in
+            if Task.isCancelled { return nil }
+            let cal = rt.calibrationParams(packId: targetPackId)
+            guard let encoded = try? await Self.extractAndEncodeShotCutKeyframes(
+                videoPath: path,
+                frameCount: frameCount,
+                runtime: rt,
+                packId: targetPackId
+            ), !encoded.isEmpty else { return nil }
+
+            let handle: TroveVecIndexHandle?
+            if let existingKFVec, (existingKFVec.stats()?.dim ?? 0) == cal.dim {
+                handle = existingKFVec
+            } else {
+                _ = TrovePaths.ensureDirectory(kfDir)
+                handle = TroveVecIndexHandle(indexDir: kfDir.path, dim: UInt32(cal.dim))
+            }
+
+            var records: [VideoKeyframeRecord] = []
+            var uids: [UInt64] = []
+            var vecsFlat: [Float] = []
+            records.reserveCapacity(encoded.count)
+            uids.reserveCapacity(encoded.count)
+            vecsFlat.reserveCapacity(encoded.count * cal.dim)
+
+            for (fIdx, entry) in encoded.enumerated() where entry.vector.count == cal.dim {
+                let rec = VideoKeyframeRecord(
+                    itemId: brief.id,
+                    timestampSeconds: entry.timestampSeconds,
+                    row: fIdx,
+                    frameIdx: fIdx,
+                    isShotCut: entry.isShotCut
+                )
+                records.append(rec)
+                uids.append(rec.vecUid)
+                vecsFlat.append(contentsOf: entry.vector)
+            }
+            guard !records.isEmpty else { return nil }
+
+            if let handle {
+                _ = handle.upsertBatch(itemUids: uids, vectorsFlat: vecsFlat)
+            }
+            Self.syncVideoKeyframesToSQLite(
+                assetId: brief.id,
+                records: records,
+                modelId: targetPackId,
+                lib: lib,
+                isSQLiteLibrary: isSQLiteLib
+            )
+            return (records, handle != nil ? [] : vecsFlat, cal.dim, handle)
+        }
+
+        let outcome = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+
+        guard !Task.isCancelled,
+              let outcome,
+              !isIndexingVideoKeyframes,
+              appState.libHandle === lib,
+              appState.isAIIndexingAllowed(itemIdx: itemIdx)
+        else { return false }
+
+        let oldUidsToRemove: [UInt64]? = storeLock.withLock {
+            guard self.cacheDir == dir && self.cacheGeneration == capturedGen else { return nil }
+            let oldRecs = self.videoFramesByItemId[brief.id] ?? []
+            let newUidSet = Set(outcome.records.map(\.vecUid))
+            let staleUids = oldRecs.map(\.vecUid).filter { !newUidSet.contains($0) }
+
+            if let handle = outcome.vecHandle {
+                self.keyframeVecIndex = handle
+                self.videoFrameMatrix = []
+            }
+            for oldRec in oldRecs {
+                self.keyframeUidToRecord.removeValue(forKey: oldRec.vecUid)
+            }
+            self.videoFrames.removeAll { $0.itemId == brief.id }
+            self.videoFrames.append(contentsOf: outcome.records)
+            self.videoFramesByItemId[brief.id] = outcome.records
+            for rec in outcome.records {
+                self.keyframeUidToRecord[rec.vecUid] = rec
+            }
+            self.videoIndexedStamps[brief.id] = stamp
+            return staleUids
+        }
+        guard let staleUids = oldUidsToRemove else { return false }
+
+        if !staleUids.isEmpty, let kfHandle = outcome.vecHandle {
+            await Task.detached(priority: .utility) {
+                _ = kfHandle.removeBatch(itemUids: staleUids)
+            }.value
+        }
+
+        self.indexedVideoKeyframeCount = storeLock.withLock { videoFrames.count }
+        self.isRustKeyframeVecIndexActive = outcome.vecHandle != nil
+        scheduleSilentVideoDiskFlush(dir: dir)
+        return true
+    }
+
+    /// Indexes 8–16 shot-cut + coverage semantic keyframes for all video items in the current library,
+    /// persisting vectors into partitioned Rust `mmap VecIndex` (`keyframes/`) + SQLite `video_keyframes.replace`.
     func indexVideoKeyframes(
         appState: AppState,
         frameCount: Int = 10,
@@ -1184,9 +2097,11 @@ final class SemanticSearchEngine: ObservableObject {
         }
 
         let restrictedAIFolders = appState.restrictedAIFolderIds()
-        let (prevStamps, prevFrames, prevMatrix, capturedGen) = storeLock.withLock {
-            (videoIndexedStamps, videoFrames, videoFrameMatrix, cacheGeneration)
+        let isSQLiteLib = (appState.libraryKind != .eagleLegacy)
+        let (prevStamps, prevByItem, prevKFVec, capturedGen) = storeLock.withLock {
+            (videoIndexedStamps, videoFramesByItemId, keyframeVecIndex, cacheGeneration)
         }
+        let kfDir = Self.keyframesDirectory(for: dir)
         let rt = self.runtime
         let scheduler = TroveBackgroundScheduler.shared
         let taskId = "ai.semantic.video"
@@ -1196,7 +2111,7 @@ final class SemanticSearchEngine: ObservableObject {
             id: taskId,
             kind: .semanticIndex,
             title: "视频关键帧语义编码",
-            detail: "正在扫描视频素材…",
+            detail: "正在扫描视频切点与关键帧…",
             total: 0,
             onOpenUI: { [weak appState] in
                 appState?.openAIStudio(tab: .overview)
@@ -1214,10 +2129,28 @@ final class SemanticSearchEngine: ObservableObject {
                 let path: String
                 let stamp: String
             }
+            struct VideoIndexResult: Sendable {
+                let meta: VideoKeyframeIndexMeta
+                let byItem: [String: [VideoKeyframeRecord]]
+                let uidMap: [UInt64: VideoKeyframeRecord]
+                let vecIndex: TroveVecIndexHandle?
+                let newlyEncodedVideos: Int
+                let cancelled: Bool
+            }
 
-            let worker = Task.detached(priority: .utility) { () -> (VideoKeyframeIndexMeta, [Float], Int, Bool) in
+            let worker = Task.detached(priority: .utility) { () -> VideoIndexResult in
                 let cal = rt.calibrationParams(packId: packId)
                 let skipDataless = TroveBackgroundScheduler.shouldSkipCloudOnlyAssets
+
+                _ = TrovePaths.ensureDirectory(kfDir)
+                let activeKFVec: TroveVecIndexHandle?
+                if let prevKFVec, (prevKFVec.stats()?.dim ?? 0) == cal.dim {
+                    activeKFVec = prevKFVec
+                } else {
+                    activeKFVec = TroveVecIndexHandle(indexDir: kfDir.path, dim: UInt32(cal.dim))
+                }
+                let canReuseInVec = (activeKFVec?.stats()?.aliveCount ?? 0) > 0
+
                 var jobs: [VideoJob] = []
                 let totalItems = lib.itemCount
                 for i in 0..<totalItems {
@@ -1234,33 +2167,30 @@ final class SemanticSearchEngine: ObservableObject {
                     jobs.append(VideoJob(id: brief.id, path: path, stamp: stamp))
                 }
 
-                var nextFrames: [VideoKeyframeRecord] = []
-                var nextMatrix: [Float] = []
-                var nextStamps: [String: String] = [:]
+                let activeJobIds = Set(jobs.map(\.id))
+                if let activeKFVec, canReuseInVec {
+                    var staleUids: [UInt64] = []
+                    for (oldId, oldRecs) in prevByItem where !activeJobIds.contains(oldId) {
+                        for r in oldRecs { staleUids.append(r.vecUid) }
+                    }
+                    if !staleUids.isEmpty {
+                        _ = activeKFVec.removeBatch(itemUids: staleUids)
+                    }
+                }
 
-                // Reuse unchanged video keyframe embeddings
+                var nextFrames: [VideoKeyframeRecord] = []
+                var nextByItem: [String: [VideoKeyframeRecord]] = [:]
+                var nextUidMap: [UInt64: VideoKeyframeRecord] = [:]
+                var nextStamps: [String: String] = [:]
                 var todo: [VideoJob] = []
-                var oldByVideo: [String: [VideoKeyframeRecord]] = [:]
-                for f in prevFrames { oldByVideo[f.itemId, default: []].append(f) }
+
                 for j in jobs {
-                    if prevStamps[j.id] == j.stamp, let oldList = oldByVideo[j.id], !oldList.isEmpty {
-                        var valid = true
-                        for rec in oldList {
-                            if rec.row < 0 || (rec.row + 1) * cal.dim > prevMatrix.count {
-                                valid = false
-                                break
-                            }
-                        }
-                        if valid {
-                            for rec in oldList {
-                                let newRow = nextFrames.count
-                                nextFrames.append(VideoKeyframeRecord(itemId: j.id, timestampSeconds: rec.timestampSeconds, row: newRow))
-                                let s = rec.row * cal.dim
-                                nextMatrix.append(contentsOf: prevMatrix[s..<(s + cal.dim)])
-                            }
-                            nextStamps[j.id] = j.stamp
-                            continue
-                        }
+                    if canReuseInVec, prevStamps[j.id] == j.stamp, let oldList = prevByItem[j.id], !oldList.isEmpty {
+                        nextFrames.append(contentsOf: oldList)
+                        nextByItem[j.id] = oldList
+                        for rec in oldList { nextUidMap[rec.vecUid] = rec }
+                        nextStamps[j.id] = j.stamp
+                        continue
                     }
                     todo.append(j)
                 }
@@ -1285,19 +2215,54 @@ final class SemanticSearchEngine: ObservableObject {
                     } catch {
                         break
                     }
-                    if let encoded = try? await Self.extractAndEncodeVideoKeyframes(
+                    if let encoded = try? await Self.extractAndEncodeShotCutKeyframes(
                         videoPath: job.path,
                         frameCount: frameCount,
                         runtime: rt,
                         packId: packId
                     ), !encoded.isEmpty {
-                        for (ts, vec) in encoded where vec.count == cal.dim {
-                            let newRow = nextFrames.count
-                            nextFrames.append(VideoKeyframeRecord(itemId: job.id, timestampSeconds: ts, row: newRow))
-                            nextMatrix.append(contentsOf: vec)
+                        var itemRecs: [VideoKeyframeRecord] = []
+                        var uids: [UInt64] = []
+                        var vecsFlat: [Float] = []
+                        itemRecs.reserveCapacity(encoded.count)
+                        uids.reserveCapacity(encoded.count)
+                        vecsFlat.reserveCapacity(encoded.count * cal.dim)
+
+                        for (fIdx, entry) in encoded.enumerated() where entry.vector.count == cal.dim {
+                            let rec = VideoKeyframeRecord(
+                                itemId: job.id,
+                                timestampSeconds: entry.timestampSeconds,
+                                row: nextFrames.count + itemRecs.count,
+                                frameIdx: fIdx,
+                                isShotCut: entry.isShotCut
+                            )
+                            itemRecs.append(rec)
+                            uids.append(rec.vecUid)
+                            vecsFlat.append(contentsOf: entry.vector)
                         }
-                        nextStamps[job.id] = job.stamp
-                        newlyEncodedVideos += 1
+
+                        if !itemRecs.isEmpty {
+                            if let oldRecs = prevByItem[job.id], let activeKFVec {
+                                let newSet = Set(uids)
+                                let stale = oldRecs.map(\.vecUid).filter { !newSet.contains($0) }
+                                if !stale.isEmpty { _ = activeKFVec.removeBatch(itemUids: stale) }
+                            }
+                            if let activeKFVec {
+                                _ = activeKFVec.upsertBatch(itemUids: uids, vectorsFlat: vecsFlat)
+                            }
+                            Self.syncVideoKeyframesToSQLite(
+                                assetId: job.id,
+                                records: itemRecs,
+                                modelId: packId,
+                                lib: lib,
+                                isSQLiteLibrary: isSQLiteLib
+                            )
+                            nextFrames.append(contentsOf: itemRecs)
+                            nextByItem[job.id] = itemRecs
+                            for rec in itemRecs { nextUidMap[rec.vecUid] = rec }
+                            nextStamps[job.id] = job.stamp
+                            newlyEncodedVideos += 1
+                        }
                     }
                     let doneCount = alreadyDoneCount + offset + 1
                     let totalFramesSnap = nextFrames.count
@@ -1311,8 +2276,12 @@ final class SemanticSearchEngine: ObservableObject {
                     }
                 }
 
+                if let activeKFVec {
+                    _ = activeKFVec.compact()
+                }
+
                 let meta = VideoKeyframeIndexMeta(
-                    version: 1,
+                    version: 2,
                     modelId: packId,
                     dim: cal.dim,
                     frames: nextFrames,
@@ -1324,12 +2293,22 @@ final class SemanticSearchEngine: ObservableObject {
                     return self.storeLock.withLock { self.cacheDir == dir && self.cacheGeneration == capturedGen }
                 }
                 if stillValidToPersist {
-                    try? Self.writeVideoKeyframesToDisk(dir: dir, meta: meta, matrix: nextMatrix)
+                    try? AICoreMLSupport.writeAtomicJSON(meta, to: dir.appendingPathComponent("video_keyframes.json"))
+                    if activeKFVec != nil {
+                        try? FileManager.default.removeItem(at: dir.appendingPathComponent("video_keyframes.bin"))
+                    }
                 }
-                return (meta, nextMatrix, newlyEncodedVideos, Task.isCancelled)
+                return VideoIndexResult(
+                    meta: meta,
+                    byItem: nextByItem,
+                    uidMap: nextUidMap,
+                    vecIndex: activeKFVec,
+                    newlyEncodedVideos: newlyEncodedVideos,
+                    cancelled: Task.isCancelled
+                )
             }
 
-            let (meta, mat, newlyEncoded, cancelled) = await withTaskCancellationHandler {
+            let res = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {
                 worker.cancel()
@@ -1340,18 +2319,22 @@ final class SemanticSearchEngine: ObservableObject {
             self.videoTask = nil
             let matched = self.storeLock.withLock { () -> Bool in
                 guard self.cacheDir == dir && self.cacheGeneration == capturedGen else { return false }
-                self.videoFrames = meta.frames
-                self.videoFrameMatrix = mat
-                self.videoIndexedStamps = meta.indexedVideoStamps
+                self.videoFrames = res.meta.frames
+                self.videoFramesByItemId = res.byItem
+                self.keyframeUidToRecord = res.uidMap
+                self.keyframeVecIndex = res.vecIndex
+                self.videoFrameMatrix = []
+                self.videoIndexedStamps = res.meta.indexedVideoStamps
                 return true
             }
             guard matched else { return }
-            self.indexedVideoKeyframeCount = meta.frames.count
+            self.indexedVideoKeyframeCount = res.meta.frames.count
+            self.isRustKeyframeVecIndexActive = res.vecIndex != nil
             if let appState, appState.libHandle === lib {
                 appState.showToast(
-                    cancelled
-                        ? "已暂停视频关键帧编码（已保存 \(meta.frames.count) 帧）"
-                        : "视频语义编码完成：新增 \(newlyEncoded) 个视频 · 共 \(meta.frames.count) 关键帧"
+                    res.cancelled
+                        ? "已暂停视频关键帧编码（已保存 \(res.meta.frames.count) 帧）"
+                        : "视频切点关键帧编码完成：新增 \(res.newlyEncodedVideos) 个视频 · 共 \(res.meta.frames.count) 关键帧"
                 )
             }
         }
@@ -1362,7 +2345,8 @@ final class SemanticSearchEngine: ObservableObject {
         videoTask = nil
     }
 
-    /// Searches indexed video keyframes directly and returns per-hit `timestampSeconds` for lightbox `seek`.
+    /// Searches indexed video keyframes directly via partitioned Rust `mmap VecIndex`
+    /// and returns per-hit `timestampSeconds` for lightbox `seek`.
     func searchVideoKeyframes(
         query: String,
         allowedIds: Set<String>? = nil,
@@ -1371,20 +2355,20 @@ final class SemanticSearchEngine: ObservableObject {
     ) async throws -> [VideoKeyframeHit] {
         let cleaned = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return [] }
-        let (frames, mat, d, scale, bias) = storeLock.withLock {
-            (videoFrames, videoFrameMatrix, embDim, logitScale, logitBias)
+        let (kfSnap, d, scale, bias) = storeLock.withLock {
+            (makeKeyframeSnapshotLocked(), embDim, logitScale, logitBias)
         }
-        guard !frames.isEmpty, d > 0, mat.count == frames.count * d else { return [] }
+        guard !kfSnap.isEmpty, d > 0 else { return [] }
         let rt = self.runtime
         return try await Task.detached(priority: .userInitiated) {
             let qVec = try rt.encodeQueryText(cleaned, packId: packId)
             guard qVec.count == d else { return [] }
             let bestPerVideo = Self.bestVideoKeyframeScores(
                 queryVec: qVec,
-                vidFrames: frames,
-                vidMatrix: mat,
+                kfSnap: kfSnap,
                 dim: d,
-                allowedIds: allowedIds
+                allowedIds: allowedIds,
+                limit: limit
             )
             var hits: [VideoKeyframeHit] = bestPerVideo.map { iid, val in
                 let prob = Float(1.0 / (1.0 + exp(-(scale * Double(val.cosine) + bias))))
@@ -1637,13 +2621,25 @@ final class SemanticSearchEngine: ObservableObject {
 
         let rt = self.runtime
         return await Task.detached(priority: .userInitiated) {
-            guard let vec = cachedVec ?? (try? Self.encodeAssetSync(
-                      runtime: rt,
-                      originalPath: origPath,
-                      thumbPath: thumbPath,
-                      ext: ext,
-                      packId: packId
-                  )),
+            let vec: [Float]? = {
+                if let cachedVec { return cachedVec }
+                let multimodal = Self.resolveMultimodalContext(
+                    lib: lib,
+                    itemIdx: itemIdx,
+                    ext: ext,
+                    checkCardMetaSlabIfNil: true
+                )
+                return try? Self.encodeAssetSync(
+                    runtime: rt,
+                    originalPath: origPath,
+                    thumbPath: thumbPath,
+                    ext: ext,
+                    packId: packId,
+                    traits: multimodal.traits,
+                    members: multimodal.members
+                )
+            }()
+            guard let vec,
                   let scored = try? rt.scoreTagCandidates(imageVec: vec, candidates: candidates, packId: packId)
             else { return [] }
             return Array(scored.prefix(topK))
@@ -1859,12 +2855,20 @@ final class SemanticSearchEngine: ObservableObject {
         let worker = Task.detached(priority: .background) { () -> (vec: [Float], dim: Int, scale: Double, bias: Double, openedVec: TroveVecIndexHandle?)? in
             if Task.isCancelled { return nil }
             let cal = rt.calibrationParams(packId: targetPackId)
+            let multimodal = Self.resolveMultimodalContext(
+                lib: lib,
+                itemIdx: itemIdx,
+                ext: ext,
+                checkCardMetaSlabIfNil: true
+            )
             guard let vec = try? Self.encodeAssetSync(
                 runtime: rt,
                 originalPath: origPath,
                 thumbPath: thumbPath,
                 ext: ext,
-                packId: targetPackId
+                packId: targetPackId,
+                traits: multimodal.traits,
+                members: multimodal.members
             ), vec.count == cal.dim else {
                 return nil
             }
@@ -1954,6 +2958,15 @@ final class SemanticSearchEngine: ObservableObject {
 
     private func scheduleSilentDiskFlush(dir: URL) {
         silentDirtyDir = dir
+        rescheduleSilentFlushTimer()
+    }
+
+    private func scheduleSilentVideoDiskFlush(dir: URL) {
+        silentVideoDirtyDir = dir
+        rescheduleSilentFlushTimer()
+    }
+
+    private func rescheduleSilentFlushTimer() {
         silentSaveWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
@@ -1967,34 +2980,67 @@ final class SemanticSearchEngine: ObservableObject {
     func flushSilentPersistenceIfNeeded() {
         silentSaveWork?.cancel()
         silentSaveWork = nil
-        guard let targetDir = silentDirtyDir else { return }
+        let targetDir = silentDirtyDir
+        let targetVideoDir = silentVideoDirtyDir
         silentDirtyDir = nil
+        silentVideoDirtyDir = nil
 
         let packSnap = modelId
-        let snap: (dir: URL, meta: SemanticIndexMeta, matrix: [Float], hasVecIndex: Bool)? = storeLock.withLock {
-            guard cacheDir == targetDir, !rowIds.isEmpty, embDim > 0 else { return nil }
-            let meta = SemanticIndexMeta(
-                version: 2,
-                libraryPath: libraryPath,
-                modelId: packSnap,
-                dim: embDim,
-                logitScale: logitScale,
-                logitBias: logitBias,
-                items: itemEntries,
-                updatedAt: Date().timeIntervalSince1970
-            )
-            return (targetDir, meta, embMatrix, vecIndex != nil)
-        }
-        guard let snap else { return }
-        silentPersistQueue.async {
-            do {
-                if snap.hasVecIndex {
-                    try AICoreMLSupport.writeAtomicJSON(snap.meta, to: snap.dir.appendingPathComponent("index.json"))
-                } else {
-                    try Self.writeToDisk(dir: snap.dir, meta: snap.meta, matrix: snap.matrix)
+        if let targetDir {
+            let snap: (dir: URL, meta: SemanticIndexMeta, matrix: [Float], hasVecIndex: Bool)? = storeLock.withLock {
+                guard cacheDir == targetDir, !rowIds.isEmpty, embDim > 0 else { return nil }
+                let meta = SemanticIndexMeta(
+                    version: 2,
+                    libraryPath: libraryPath,
+                    modelId: packSnap,
+                    dim: embDim,
+                    logitScale: logitScale,
+                    logitBias: logitBias,
+                    items: itemEntries,
+                    updatedAt: Date().timeIntervalSince1970
+                )
+                return (targetDir, meta, embMatrix, vecIndex != nil)
+            }
+            if let snap {
+                silentPersistQueue.async {
+                    do {
+                        if snap.hasVecIndex {
+                            try AICoreMLSupport.writeAtomicJSON(snap.meta, to: snap.dir.appendingPathComponent("index.json"))
+                        } else {
+                            try Self.writeToDisk(dir: snap.dir, meta: snap.meta, matrix: snap.matrix)
+                        }
+                    } catch {
+                        fputs("[SemanticSearchEngine] silent flush failed: \(error.localizedDescription)\n", stderr)
+                    }
                 }
-            } catch {
-                fputs("[SemanticSearchEngine] silent flush failed: \(error.localizedDescription)\n", stderr)
+            }
+        }
+
+        if let targetVideoDir {
+            let videoSnap: (dir: URL, meta: VideoKeyframeIndexMeta, matrix: [Float], hasVecIndex: Bool)? = storeLock.withLock {
+                guard cacheDir == targetVideoDir, !videoFrames.isEmpty, embDim > 0 else { return nil }
+                let meta = VideoKeyframeIndexMeta(
+                    version: 2,
+                    modelId: packSnap,
+                    dim: embDim,
+                    frames: videoFrames,
+                    indexedVideoStamps: videoIndexedStamps,
+                    updatedAt: Date().timeIntervalSince1970
+                )
+                return (targetVideoDir, meta, videoFrameMatrix, keyframeVecIndex != nil)
+            }
+            if let videoSnap {
+                silentPersistQueue.async {
+                    do {
+                        if videoSnap.hasVecIndex {
+                            try AICoreMLSupport.writeAtomicJSON(videoSnap.meta, to: videoSnap.dir.appendingPathComponent("video_keyframes.json"))
+                        } else {
+                            try Self.writeVideoKeyframesToDisk(dir: videoSnap.dir, meta: videoSnap.meta, matrix: videoSnap.matrix)
+                        }
+                    } catch {
+                        fputs("[SemanticSearchEngine] silent video keyframe flush failed: \(error.localizedDescription)\n", stderr)
+                    }
+                }
             }
         }
     }
@@ -2129,12 +3175,14 @@ final class SemanticSearchEngine: ObservableObject {
                 let canReuseViaMatrix = sameModelAndDim && !prevMatrix.isEmpty
 
                 struct Job: Sendable {
+                    let itemIdx: UInt32
                     let id: String
                     let originalPath: String?
                     let thumbPath: String?
                     let ext: String
                     let size: Int64
                     let mtime: Int64
+                    var cardMeta: WallCardMeta? = nil
                 }
 
                 let totalItems = lib.itemCount
@@ -2155,6 +3203,7 @@ final class SemanticSearchEngine: ObservableObject {
                     guard origPath != nil || thumbPath != nil else { continue }
                     let mtime = lib.itemMediaInfo(itemIdx: idx)?.mtimeNs ?? (brief.mtime ?? 0)
                     jobs.append(Job(
+                        itemIdx: idx,
                         id: brief.id,
                         originalPath: origPath,
                         thumbPath: thumbPath,
@@ -2252,6 +3301,24 @@ final class SemanticSearchEngine: ObservableObject {
 
                 await onTotals(total, processed, total > 0 ? Double(processed) / Double(total) : 1.0)
 
+                // Batch-fetch compound metadata (slot #78) only for `todo` items so PBR material
+                // bundles (whose primary file may be `.png`/`.jpg`) always activate multi-view pooling
+                // with zero extra `itemDetailDict` overhead for ordinary 2D raster photos.
+                if !todo.isEmpty {
+                    let slabChunkSize = 4096
+                    var chunkStart = 0
+                    while chunkStart < todo.count {
+                        if Task.isCancelled { break }
+                        let chunkEnd = min(todo.count, chunkStart + slabChunkSize)
+                        let indices = todo[chunkStart..<chunkEnd].map(\.itemIdx)
+                        let metas = lib.itemsCardMetaSlab(itemIndices: indices, fieldsMask: CardMetaSlabMask.compound)
+                        for offset in 0..<min(metas.count, chunkEnd - chunkStart) {
+                            todo[chunkStart + offset].cardMeta = metas[offset]
+                        }
+                        chunkStart = chunkEnd
+                    }
+                }
+
                 // Dynamically thermal-governed ANE embedding pipeline (1..4 concurrent workers)
                 await scheduler.runAdaptiveBatch(
                     items: todo,
@@ -2259,12 +3326,21 @@ final class SemanticSearchEngine: ObservableObject {
                     kind: .semanticIndex,
                     work: { job -> Result<[Float], Error> in
                         do {
+                            let multimodal = Self.resolveMultimodalContext(
+                                lib: lib,
+                                itemIdx: job.itemIdx,
+                                ext: job.ext,
+                                cardMeta: job.cardMeta,
+                                checkCardMetaSlabIfNil: false
+                            )
                             let vec = try Self.encodeAssetSync(
                                 runtime: rt,
                                 originalPath: job.originalPath,
                                 thumbPath: job.thumbPath,
                                 ext: job.ext,
-                                packId: packId
+                                packId: packId,
+                                traits: multimodal.traits,
+                                members: multimodal.members
                             )
                             return .success(vec)
                         } catch {
@@ -2456,6 +3532,7 @@ final class SemanticSearchEngine: ObservableObject {
         silentSaveWork?.cancel()
         silentSaveWork = nil
         silentDirtyDir = nil
+        silentVideoDirtyDir = nil
         buildTask?.cancel()
         buildTask = nil
         isBuilding = false
@@ -2472,6 +3549,10 @@ final class SemanticSearchEngine: ObservableObject {
             vecIndex = nil
             uidToItemId = [:]
             videoFrames = []
+            videoFramesByItemId = [:]
+            keyframeUidToRecord = [:]
+            keyframeVecIndex?.close()
+            keyframeVecIndex = nil
             videoFrameMatrix = []
             videoIndexedStamps = [:]
             return cacheDir
@@ -2482,11 +3563,13 @@ final class SemanticSearchEngine: ObservableObject {
             Self.removeVecIndexFiles(in: dir)
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("video_keyframes.json"))
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("video_keyframes.bin"))
+            try? FileManager.default.removeItem(at: Self.keyframesDirectory(for: dir))
         }
         indexedCount = 0
         indexedVideoKeyframeCount = 0
         lastBuiltAt = nil
         isRustVecIndexActive = false
+        isRustKeyframeVecIndexActive = false
         lastMatchedTimestampById.removeAll()
     }
 
@@ -2632,12 +3715,116 @@ final class SemanticSearchEngine: ObservableObject {
         try AICoreMLSupport.writeAtomicJSON(meta, to: dir.appendingPathComponent("index.json"))
     }
 
+    /// Loads `video_keyframes.json` + partitioned Rust mmap `TroveVecIndexHandle` (`keyframes/`),
+    /// seamlessly migrating legacy float32 `video_keyframes.bin` on first open and dropping resident Swift heap RAM.
+    private nonisolated static func loadOrMigrateVideoKeyframes(
+        dir: URL
+    ) -> (
+        meta: VideoKeyframeIndexMeta,
+        matrix: [Float],
+        vecIndex: TroveVecIndexHandle?,
+        uidMap: [UInt64: VideoKeyframeRecord],
+        byItem: [String: [VideoKeyframeRecord]]
+    )? {
+        let idxURL = dir.appendingPathComponent("video_keyframes.json")
+        guard let idxData = try? Data(contentsOf: idxURL),
+              let rawMeta = try? JSONDecoder().decode(VideoKeyframeIndexMeta.self, from: idxData),
+              rawMeta.version >= 1,
+              rawMeta.dim > 0,
+              !rawMeta.frames.isEmpty
+        else { return nil }
+
+        // Normalize deterministic per-video frameIdx (0, 1, 2...) so keyframeUid is stable across reloads.
+        var perItemCounter: [String: Int] = [:]
+        var normalizedFrames: [VideoKeyframeRecord] = []
+        var byItem: [String: [VideoKeyframeRecord]] = [:]
+        var uidMap: [UInt64: VideoKeyframeRecord] = [:]
+        normalizedFrames.reserveCapacity(rawMeta.frames.count)
+        uidMap.reserveCapacity(rawMeta.frames.count)
+
+        for f in rawMeta.frames {
+            let fIdx: Int
+            if let existing = f.frameIdx {
+                fIdx = existing
+                perItemCounter[f.itemId] = max(perItemCounter[f.itemId] ?? 0, existing + 1)
+            } else {
+                let c = perItemCounter[f.itemId] ?? 0
+                perItemCounter[f.itemId] = c + 1
+                fIdx = c
+            }
+            let rec = VideoKeyframeRecord(
+                itemId: f.itemId,
+                timestampSeconds: f.timestampSeconds,
+                row: f.row,
+                frameIdx: fIdx,
+                isShotCut: f.isShotCut
+            )
+            normalizedFrames.append(rec)
+            byItem[rec.itemId, default: []].append(rec)
+            uidMap[rec.vecUid] = rec
+        }
+
+        let normMeta = VideoKeyframeIndexMeta(
+            version: 2,
+            modelId: rawMeta.modelId,
+            dim: rawMeta.dim,
+            frames: normalizedFrames,
+            indexedVideoStamps: rawMeta.indexedVideoStamps,
+            updatedAt: rawMeta.updatedAt
+        )
+
+        let kfDir = TrovePaths.ensureDirectory(Self.keyframesDirectory(for: dir))
+        if let kfVec = TroveVecIndexHandle(indexDir: kfDir.path, dim: UInt32(normMeta.dim)) {
+            if let st = kfVec.stats(), st.aliveCount > 0 {
+                // Partitioned Rust mmap keyframe VecIndex active -> zero resident Swift float32 matrix!
+                return (normMeta, [], kfVec, uidMap, byItem)
+            }
+            // Smooth one-time migration from legacy `video_keyframes.bin` into `keyframes/` VecIndex.
+            let binURL = dir.appendingPathComponent("video_keyframes.bin")
+            if let mat = AICoreMLSupport.readEmbeddingMatrix(from: binURL, expectedFloats: normalizedFrames.count * normMeta.dim) {
+                let chunkSize = 2048
+                var offset = 0
+                while offset < normalizedFrames.count {
+                    let end = min(normalizedFrames.count, offset + chunkSize)
+                    var chunkUids: [UInt64] = []
+                    var chunkVecs: [Float] = []
+                    chunkUids.reserveCapacity(end - offset)
+                    chunkVecs.reserveCapacity((end - offset) * normMeta.dim)
+                    for r in offset..<end {
+                        let rec = normalizedFrames[r]
+                        let srcRow = (rec.row >= 0 && (rec.row + 1) * normMeta.dim <= mat.count) ? rec.row : r
+                        let s = srcRow * normMeta.dim
+                        guard s + normMeta.dim <= mat.count else { continue }
+                        chunkUids.append(rec.vecUid)
+                        chunkVecs.append(contentsOf: mat[s..<(s + normMeta.dim)])
+                    }
+                    if !chunkUids.isEmpty {
+                        _ = kfVec.upsertBatch(itemUids: chunkUids, vectorsFlat: chunkVecs)
+                    }
+                    offset = end
+                }
+                _ = kfVec.compact()
+                if (kfVec.stats()?.aliveCount ?? 0) > 0 {
+                    try? AICoreMLSupport.writeAtomicJSON(normMeta, to: idxURL)
+                    try? FileManager.default.removeItem(at: binURL)
+                    return (normMeta, [], kfVec, uidMap, byItem)
+                }
+                return (normMeta, mat, nil, uidMap, byItem)
+            }
+            return nil
+        }
+
+        // Legacy fallback when Rust VecIndex cannot be opened.
+        guard let legacy = readVideoKeyframesFromDisk(dir: dir) else { return nil }
+        return (normMeta, legacy.matrix, nil, uidMap, byItem)
+    }
+
     nonisolated static func readVideoKeyframesFromDisk(dir: URL) -> (meta: VideoKeyframeIndexMeta, matrix: [Float])? {
         let idxURL = dir.appendingPathComponent("video_keyframes.json")
         let binURL = dir.appendingPathComponent("video_keyframes.bin")
         guard let idxData = try? Data(contentsOf: idxURL),
               let meta = try? JSONDecoder().decode(VideoKeyframeIndexMeta.self, from: idxData),
-              meta.version == 1,
+              meta.version >= 1,
               meta.dim > 0,
               !meta.frames.isEmpty,
               let mat = AICoreMLSupport.readEmbeddingMatrix(from: binURL, expectedFloats: meta.frames.count * meta.dim)

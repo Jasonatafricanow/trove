@@ -322,7 +322,7 @@ final class FontLiveWallCache: @unchecked Sendable {
             mipmapped: false
         )
         texDesc.usage = [.shaderRead]
-        texDesc.storageMode = .shared
+        texDesc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: texDesc) else {
             lock.withLock { _ = inFlightKeys.remove(key) }
             return

@@ -679,8 +679,8 @@ struct TypographicPromptStageView: View {
         )
         .shadow(color: .black.opacity(isDark ? 0.45 : 0.18), radius: 28, y: 12)
         .onAppear { hydrate() }
-        .onChange(of: context.itemId) { _, _ in hydrate() }
-        .onChange(of: context.payload?.bodyText) { _, next in
+        .troveOnChange(of: context.itemId) { _, _ in hydrate() }
+        .troveOnChange(of: context.payload?.bodyText) { _, next in
             if !isEditing, let next, !next.isEmpty, next != loadedBody {
                 setBody(next, truncated: false)
             }
@@ -694,7 +694,7 @@ struct TypographicPromptStageView: View {
                 }
             }
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "sS")) { press in
+        .troveOnKeyPress(characters: CharacterSet(charactersIn: "sS")) { press in
             if press.modifiers.contains(.command) && isEditing {
                 saveEdit()
                 return .handled

@@ -10,19 +10,56 @@ enum LocalVLMBackend: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var id: String { rawValue }
 
-    static let recommendedBackends: [LocalVLMBackend] = [
-        .ollama,
-        .lmStudio,
-        .mlxVLM,
-    ]
+    /// True for backends that depend on Apple Silicon hardware (such as `mlx-vlm` / Apple MLX).
+    var requiresAppleSilicon: Bool {
+        self == .mlxVLM
+    }
 
-    var isRecommended: Bool { true }
+    var isSupportedOnCurrentArchitecture: Bool {
+        #if arch(x86_64)
+        return !requiresAppleSilicon
+        #else
+        return true
+        #endif
+    }
+
+    static var recommendedBackends: [LocalVLMBackend] {
+        #if arch(x86_64)
+        return [.ollama, .lmStudio]
+        #else
+        return [.ollama, .lmStudio, .mlxVLM]
+        #endif
+    }
+
+    var isRecommended: Bool {
+        isSupportedOnCurrentArchitecture
+    }
 
     var label: String {
         switch self {
         case .ollama: return "Ollama（推荐 · 本机 127.0.0.1:11434）"
-        case .lmStudio: return "LM Studio（OpenAI 兼容 · 127.0.0.1:1234）"
-        case .mlxVLM: return "mlx-vlm（OpenAI 兼容 · 127.0.0.1:8080）"
+        case .lmStudio:
+            #if arch(x86_64)
+            return TroveL10n.t(
+                "vlm.backend.lmstudio_intel",
+                fallback: TroveL10n.isEnglish
+                    ? "LM Studio / llama.cpp (OpenAI-Compatible · 127.0.0.1:1234)"
+                    : "LM Studio / llama.cpp（OpenAI 兼容 · 127.0.0.1:1234）"
+            )
+            #else
+            return "LM Studio（OpenAI 兼容 · 127.0.0.1:1234）"
+            #endif
+        case .mlxVLM:
+            #if arch(x86_64)
+            return TroveL10n.t(
+                "vlm.backend.mlx_apple_silicon_only",
+                fallback: TroveL10n.isEnglish
+                    ? "mlx-vlm (Apple Silicon Only · 127.0.0.1:8080)"
+                    : "mlx-vlm（仅限 Apple 芯片 · 127.0.0.1:8080）"
+            )
+            #else
+            return "mlx-vlm（OpenAI 兼容 · 127.0.0.1:8080）"
+            #endif
         }
     }
 
@@ -92,6 +129,26 @@ struct VLMEnrichmentRecord: Codable, Hashable, Sendable {
     let backend: String
     let modelName: String
     let updatedAt: TimeInterval
+
+    /// Maps this record onto the v0.9.5 `asset_ai_enrichment.batch_upsert` bridge DTO.
+    func toAIEnrichmentInput() -> AssetAIEnrichmentUpsertInput {
+        let modelTag: String? = {
+            let m = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let b = backend.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !b.isEmpty && !m.isEmpty { return "\(b):\(m)" }
+            if !m.isEmpty { return m }
+            return b.isEmpty ? nil : b
+        }()
+        return AssetAIEnrichmentUpsertInput(
+            assetId: itemId,
+            caption: caption,
+            style: style,
+            lighting: lighting,
+            mood: mood,
+            shadowTags: LocalVLMHub.searchableShadowTags(for: self),
+            modelId: modelTag
+        )
+    }
 }
 
 private struct VLMEnrichmentCacheDoc: Codable, Sendable {
@@ -162,6 +219,10 @@ final class LocalVLMHub: ObservableObject {
     private var cacheFileURL: URL?
     private var enrichTask: Task<Void, Never>?
     private var generation: UInt64 = 0
+    private var lastSilentProbeAt: TimeInterval = 0
+    private var lastSilentProbeEndpoint: String = ""
+    private var lastSilentProbeBackend: LocalVLMBackend? = nil
+    private var lastSilentProbeReachable: Bool = false
 
     var enrichedCount: Int { recordsByItemId.count }
 
@@ -170,14 +231,35 @@ final class LocalVLMHub: ObservableObject {
         return trimmed.isEmpty ? backend.defaultBaseURL : trimmed
     }
 
+    var resolvedActiveModelName: String {
+        let trimmed = selectedModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return Self.choosePreferredVisionModel(from: availableModels) ?? "qwen2.5vl"
+    }
+
     init() {
         let ud = UserDefaults.standard
         let savedRaw = ud.string(forKey: Self.keyBackend) ?? ""
+        let savedEndpoint = ud.string(forKey: Self.keyEndpoint)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let savedBackend: LocalVLMBackend
         let migratedFromLegacy: Bool
         if let parsed = LocalVLMBackend(rawValue: savedRaw) {
+            #if arch(x86_64)
+            if !parsed.isSupportedOnCurrentArchitecture
+                && (savedEndpoint.isEmpty || LocalVLMBackend.isDefaultLoopbackURL(savedEndpoint))
+            {
+                // On Intel Macs, migrate default Apple Silicon-only `mlx-vlm` selection to `.ollama`.
+                savedBackend = .ollama
+                migratedFromLegacy = true
+                ud.set(savedBackend.rawValue, forKey: Self.keyBackend)
+            } else {
+                savedBackend = parsed
+                migratedFromLegacy = false
+            }
+            #else
             savedBackend = parsed
             migratedFromLegacy = false
+            #endif
         } else {
             // Migrate any legacy/deprecated preference (e.g. `fastVLMCoreML` / `appleFoundationModels`) to `.ollama`.
             savedBackend = .ollama
@@ -188,8 +270,7 @@ final class LocalVLMHub: ObservableObject {
         }
         self.backend = savedBackend
 
-        let savedEndpoint = ud.string(forKey: Self.keyEndpoint)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if savedEndpoint.isEmpty || (migratedFromLegacy && !Self.isStrictlyLoopbackURL(savedEndpoint)) {
+        if savedEndpoint.isEmpty || (migratedFromLegacy && (!Self.isStrictlyLoopbackURL(savedEndpoint) || LocalVLMBackend.isDefaultLoopbackURL(savedEndpoint))) {
             self.customEndpoint = savedBackend.defaultBaseURL
             if migratedFromLegacy {
                 ud.set(savedBackend.defaultBaseURL, forKey: Self.keyEndpoint)
@@ -382,11 +463,19 @@ final class LocalVLMHub: ObservableObject {
         isProbing = true
         defer { isProbing = false }
 
+        #if arch(x86_64)
+        // Skip Apple Silicon-only `mlx-vlm` auto-probe on Intel Macs; prefer Ollama / LM Studio / llama.cpp.
+        let targets: [(LocalVLMBackend, String)] = [
+            (.ollama, LocalVLMBackend.ollama.defaultBaseURL),
+            (.lmStudio, LocalVLMBackend.lmStudio.defaultBaseURL),
+        ]
+        #else
         let targets: [(LocalVLMBackend, String)] = [
             (.ollama, LocalVLMBackend.ollama.defaultBaseURL),
             (.lmStudio, LocalVLMBackend.lmStudio.defaultBaseURL),
             (.mlxVLM, LocalVLMBackend.mlxVLM.defaultBaseURL),
         ]
+        #endif
 
         let results: [LocalVLMServerProbe] = await withTaskGroup(of: LocalVLMServerProbe.self) { group in
             for (bk, urlStr) in targets {
@@ -412,7 +501,16 @@ final class LocalVLMHub: ObservableObject {
         } else if let anyHit = results.first(where: \.isReachable) {
             lastStatusMessage = "探测到本机 \(anyHit.backend.shortLabel) 在线（\(anyHit.models.count) 个模型），点击下方标签可一键切换"
         } else {
+            #if arch(x86_64)
+            lastStatusMessage = TroveL10n.t(
+                "vlm.probe.none_intel",
+                fallback: TroveL10n.isEnglish
+                    ? "No running local Ollama or LM Studio server detected (mlx-vlm requires Apple Silicon; on Intel Macs use Ollama, LM Studio, or llama.cpp, e.g. ollama pull qwen2.5vl)"
+                    : "未探测到运行中的本机 Ollama / LM Studio 服务（mlx-vlm 仅支持 Apple 芯片；Intel Mac 推荐使用 Ollama、LM Studio 或 llama.cpp，如 ollama pull qwen2.5vl）"
+            )
+            #else
             lastStatusMessage = "未探测到运行中的本机 Ollama / LM Studio / mlx-vlm 服务（请先启动 Ollama 并拉取视觉模型，如 ollama pull qwen2.5vl）"
+            #endif
         }
         return results
     }
@@ -440,6 +538,18 @@ final class LocalVLMHub: ObservableObject {
             lastStatusMessage = msg
             return (!probe.models.isEmpty, msg)
         } else {
+            #if arch(x86_64)
+            if backend == .mlxVLM {
+                let msg = TroveL10n.t(
+                    "vlm.test.mlx_intel_unsupported",
+                    fallback: TroveL10n.isEnglish
+                        ? "mlx-vlm requires Apple Silicon (MLX) and is not available on Intel Macs. Switch to Ollama, LM Studio, or an OpenAI-compatible llama.cpp server."
+                        : "mlx-vlm 仅支持 Apple 芯片（MLX），无法在 Intel Mac 上运行；请切换至 Ollama、LM Studio 或 OpenAI 兼容的 llama.cpp 服务。"
+                )
+                lastStatusMessage = msg
+                return (false, msg)
+            }
+            #endif
             lastStatusMessage = probe.detail
             return (false, probe.detail)
         }
@@ -577,7 +687,202 @@ final class LocalVLMHub: ObservableObject {
                 appState.extendedMeta.addShadowTags(searchableTags, for: brief.id)
             }
         }
+        let isSQLiteLib = (appState.libraryKind != .eagleLegacy)
+        if isSQLiteLib && lib.isWritable {
+            let input = record.toAIEnrichmentInput()
+            Task.detached(priority: .utility) {
+                _ = lib.batchUpsertAIEnrichment([input])
+            }
+        }
         return record
+    }
+
+    /// Persists a batch of VLM enrichment records into SQLite `asset_ai_enrichment` + `asset_tags(is_shadow=1)` + FTS5.
+    @discardableResult
+    nonisolated static func persistEnrichmentBatchToSQLite(
+        _ records: [VLMEnrichmentRecord],
+        lib: TroveLibraryHandle,
+        isSQLiteLibrary: Bool
+    ) -> Int {
+        guard isSQLiteLibrary, lib.isWritable, !records.isEmpty else { return 0 }
+        let chunkSize = 128
+        var upserted = 0
+        var offset = 0
+        while offset < records.count {
+            let end = min(records.count, offset + chunkSize)
+            let batch = records[offset..<end].map { $0.toAIEnrichmentInput() }
+            if let n = lib.batchUpsertAIEnrichment(batch) {
+                upserted += n
+            }
+            offset = end
+        }
+        return upserted
+    }
+
+    /// Backfills cached JSON VLM records into SQLite `asset_ai_enrichment` for the current library.
+    func syncCachedRecordsToLibrary(appState: AppState) {
+        guard let lib = appState.libHandle,
+              appState.libraryKind != .eagleLegacy,
+              lib.isWritable,
+              !recordsByItemId.isEmpty
+        else { return }
+        let snap = Array(recordsByItemId.values)
+        Task.detached(priority: .utility) {
+            _ = Self.persistEnrichmentBatchToSQLite(snap, lib: lib, isSQLiteLibrary: true)
+        }
+    }
+
+    /// Persists a Copilot-generated summary (e.g. long video contact sheet / PDF outline / transcript)
+    /// into both `LocalVLMHub` cache and SQLite `asset_ai_enrichment`.
+    @discardableResult
+    func saveCopilotSummaryEnrichment(
+        itemId: String,
+        caption: String,
+        style: String = "",
+        lighting: String = "",
+        mood: String = "",
+        shadowTags: [String] = [],
+        modelId: String? = nil,
+        appState: AppState
+    ) -> VLMEnrichmentRecord {
+        ensureLoaded(for: appState.libraryPath)
+        let existing = recordsByItemId[itemId]
+        let mergedTags: [String] = {
+            var seen = Set<String>()
+            var out: [String] = []
+            for t in (shadowTags + (existing?.shadowTags ?? [])) {
+                let clean = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty, clean.count <= 32 else { continue }
+                if seen.insert(clean.lowercased()).inserted {
+                    out.append(clean)
+                }
+            }
+            return Array(out.prefix(12))
+        }()
+        let record = VLMEnrichmentRecord(
+            itemId: itemId,
+            caption: caption.trimmingCharacters(in: .whitespacesAndNewlines),
+            style: style.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? (existing?.style ?? "")
+                : style.trimmingCharacters(in: .whitespacesAndNewlines),
+            lighting: lighting.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? (existing?.lighting ?? "")
+                : lighting.trimmingCharacters(in: .whitespacesAndNewlines),
+            mood: mood.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? (existing?.mood ?? "")
+                : mood.trimmingCharacters(in: .whitespacesAndNewlines),
+            shadowTags: mergedTags,
+            backend: backend.rawValue,
+            modelName: modelId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? modelId!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : resolvedActiveModelName,
+            updatedAt: Date().timeIntervalSince1970
+        )
+        recordsByItemId[itemId] = record
+        persistRecordsAsync()
+        if writeShadowTagsOnEnrich {
+            let searchable = Self.searchableShadowTags(for: record)
+            if !searchable.isEmpty {
+                appState.extendedMeta.addShadowTags(searchable, for: itemId)
+            }
+        }
+        if let lib = appState.libHandle, appState.libraryKind != .eagleLegacy, lib.isWritable {
+            let input = record.toAIEnrichmentInput()
+            Task.detached(priority: .utility) {
+                _ = lib.batchUpsertAIEnrichment([input])
+            }
+        }
+        return record
+    }
+
+    /// Silent background single-item enrichment used by `BackgroundAIQueue` idle queue.
+    /// Never shows popups or toasts; skips immediately in O(1) when loopback server is offline.
+    func enrichSingleItemSilently(itemIdx: UInt32, appState: AppState) async -> Bool {
+        guard !isEnriching, let lib = appState.libHandle else { return false }
+        let ep = effectiveEndpoint
+        guard Self.isStrictlyLoopbackURL(ep) else { return false }
+        guard appState.isAIIndexingAllowed(itemIdx: itemIdx),
+              let brief = lib.itemBrief(itemIdx: itemIdx),
+              brief.isDeleted != true,
+              !brief.id.isEmpty
+        else { return false }
+
+        ensureLoaded(for: appState.libraryPath)
+        if recordsByItemId[brief.id] != nil {
+            return false
+        }
+
+        // Cached 30-second loopback reachability guard so offline local VLM adds 0 overhead to idle queue.
+        let now = Date().timeIntervalSince1970
+        let activeBackend = backend
+        if lastSilentProbeEndpoint != ep
+            || lastSilentProbeBackend != activeBackend
+            || (now - lastSilentProbeAt) > 30.0
+        {
+            let probe = await Self.probeSingleLoopbackServer(backend: activeBackend, baseURL: ep)
+            lastSilentProbeAt = Date().timeIntervalSince1970
+            lastSilentProbeEndpoint = ep
+            lastSilentProbeBackend = activeBackend
+            lastSilentProbeReachable = probe.isReachable && !probe.models.isEmpty
+            if probe.isReachable && !probe.models.isEmpty {
+                availableModels = probe.models
+                if selectedModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let preferred = Self.choosePreferredVisionModel(from: probe.models)
+                {
+                    selectedModelName = preferred
+                }
+            }
+        }
+        guard lastSilentProbeReachable else { return false }
+
+        guard let imgPath = AICoreMLSupport.preferredLocalAssetPath(
+            primary: lib.thumbPath(itemIdx: itemIdx),
+            fallback: lib.originalPath(itemIdx: itemIdx),
+            skipDataless: true
+        ) else { return false }
+
+        let capturedGen = generation
+        let capturedLibPath = appState.libraryPath
+        let modelName = resolvedActiveModelName
+        let writeShadows = writeShadowTagsOnEnrich
+        let isSQLiteLib = (appState.libraryKind != .eagleLegacy)
+
+        do {
+            let rec = try await Self.callLoopbackOpenAIVision(
+                itemId: brief.id,
+                imagePath: imgPath,
+                backend: activeBackend,
+                baseURL: ep,
+                modelName: modelName
+            )
+            guard !Task.isCancelled,
+                  generation == capturedGen,
+                  appState.libHandle === lib,
+                  appState.libraryPath == capturedLibPath,
+                  appState.isAIIndexingAllowed(itemIdx: itemIdx)
+            else { return false }
+
+            recordsByItemId[brief.id] = rec
+            persistRecordsAsync()
+            if writeShadows {
+                let searchable = Self.searchableShadowTags(for: rec)
+                if !searchable.isEmpty {
+                    appState.extendedMeta.addShadowTags(searchable, for: brief.id)
+                }
+            }
+            if isSQLiteLib && lib.isWritable {
+                let input = rec.toAIEnrichmentInput()
+                await Task.detached(priority: .utility) {
+                    _ = lib.batchUpsertAIEnrichment([input])
+                }.value
+            }
+            return true
+        } catch {
+            // Back off reachability probe briefly on transport errors.
+            lastSilentProbeReachable = false
+            lastSilentProbeAt = Date().timeIntervalSince1970
+            return false
+        }
     }
 
     func enrichItems(itemIndices: [UInt32], appState: AppState) {
@@ -598,6 +903,7 @@ final class LocalVLMHub: ObservableObject {
             : selectedModelName.trimmingCharacters(in: .whitespacesAndNewlines)
         let restrictedFolders = appState.restrictedAIFolderIds()
         let writeShadows = writeShadowTagsOnEnrich
+        let isSQLiteLib = (appState.libraryKind != .eagleLegacy)
 
         isEnriching = true
         enrichProgress = 0
@@ -623,6 +929,8 @@ final class LocalVLMHub: ObservableObject {
             var succeeded = 0
             var skippedPrivacy = 0
             var firstErr: String? = nil
+            var pendingSQLiteRecords: [VLMEnrichmentRecord] = []
+            pendingSQLiteRecords.reserveCapacity(16)
 
             for (offset, idx) in itemIndices.enumerated() {
                 guard !Task.isCancelled, let self, self.generation == gen else { break }
@@ -651,6 +959,9 @@ final class LocalVLMHub: ObservableObject {
                     )
                     guard !Task.isCancelled, self.generation == gen else { break }
                     self.recordsByItemId[brief.id] = rec
+                    if isSQLiteLib && lib.isWritable {
+                        pendingSQLiteRecords.append(rec)
+                    }
                     if writeShadows, let appState, appState.libHandle === lib {
                         let searchableTags = Self.searchableShadowTags(for: rec)
                         if !searchableTags.isEmpty {
@@ -674,7 +985,22 @@ final class LocalVLMHub: ObservableObject {
                 )
                 if succeeded % 8 == 0 {
                     self.persistRecordsAsync()
+                    if !pendingSQLiteRecords.isEmpty {
+                        let chunk = pendingSQLiteRecords
+                        pendingSQLiteRecords.removeAll(keepingCapacity: true)
+                        Task.detached(priority: .utility) {
+                            _ = Self.persistEnrichmentBatchToSQLite(chunk, lib: lib, isSQLiteLibrary: isSQLiteLib)
+                        }
+                    }
                 }
+            }
+
+            if !pendingSQLiteRecords.isEmpty {
+                let chunk = pendingSQLiteRecords
+                pendingSQLiteRecords.removeAll(keepingCapacity: false)
+                await Task.detached(priority: .utility) {
+                    _ = Self.persistEnrichmentBatchToSQLite(chunk, lib: lib, isSQLiteLibrary: isSQLiteLib)
+                }.value
             }
 
             guard let self, self.generation == gen else { return }
@@ -810,13 +1136,131 @@ final class LocalVLMHub: ObservableObject {
         )
     }
 
+    // MARK: - Loopback Structured JSON Transport (Shared by Enrichment & Deterministic VLM Copilot)
+
+    /// Executes a strictly loopback (`127.0.0.1` / `localhost` / `::1`) OpenAI-compatible
+    /// `/v1/chat/completions` call and parses the returned deterministic JSON object.
+    /// Zero cloud egress, zero system proxy routing, zero non-loopback redirects.
+    nonisolated static func callLoopbackStructuredJSON(
+        systemPrompt: String,
+        userPrompt: String,
+        imageDataURLs: [String] = [],
+        backend: LocalVLMBackend,
+        baseURL: String,
+        modelName: String,
+        temperature: Double = 0.12,
+        maxTokens: Int = 1536,
+        timeoutSeconds: TimeInterval = 75
+    ) async throws -> (rawText: String, jsonObject: [String: Any]) {
+        guard isStrictlyLoopbackURL(baseURL) else {
+            throw NSError(
+                domain: "LocalVLMHub",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "安全拦截：拒绝连接非本机地址（\(baseURL)）"]
+            )
+        }
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: "\(cleanBase)/v1/chat/completions") else {
+            throw NSError(domain: "LocalVLMHub", code: 12, userInfo: [NSLocalizedDescriptionKey: "端点 URL 无效"])
+        }
+
+        let userContent: Any
+        if imageDataURLs.isEmpty {
+            userContent = userPrompt
+        } else {
+            var parts: [[String: Any]] = [["type": "text", "text": userPrompt]]
+            for imgURL in imageDataURLs {
+                parts.append(["type": "image_url", "image_url": ["url": imgURL]])
+            }
+            userContent = parts
+        }
+
+        var body: [String: Any] = [
+            "model": modelName,
+            "temperature": temperature,
+            "max_tokens": maxTokens,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userContent],
+            ],
+        ]
+        if backend == .ollama {
+            body["response_format"] = ["type": "json_object"]
+        }
+
+        let payloadData = try JSONSerialization.data(withJSONObject: body)
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = payloadData
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = max(10, timeoutSeconds)
+        cfg.timeoutIntervalForResource = max(15, timeoutSeconds + 20)
+        cfg.connectionProxyDictionary = [:]
+        let redirectGuard = LoopbackOnlyRedirectDelegate()
+        let session = URLSession(configuration: cfg, delegate: redirectGuard, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            let errText = String(data: data.prefix(240), encoding: .utf8) ?? ""
+            throw NSError(
+                domain: "LocalVLMHub",
+                code: code,
+                userInfo: [NSLocalizedDescriptionKey: "本机 VLM 服务返回 HTTP \(code)：\(errText)"]
+            )
+        }
+
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let choices = root["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any],
+              let content = message["content"] as? String
+        else {
+            throw NSError(domain: "LocalVLMHub", code: 13, userInfo: [NSLocalizedDescriptionKey: "无法解析 VLM 响应内容"])
+        }
+
+        let cleaned = stripReasoningBlocks(content)
+        guard let dict = extractFirstJSONObject(from: cleaned) else {
+            throw NSError(
+                domain: "LocalVLMHub",
+                code: 14,
+                userInfo: [NSLocalizedDescriptionKey: "本机模型未返回有效 JSON 对象，请确认已选用支持结构化输出的模型"]
+            )
+        }
+        return (cleaned, dict)
+    }
+
     // MARK: - Helpers
+
+    nonisolated static func encodeCGImageJPEGDataURL(_ cg: CGImage, quality: Double = 0.80) -> String? {
+        let rep = NSBitmapImageRep(cgImage: cg)
+        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: quality]) else { return nil }
+        return "data:image/jpeg;base64,\(jpeg.base64EncodedString())"
+    }
+
+    nonisolated static func encodeImageFileJPEGDataURL(path: String, maxSide: Int = 768) -> String? {
+        encodeImageJPEGDataURL(path: path, maxSide: maxSide)
+    }
 
     nonisolated private static func encodeImageJPEGDataURL(path: String, maxSide: Int) -> String? {
         guard let cg = AICoreMLSupport.loadCGImage(path: path, maxSide: maxSide) else { return nil }
-        let rep = NSBitmapImageRep(cgImage: cg)
-        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.80]) else { return nil }
-        return "data:image/jpeg;base64,\(jpeg.base64EncodedString())"
+        return encodeCGImageJPEGDataURL(cg, quality: 0.80)
+    }
+
+    nonisolated static func extractFirstJSONObject(from rawText: String) -> [String: Any]? {
+        let trimmed = stripReasoningBlocks(rawText)
+        let candidate: String = {
+            if let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}"), start < end {
+                return String(trimmed[start...end])
+            }
+            return trimmed
+        }()
+        guard let data = candidate.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        return dict
     }
 
     nonisolated private static func stripReasoningBlocks(_ text: String) -> String {

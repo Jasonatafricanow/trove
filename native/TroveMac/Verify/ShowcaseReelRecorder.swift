@@ -14,8 +14,19 @@ func runShowcaseReelRecorder(demosDir: String, outDir: String, appState st: AppS
     let fm = FileManager.default
     try? fm.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
+    let env = ProcessInfo.processInfo.environment
+    let isLight = env["TROVE_SHOWCASE_APPEARANCE"]?.lowercased() == "light"
+    let showcaseAppearance = NSAppearance(named: isLight ? .aqua : .darkAqua)
+    let prevAppearance = st.appearanceMode
+    let prevLang = TroveL10n.preference
+    if let langReq = env["TROVE_SHOWCASE_LANG"]?.lowercased() {
+        if langReq == "en" { TroveL10n.preference = .en }
+        else if langReq == "zh" || langReq == "zh-hans" { TroveL10n.preference = .zhHans }
+    }
+    st.appearanceMode = isLight ? .light : .dark
+
     NSApp.setActivationPolicy(.regular)
-    NSApp.appearance = NSAppearance(named: .darkAqua)
+    NSApp.appearance = showcaseAppearance
     NSApp.activate(ignoringOtherApps: true)
 
     st.fontLensState.shouldPersistPreferences = false
@@ -42,7 +53,7 @@ func runShowcaseReelRecorder(demosDir: String, outDir: String, appState st: AppS
             )
             w.title = "Trove"
             w.toolbarStyle = .unified
-            w.appearance = NSAppearance(named: .darkAqua)
+            w.appearance = showcaseAppearance
             w.contentViewController = hc
             w.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -72,7 +83,7 @@ func runShowcaseReelRecorder(demosDir: String, outDir: String, appState st: AppS
     let winH: CGFloat = min(850, visFrame.height - 32)
     let winX = floor(visFrame.minX + (visFrame.width - winW) * 0.5)
     let winY = floor(visFrame.minY + (visFrame.height - winH) * 0.5)
-    win.appearance = NSAppearance(named: .darkAqua)
+    win.appearance = showcaseAppearance
     win.setFrame(NSRect(x: winX, y: winY, width: winW, height: winH), display: true)
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
@@ -435,6 +446,8 @@ func runShowcaseReelRecorder(demosDir: String, outDir: String, appState st: AppS
         await sleepMs(900)
     }
 
+    st.appearanceMode = prevAppearance
+    TroveL10n.preference = prevLang
     fputs("[ShowcaseReel] ALL 8 LIVE 60FPS CLIPS RECORDED SUCCESSFULLY!\n", stderr)
     exit(0)
 }

@@ -302,6 +302,490 @@ struct TroveVecNearDuplicateGroup: Sendable, Equatable {
     let minScore: Float
 }
 
+struct TroveVecRecipeTerm: Sendable, Equatable, Hashable {
+    let itemUid: UInt64
+    let weight: Float
+
+    init(itemUid: UInt64, weight: Float = 1.0) {
+        self.itemUid = itemUid
+        self.weight = weight
+    }
+}
+
+struct TroveVecRecipeSearchResult: Sendable, Equatable {
+    let hits: [TroveVecSearchHit]
+    let missingUids: [UInt64]
+}
+
+struct TroveVecCluster: Sendable, Equatable {
+    let uids: [UInt64]
+    let centroidUid: UInt64
+    let avgScore: Float
+}
+
+struct TroveVecClusterResult: Sendable, Equatable {
+    let clusters: [TroveVecCluster]
+    let unclusteredUids: [UInt64]
+}
+
+// MARK: - v0.9.5 Card Meta Slab Bits 7..=10 (Sparse RAM-Only, Zero SQLite I/O)
+
+extension CardMetaSlabMask {
+    static let quality: UInt32       = 1 << 7  // 0x080: qual {ae, sh, bl, ec, ut}
+    static let aiEnrichment: UInt32  = 1 << 8  // 0x100: ai {st, lt, md, cap}
+    static let revLinks: UInt32      = 1 << 9  // 0x200: rev, lnk
+    static let c2pa: UInt32          = 1 << 10 // 0x400: c2pa {src, iss}
+    /// Sparse RAM-only bitmask covering v0.9.5 bits 7..=10 (`0x780`).
+    static let sparseRAMMask: UInt32 = quality | aiEnrichment | revLinks | c2pa
+    /// Full v0.9.5 card-meta slab mask covering bits 0..=10 (`0x7FF`).
+    static let allV095: UInt32       = all | sparseRAMMask
+}
+
+enum C2PADigitalSourceType: String, CaseIterable, Codable, Hashable, Sendable {
+    case camera = "camera"
+    case aiGenerated = "ai_generated"
+    case edited = "edited"
+    case unknown = "unknown"
+
+    init(wireString: String) {
+        switch wireString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "camera": self = .camera
+        case "ai_generated", "aigenerated": self = .aiGenerated
+        case "edited": self = .edited
+        default: self = .unknown
+        }
+    }
+}
+
+struct WallCardQualityMeta: Equatable, Hashable, Sendable {
+    let aestheticScore: Float?
+    let sharpScore: Float?
+    let blurScore: Float?
+    let eyesClosed: Bool?
+    let isUtility: Bool?
+
+    var isEmpty: Bool {
+        aestheticScore == nil && sharpScore == nil && blurScore == nil
+            && eyesClosed == nil && isUtility == nil
+    }
+
+    static func parse(dict: [String: Any]) -> WallCardQualityMeta? {
+        let meta = WallCardQualityMeta(
+            aestheticScore: FFIJSON.float(dict, "ae", "aestheticScore", "aesthetic_score"),
+            sharpScore: FFIJSON.float(dict, "sh", "sharpScore", "sharp_score"),
+            blurScore: FFIJSON.float(dict, "bl", "blurScore", "blur_score"),
+            eyesClosed: FFIJSON.looseBool(dict, "ec", "eyesClosed", "eyes_closed"),
+            isUtility: FFIJSON.looseBool(dict, "ut", "isUtility", "is_utility")
+        )
+        return meta.isEmpty ? nil : meta
+    }
+}
+
+struct WallCardAIEnrichmentMeta: Equatable, Hashable, Sendable {
+    let style: String?
+    let lighting: String?
+    let mood: String?
+    let caption: String?
+
+    var isEmpty: Bool {
+        style == nil && lighting == nil && mood == nil && caption == nil
+    }
+
+    static func parse(dict: [String: Any]) -> WallCardAIEnrichmentMeta? {
+        let meta = WallCardAIEnrichmentMeta(
+            style: FFIJSON.nonEmptyStr(dict, "st", "style"),
+            lighting: FFIJSON.nonEmptyStr(dict, "lt", "lighting"),
+            mood: FFIJSON.nonEmptyStr(dict, "md", "mood"),
+            caption: FFIJSON.nonEmptyStr(dict, "cap", "caption")
+        )
+        return meta.isEmpty ? nil : meta
+    }
+}
+
+struct WallCardC2PASummary: Equatable, Hashable, Sendable {
+    let digitalSourceType: C2PADigitalSourceType
+    let issuer: String?
+
+    static func parse(dict: [String: Any]) -> WallCardC2PASummary? {
+        guard let rawSrc = FFIJSON.nonEmptyStr(dict, "src", "digitalSourceType", "digital_source_type") else {
+            return nil
+        }
+        return WallCardC2PASummary(
+            digitalSourceType: C2PADigitalSourceType(wireString: rawSrc),
+            issuer: FFIJSON.nonEmptyStr(dict, "iss", "issuer")
+        )
+    }
+}
+
+/// Decoded v0.9.5 sparse RAM card metadata (bits 7..=10) returned by `trove_items_card_meta_slab`.
+struct WallCardExtendedMeta: Equatable, Hashable, Sendable {
+    let quality: WallCardQualityMeta?
+    let aiEnrichment: WallCardAIEnrichmentMeta?
+    let revisionCount: UInt16?
+    let linkCount: UInt16?
+    let c2pa: WallCardC2PASummary?
+
+    var isEmpty: Bool {
+        quality == nil && aiEnrichment == nil && revisionCount == nil
+            && linkCount == nil && c2pa == nil
+    }
+
+    static func parse(dict obj: [String: Any]) -> WallCardExtendedMeta? {
+        let qual = FFIJSON.dict(obj, "qual", "quality").flatMap(WallCardQualityMeta.parse(dict:))
+        let ai = FFIJSON.dict(obj, "ai", "aiEnrichment", "ai_enrichment").flatMap(WallCardAIEnrichmentMeta.parse(dict:))
+        let rev: UInt16? = FFIJSON.int(obj, "rev", "revisionCount", "revision_count").flatMap { v in
+            v > 0 ? UInt16(clamping: v) : nil
+        }
+        let lnk: UInt16? = FFIJSON.int(obj, "lnk", "linkCount", "link_count").flatMap { v in
+            v > 0 ? UInt16(clamping: v) : nil
+        }
+        let c2pa = FFIJSON.dict(obj, "c2pa").flatMap(WallCardC2PASummary.parse(dict:))
+        let meta = WallCardExtendedMeta(
+            quality: qual,
+            aiEnrichment: ai,
+            revisionCount: rev,
+            linkCount: lnk,
+            c2pa: c2pa
+        )
+        return meta.isEmpty ? nil : meta
+    }
+
+    static func parse(jsonData: Data) -> WallCardExtendedMeta? {
+        guard !jsonData.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+              !obj.isEmpty
+        else { return nil }
+        return parse(dict: obj)
+    }
+}
+
+/// Combined bits 0..=6 (`WallCardMeta`) and bits 7..=10 (`WallCardExtendedMeta`) slab entry.
+struct WallCardSlabEntry: Equatable, Sendable {
+    let base: WallCardMeta?
+    let extended: WallCardExtendedMeta?
+}
+
+/// O(1) bounded viewport cache for v0.9.5 sparse RAM extended card metadata (bits 7..=10).
+final class BoundedWallCardExtendedMetaCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private let lru: BoundedLRUCache<UInt32, WallCardExtendedMeta?>
+    private var boundRev: UInt64 = 0
+
+    init(maxEntries: Int = 4096) {
+        self.lru = BoundedLRUCache(maxCount: max(64, maxEntries))
+    }
+
+    func resetIfNeeded(rev: UInt64) {
+        lock.withLock { ensureRevLocked(rev) }
+    }
+
+    func clear() {
+        lock.withLock {
+            boundRev = 0
+            lru.removeAll(keepingCapacity: false)
+        }
+    }
+
+    func lookup(_ itemIdx: UInt32, rev: UInt64) -> WallCardExtendedMeta?? {
+        lock.withLock {
+            guard boundRev == rev else { return nil }
+            return lru.get(itemIdx)
+        }
+    }
+
+    func collectMissing(from candidates: [UInt32], rev: UInt64, into missingOut: inout [UInt32]) {
+        lock.withLock {
+            ensureRevLocked(rev)
+            for idx in candidates where !lru.contains(idx) {
+                missingOut.append(idx)
+            }
+        }
+    }
+
+    func withReadAccess<R>(rev: UInt64, _ body: ((UInt32) -> WallCardExtendedMeta?) -> R) -> R {
+        lock.withLock {
+            guard boundRev == rev else { return body { _ in nil } }
+            return body { idx in lru.peek(idx) ?? nil }
+        }
+    }
+
+    func storeBatch(indices: [UInt32], values: [WallCardExtendedMeta?], rev: UInt64) {
+        lock.withLock {
+            ensureRevLocked(rev)
+            let n = min(indices.count, values.count)
+            for i in 0..<n {
+                lru.set(indices[i], value: values[i])
+            }
+        }
+    }
+
+    private func ensureRevLocked(_ rev: UInt64) {
+        if boundRev != rev {
+            boundRev = rev
+            lru.removeAll(keepingCapacity: true)
+        }
+    }
+}
+
+// MARK: - v0.9.5 Strongly-Typed Workflow DTOs
+
+struct AssetQualityUpsertInput: Equatable, Hashable, Sendable {
+    let assetId: String
+    let aestheticScore: Float?
+    let isUtility: Bool?
+    let blurScore: Float?
+    let eyesClosed: Bool?
+    let sharpScore: Float?
+
+    init(
+        assetId: String,
+        aestheticScore: Float? = nil,
+        isUtility: Bool? = nil,
+        blurScore: Float? = nil,
+        eyesClosed: Bool? = nil,
+        sharpScore: Float? = nil
+    ) {
+        self.assetId = assetId
+        self.aestheticScore = aestheticScore
+        self.isUtility = isUtility
+        self.blurScore = blurScore
+        self.eyesClosed = eyesClosed
+        self.sharpScore = sharpScore
+    }
+
+    func toJSONObject() -> [String: Any] {
+        var obj: [String: Any] = ["assetId": assetId]
+        if let aestheticScore, aestheticScore.isFinite { obj["aestheticScore"] = Double(aestheticScore) }
+        if let isUtility { obj["isUtility"] = isUtility }
+        if let blurScore, blurScore.isFinite { obj["blurScore"] = Double(blurScore) }
+        if let eyesClosed { obj["eyesClosed"] = eyesClosed }
+        if let sharpScore, sharpScore.isFinite { obj["sharpScore"] = Double(sharpScore) }
+        return obj
+    }
+}
+
+struct AssetAIEnrichmentUpsertInput: Equatable, Hashable, Sendable {
+    let assetId: String
+    let caption: String?
+    let style: String?
+    let lighting: String?
+    let mood: String?
+    let shadowTags: [String]?
+    let modelId: String?
+
+    init(
+        assetId: String,
+        caption: String? = nil,
+        style: String? = nil,
+        lighting: String? = nil,
+        mood: String? = nil,
+        shadowTags: [String]? = nil,
+        modelId: String? = nil
+    ) {
+        self.assetId = assetId
+        self.caption = caption
+        self.style = style
+        self.lighting = lighting
+        self.mood = mood
+        self.shadowTags = shadowTags
+        self.modelId = modelId
+    }
+
+    func toJSONObject() -> [String: Any] {
+        var obj: [String: Any] = ["assetId": assetId]
+        if let caption { obj["caption"] = caption }
+        if let style { obj["style"] = style }
+        if let lighting { obj["lighting"] = lighting }
+        if let mood { obj["mood"] = mood }
+        if let shadowTags { obj["shadowTags"] = shadowTags }
+        if let modelId, !modelId.isEmpty { obj["modelId"] = modelId }
+        return obj
+    }
+}
+
+enum AssetTextSourceKind: String, CaseIterable, Codable, Hashable, Sendable {
+    case transcript = "transcript"
+    case subtitle = "subtitle"
+    case docPage = "doc_page"
+    case body = "body"
+    case code = "code"
+    case webText = "web_text"
+}
+
+struct AssetTextChunkInput: Equatable, Hashable, Sendable {
+    let chunkIndex: Int64
+    let tsStartSec: Double?
+    let tsEndSec: Double?
+    let text: String
+
+    init(
+        chunkIndex: Int64,
+        tsStartSec: Double? = nil,
+        tsEndSec: Double? = nil,
+        text: String
+    ) {
+        self.chunkIndex = chunkIndex
+        self.tsStartSec = tsStartSec
+        self.tsEndSec = tsEndSec
+        self.text = text
+    }
+
+    func toJSONObject() -> [String: Any] {
+        var obj: [String: Any] = [
+            "chunkIndex": chunkIndex,
+            "text": text,
+        ]
+        if let tsStartSec, tsStartSec.isFinite { obj["tsStartSec"] = tsStartSec }
+        if let tsEndSec, tsEndSec.isFinite { obj["tsEndSec"] = tsEndSec }
+        return obj
+    }
+}
+
+struct AIGCLinksReconcileResult: Equatable, Sendable {
+    let created: Int
+    let skipped: Int
+}
+
+struct StoredVideoKeyframe: Equatable, Hashable, Sendable {
+    let frameIdx: Int
+    let tsSec: Double
+    let thumbRelPath: String?
+    let extraJson: String?
+}
+
+struct AssetC2PAInfo: Equatable, Hashable, Sendable {
+    let assetId: String
+    let hasC2PA: Bool
+    let issuer: String?
+    let digitalSourceType: C2PADigitalSourceType?
+    let claimGenerator: String?
+    let actions: [String]
+    let signedAt: String?
+    let verifiedChain: Bool
+}
+
+enum AssetRevisionSource: String, CaseIterable, Codable, Hashable, Sendable {
+    case manual = "manual"
+    case externalEdit = "external_edit"
+    case preRestore = "pre_restore"
+
+    init(wireString: String) {
+        switch wireString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "external_edit", "externaledit": self = .externalEdit
+        case "pre_restore", "prerestore": self = .preRestore
+        default: self = .manual
+        }
+    }
+}
+
+struct AssetRevisionRecord: Identifiable, Equatable, Hashable, Sendable {
+    let memberId: String
+    let revNum: Int64
+    let label: String
+    let relPath: String
+    let sizeBytes: Int64
+    let sha256Hex: String?
+    let createdAtMs: Int64
+    let source: AssetRevisionSource
+
+    var id: String { memberId }
+}
+
+struct AssetRevisionCreateResult: Equatable, Sendable {
+    let memberId: String
+    let revNum: Int64
+    let relPath: String
+    let sizeBytes: Int64
+    let sha256Hex: String?
+}
+
+struct AssetRevisionRestoreResult: Equatable, Sendable {
+    let restoredMemberId: String
+    let backupMemberId: String?
+}
+
+struct AssetRevisionDeleteResult: Equatable, Sendable {
+    let deletedMemberId: String
+}
+
+struct WorkspaceScenePreset: Identifiable, Codable, Equatable, Hashable, Sendable {
+    let id: String
+    var name: String
+    var icon: String
+    var lens: String
+    var layoutMode: String
+    var sort: String
+    var groupBy: String
+    var showSidebar: Bool
+    var showInspector: Bool
+    var cardMetaMode: String
+    var builtIn: Bool
+    var updatedAtMs: Int64
+
+    init(
+        id: String,
+        name: String,
+        icon: String = "square.grid.2x2",
+        lens: String = "all",
+        layoutMode: String = "masonry",
+        sort: String = "btime_desc",
+        groupBy: String = "none",
+        showSidebar: Bool = true,
+        showInspector: Bool = true,
+        cardMetaMode: String = "standard",
+        builtIn: Bool = false,
+        updatedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        self.id = id
+        self.name = name
+        self.icon = icon
+        self.lens = lens
+        self.layoutMode = layoutMode
+        self.sort = sort
+        self.groupBy = groupBy
+        self.showSidebar = showSidebar
+        self.showInspector = showInspector
+        self.cardMetaMode = cardMetaMode
+        self.builtIn = builtIn
+        self.updatedAtMs = updatedAtMs
+    }
+
+    init?(dict: [String: Any], fallbackId: String? = nil) {
+        guard let pid = FFIJSON.nonEmptyStr(dict, "id") ?? fallbackId, !pid.isEmpty else {
+            return nil
+        }
+        self.id = pid
+        self.name = FFIJSON.nonEmptyStr(dict, "name") ?? pid
+        self.icon = FFIJSON.nonEmptyStr(dict, "icon") ?? "square.grid.2x2"
+        self.lens = FFIJSON.nonEmptyStr(dict, "lens") ?? "all"
+        self.layoutMode = FFIJSON.nonEmptyStr(dict, "layoutMode", "layout_mode") ?? "masonry"
+        self.sort = FFIJSON.nonEmptyStr(dict, "sort") ?? "btime_desc"
+        self.groupBy = FFIJSON.nonEmptyStr(dict, "groupBy", "group_by") ?? "none"
+        self.showSidebar = FFIJSON.looseBool(dict, "showSidebar", "show_sidebar") ?? true
+        self.showInspector = FFIJSON.looseBool(dict, "showInspector", "show_inspector") ?? true
+        self.cardMetaMode = FFIJSON.nonEmptyStr(dict, "cardMetaMode", "card_meta_mode") ?? "standard"
+        self.builtIn = FFIJSON.looseBool(dict, "builtIn", "built_in") ?? false
+        self.updatedAtMs = FFIJSON.int64(dict, "updatedAtMs", "updated_at_ms") ?? 0
+    }
+
+    func toJSONObject() -> [String: Any] {
+        [
+            "id": id,
+            "name": name,
+            "icon": icon,
+            "lens": lens,
+            "layoutMode": layoutMode,
+            "sort": sort,
+            "groupBy": groupBy,
+            "showSidebar": showSidebar,
+            "showInspector": showInspector,
+            "cardMetaMode": cardMetaMode,
+            "builtIn": builtIn,
+            "updatedAtMs": updatedAtMs,
+        ]
+    }
+}
+
 /// O(1) bounded viewport cache for heterogeneous card rich metadata fetched via `trove_items_card_meta_slab`.
 /// Caches both present records and empty misses (for plain cards) keyed against `libraryRev` so scroll frames do 0 redundant FFI calls.
 final class BoundedWallCardMetaCache: @unchecked Sendable {
@@ -476,6 +960,264 @@ final class TroveLibraryHandle: @unchecked Sendable {
             payload["dstPath"] = dstPath
         }
         return workflowMutate(op: "pack.import", payload: payload)
+    }
+
+    // MARK: - v0.9.5 Strongly-Typed Workflow Helpers (AI / C2PA / Revisions / Presets)
+
+    private static func workflowSuccessData(_ res: [String: Any]?) -> [String: Any]? {
+        guard let res, FFIJSON.isSuccess(res) else { return nil }
+        let d = FFIJSON.unwrapData(res)
+        if let nested = FFIJSON.dict(d, "result") {
+            var merged = d
+            for (k, v) in nested { merged[k] = v }
+            return merged
+        }
+        return d
+    }
+
+    @discardableResult
+    func batchUpsertAssetQuality(_ items: [AssetQualityUpsertInput]) -> Int? {
+        guard !items.isEmpty else { return 0 }
+        let payload: [String: Any] = ["items": items.map { $0.toJSONObject() }]
+        guard let d = Self.workflowSuccessData(workflowMutate(op: "asset_quality.batch_upsert", payload: payload)) else {
+            return nil
+        }
+        return FFIJSON.int(d, "upserted")
+            ?? FFIJSON.strArray(d, "touchedAssetIds", "touched_asset_ids")?.count
+            ?? items.count
+    }
+
+    @discardableResult
+    func batchUpsertAIEnrichment(_ items: [AssetAIEnrichmentUpsertInput]) -> Int? {
+        guard !items.isEmpty else { return 0 }
+        let payload: [String: Any] = ["items": items.map { $0.toJSONObject() }]
+        guard let d = Self.workflowSuccessData(workflowMutate(op: "asset_ai_enrichment.batch_upsert", payload: payload)) else {
+            return nil
+        }
+        return FFIJSON.int(d, "upserted")
+            ?? FFIJSON.strArray(d, "touchedAssetIds", "touched_asset_ids")?.count
+            ?? items.count
+    }
+
+    @discardableResult
+    func replaceAssetTextChunks(
+        assetId: String,
+        sourceKind: AssetTextSourceKind,
+        lang: String? = nil,
+        chunks: [AssetTextChunkInput]
+    ) -> Int? {
+        guard !assetId.isEmpty else { return nil }
+        var payload: [String: Any] = [
+            "assetId": assetId,
+            "sourceKind": sourceKind.rawValue,
+            "chunks": chunks.map { $0.toJSONObject() },
+        ]
+        if let lang, !lang.isEmpty {
+            payload["lang"] = lang
+        }
+        guard let d = Self.workflowSuccessData(workflowMutate(op: "asset_text.replace", payload: payload)) else {
+            return nil
+        }
+        return FFIJSON.int(d, "written") ?? chunks.count
+    }
+
+    func reconcileAIGCLinks(
+        assetIds: [String]? = nil,
+        dryRun: Bool = false
+    ) -> AIGCLinksReconcileResult? {
+        var payload: [String: Any] = ["dryRun": dryRun]
+        if let assetIds, !assetIds.isEmpty {
+            payload["assetIds"] = assetIds
+        }
+        guard let d = Self.workflowSuccessData(workflowMutate(op: "aigc_links.reconcile", payload: payload)) else {
+            return nil
+        }
+        return AIGCLinksReconcileResult(
+            created: FFIJSON.int(d, "created") ?? 0,
+            skipped: FFIJSON.int(d, "skipped") ?? 0
+        )
+    }
+
+    func getVideoKeyframes(assetId: String) -> [StoredVideoKeyframe]? {
+        guard !assetId.isEmpty else { return [] }
+        guard let d = Self.workflowSuccessData(workflowGet(section: "video_keyframes:\(assetId)")) else {
+            return nil
+        }
+        let rawFrames = FFIJSON.dictArray(d, "frames", "keyframes") ?? []
+        return rawFrames.enumerated().map { idx, row in
+            let extraJson: String? = {
+                if let s = FFIJSON.nonEmptyStr(row, "extra", "extraJson", "extra_json") {
+                    return s
+                }
+                if let extraObj = row["extra"], !(extraObj is NSNull) {
+                    return FFIJSON.encode(extraObj, context: "videoKeyframes.extra")
+                }
+                return nil
+            }()
+            return StoredVideoKeyframe(
+                frameIdx: FFIJSON.int(row, "frameIdx", "frame_idx") ?? idx,
+                tsSec: FFIJSON.double(row, "tsSec", "ts_sec") ?? 0,
+                thumbRelPath: FFIJSON.nonEmptyStr(row, "thumbRelPath", "thumb_rel_path"),
+                extraJson: extraJson
+            )
+        }
+    }
+
+    func getC2PA(assetId: String) -> AssetC2PAInfo? {
+        guard !assetId.isEmpty else { return nil }
+        guard let d = Self.workflowSuccessData(workflowGet(section: "c2pa:\(assetId)")) else {
+            return nil
+        }
+        let rawSrc = FFIJSON.nonEmptyStr(d, "digitalSourceType", "digital_source_type")
+        return AssetC2PAInfo(
+            assetId: FFIJSON.nonEmptyStr(d, "assetId", "asset_id") ?? assetId,
+            hasC2PA: FFIJSON.looseBool(d, "hasC2pa", "has_c2pa", "hasC2PA") ?? false,
+            issuer: FFIJSON.nonEmptyStr(d, "issuer"),
+            digitalSourceType: rawSrc.map(C2PADigitalSourceType.init(wireString:)),
+            claimGenerator: FFIJSON.nonEmptyStr(d, "claimGenerator", "claim_generator"),
+            actions: FFIJSON.strArray(d, "actions") ?? [],
+            signedAt: FFIJSON.nonEmptyStr(d, "signedAt", "signed_at"),
+            verifiedChain: FFIJSON.looseBool(d, "verifiedChain", "verified_chain") ?? false
+        )
+    }
+
+    func listRevisions(assetId: String) -> [AssetRevisionRecord]? {
+        guard !assetId.isEmpty else { return [] }
+        guard let d = Self.workflowSuccessData(workflowGet(section: "revisions:\(assetId)")) else {
+            return nil
+        }
+        let rows = FFIJSON.dictArray(d, "revisions") ?? []
+        return rows.compactMap { row in
+            guard let memberId = FFIJSON.nonEmptyStr(row, "memberId", "member_id") else { return nil }
+            let srcRaw = FFIJSON.str(row, "source") ?? "manual"
+            return AssetRevisionRecord(
+                memberId: memberId,
+                revNum: FFIJSON.int64(row, "revNum", "rev_num") ?? 0,
+                label: FFIJSON.str(row, "label") ?? "",
+                relPath: FFIJSON.str(row, "relPath", "rel_path") ?? "",
+                sizeBytes: FFIJSON.int64(row, "sizeBytes", "size_bytes") ?? 0,
+                sha256Hex: FFIJSON.nonEmptyStr(row, "sha256Hex", "sha256_hex"),
+                createdAtMs: FFIJSON.int64(row, "createdAtMs", "created_at_ms") ?? 0,
+                source: AssetRevisionSource(wireString: srcRaw)
+            )
+        }
+    }
+
+    func createRevision(
+        assetId: String,
+        label: String? = nil,
+        source: AssetRevisionSource = .manual
+    ) -> AssetRevisionCreateResult? {
+        guard !assetId.isEmpty else { return nil }
+        var payload: [String: Any] = [
+            "assetId": assetId,
+            "source": source.rawValue,
+        ]
+        if let label, !label.isEmpty {
+            payload["label"] = label
+        }
+        guard let d = Self.workflowSuccessData(workflowMutate(op: "revision.create", payload: payload)),
+              let memberId = FFIJSON.nonEmptyStr(d, "memberId", "member_id")
+        else { return nil }
+        return AssetRevisionCreateResult(
+            memberId: memberId,
+            revNum: FFIJSON.int64(d, "revNum", "rev_num") ?? 0,
+            relPath: FFIJSON.str(d, "relPath", "rel_path") ?? "",
+            sizeBytes: FFIJSON.int64(d, "sizeBytes", "size_bytes") ?? 0,
+            sha256Hex: FFIJSON.nonEmptyStr(d, "sha256Hex", "sha256_hex")
+        )
+    }
+
+    func restoreRevision(
+        assetId: String,
+        memberId: String,
+        backupCurrent: Bool = true
+    ) -> AssetRevisionRestoreResult? {
+        guard !assetId.isEmpty, !memberId.isEmpty else { return nil }
+        let payload: [String: Any] = [
+            "assetId": assetId,
+            "memberId": memberId,
+            "backupCurrent": backupCurrent,
+        ]
+        guard let d = Self.workflowSuccessData(workflowMutate(op: "revision.restore", payload: payload)),
+              let restored = FFIJSON.nonEmptyStr(d, "restoredMemberId", "restored_member_id")
+        else { return nil }
+        return AssetRevisionRestoreResult(
+            restoredMemberId: restored,
+            backupMemberId: FFIJSON.nonEmptyStr(d, "backupMemberId", "backup_member_id")
+        )
+    }
+
+    func deleteRevision(
+        assetId: String,
+        memberId: String
+    ) -> AssetRevisionDeleteResult? {
+        guard !assetId.isEmpty, !memberId.isEmpty else { return nil }
+        let payload: [String: Any] = [
+            "assetId": assetId,
+            "memberId": memberId,
+        ]
+        guard let d = Self.workflowSuccessData(workflowMutate(op: "revision.delete", payload: payload)),
+              let deleted = FFIJSON.nonEmptyStr(d, "deletedMemberId", "deleted_member_id")
+        else { return nil }
+        return AssetRevisionDeleteResult(deletedMemberId: deleted)
+    }
+
+    /// Loads workspace scene presets stored in `workflow_kv` (`section = "workspace_presets"`).
+    /// Returns `nil` for legacy stores where `workflow_get` is unsupported (callers fall back to `UserDefaults`).
+    func getWorkspacePresets() -> [WorkspaceScenePreset]? {
+        guard let d = Self.workflowSuccessData(workflowGet(section: "kv:workspace_presets")) else {
+            return nil
+        }
+        guard let entries = FFIJSON.dict(d, "entries") else { return [] }
+        var out: [WorkspaceScenePreset] = []
+        out.reserveCapacity(entries.count)
+        for (key, rawVal) in entries {
+            if let obj = rawVal as? [String: Any],
+               let preset = WorkspaceScenePreset(dict: obj, fallbackId: key)
+            {
+                out.append(preset)
+            } else if let str = rawVal as? String,
+                      let data = str.data(using: .utf8),
+                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let preset = WorkspaceScenePreset(dict: obj, fallbackId: key)
+            {
+                out.append(preset)
+            }
+        }
+        out.sort { lhs, rhs in
+            if lhs.builtIn != rhs.builtIn { return lhs.builtIn }
+            if lhs.updatedAtMs != rhs.updatedAtMs { return lhs.updatedAtMs > rhs.updatedAtMs }
+            return lhs.id < rhs.id
+        }
+        return out
+    }
+
+    @discardableResult
+    func setWorkspacePreset(_ preset: WorkspaceScenePreset) -> Bool {
+        guard !preset.id.isEmpty else { return false }
+        let res = workflowMutate(
+            op: "workflow_kv.set",
+            payload: [
+                "section": "workspace_presets",
+                "key": preset.id,
+                "value": preset.toJSONObject(),
+            ]
+        )
+        return FFIJSON.isSuccess(res)
+    }
+
+    @discardableResult
+    func deleteWorkspacePreset(id: String) -> Bool {
+        guard !id.isEmpty else { return false }
+        let res = workflowMutate(
+            op: "workflow_kv.delete",
+            payload: [
+                "section": "workspace_presets",
+                "key": id,
+            ]
+        )
+        return FFIJSON.isSuccess(res)
     }
 
     // MARK: - Structured Thread-Local FFI Error Diagnostics (v0.8.0)
@@ -903,6 +1645,44 @@ final class TroveLibraryHandle: @unchecked Sendable {
             guard let base = slice.baseAddress else { return nil }
             let sliceData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: slice.count, deallocator: .none)
             return WallCardMeta.parse(jsonData: sliceData)
+        }
+    }
+
+    /// Fetches v0.9.5 sparse RAM card metadata (bits 7..=10: quality, AI enrichment, revision/link counts, C2PA)
+    /// in ONE C-ABI call with zero SQLite queries on 500k hot paths.
+    func itemsCardExtendedMetaSlab(
+        itemIndices: [UInt32],
+        fieldsMask: UInt32 = CardMetaSlabMask.sparseRAMMask
+    ) -> [WallCardExtendedMeta?] {
+        guard !itemIndices.isEmpty else { return [] }
+        let blobPtr = itemIndices.withUnsafeBufferPointer { buf in
+            trove_items_card_meta_slab(ptr, buf.baseAddress, buf.count, fieldsMask)
+        }
+        return FFIJSON.mapIdBlob(blobPtr, emptyFallbackCount: itemIndices.count, emptyValue: { nil }) { slice in
+            guard let base = slice.baseAddress else { return nil }
+            let sliceData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: slice.count, deallocator: .none)
+            return WallCardExtendedMeta.parse(jsonData: sliceData)
+        }
+    }
+
+    /// Fetches both base (bits 0..=6) and sparse extended (bits 7..=10) metadata in a single `#78` slab roundtrip.
+    func itemsCardSlabEntries(
+        itemIndices: [UInt32],
+        fieldsMask: UInt32 = CardMetaSlabMask.allV095
+    ) -> [WallCardSlabEntry?] {
+        guard !itemIndices.isEmpty else { return [] }
+        let wantBase = (fieldsMask & CardMetaSlabMask.all) != 0
+        let wantExt = (fieldsMask & CardMetaSlabMask.sparseRAMMask) != 0
+        let blobPtr = itemIndices.withUnsafeBufferPointer { buf in
+            trove_items_card_meta_slab(ptr, buf.baseAddress, buf.count, fieldsMask)
+        }
+        return FFIJSON.mapIdBlob(blobPtr, emptyFallbackCount: itemIndices.count, emptyValue: { nil }) { slice in
+            guard let base = slice.baseAddress else { return nil }
+            let sliceData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: slice.count, deallocator: .none)
+            let baseMeta = wantBase ? WallCardMeta.parse(jsonData: sliceData) : nil
+            let extMeta = wantExt ? WallCardExtendedMeta.parse(jsonData: sliceData) : nil
+            if baseMeta == nil && extMeta == nil { return nil }
+            return WallCardSlabEntry(base: baseMeta, extended: extMeta)
         }
     }
 
@@ -1919,16 +2699,32 @@ final class TroveVecIndexHandle: @unchecked Sendable {
               let hitsArr = FFIJSON.dictArray(data, "hits")
         else { return [] }
 
-        return hitsArr.compactMap { h in
+        return Self.parseSearchHits(hitsArr)
+    }
+
+    private static func parseSearchHits(_ hitsArr: [[String: Any]]) -> [TroveVecSearchHit] {
+        hitsArr.compactMap { h in
             guard let uid = FFIJSON.uint64(h, "itemUid", "uid") else { return nil }
             return TroveVecSearchHit(
                 itemUid: uid,
                 score: FFIJSON.float(h, "score") ?? 0,
                 cosine: FFIJSON.float(h, "cosine"),
-                vecRank: FFIJSON.int(h, "vecRank"),
-                ftsRank: FFIJSON.int(h, "ftsRank")
+                vecRank: FFIJSON.int(h, "vecRank", "vec_rank"),
+                ftsRank: FFIJSON.int(h, "ftsRank", "fts_rank")
             )
         }
+    }
+
+    /// Deterministic non-zero 64-bit UID for partitioned video keyframe vector indices (`kf:<assetId>:<frameIdx>`).
+    @inline(__always)
+    static func keyframeUid(assetId: String, frameIdx: Int) -> UInt64 {
+        TroveLibraryHandle.itemUid(forId: "kf:\(assetId):\(frameIdx)")
+    }
+
+    /// Deterministic non-zero 64-bit UID for partitioned face vector indices (`face:<faceId>`).
+    @inline(__always)
+    static func faceUid(faceId: String) -> UInt64 {
+        TroveLibraryHandle.itemUid(forId: "face:\(faceId)")
     }
 
     func getVector(itemUid: UInt64) -> [Float]? {
@@ -1941,6 +2737,126 @@ final class TroveVecIndexHandle: @unchecked Sendable {
               rawVec.count == Int(dim)
         else { return nil }
         return rawVec.map(\.floatValue)
+    }
+
+    /// Batch dequantized vector lookup (`mode = "get_vectors_batch"`), automatically chunked into
+    /// `<= 2048` UID requests per C-ABI call.
+    func getVectorsBatch(uids: [UInt64]) -> [UInt64: [Float]] {
+        guard !uids.isEmpty else { return [:] }
+        var seen = Set<UInt64>(minimumCapacity: uids.count)
+        var unique: [UInt64] = []
+        unique.reserveCapacity(uids.count)
+        for u in uids where seen.insert(u).inserted {
+            unique.append(u)
+        }
+
+        let maxBatch = 2048
+        let expectedDim = Int(dim)
+        var result: [UInt64: [Float]] = [:]
+        result.reserveCapacity(unique.count)
+
+        var start = 0
+        while start < unique.count {
+            let end = min(start + maxBatch, unique.count)
+            let chunk = Array(unique[start..<end])
+            start = end
+            guard let data = vecQueryData(
+                reqObj: ["mode": "get_vectors_batch", "itemUids": chunk],
+                context: "vec.getVectorsBatch"
+            ),
+                  let vecsDict = FFIJSON.dict(data, "vectors")
+            else { continue }
+
+            for (key, rawVal) in vecsDict {
+                guard let uid = UInt64(key),
+                      let nums = rawVal as? [NSNumber],
+                      nums.count == expectedDim
+                else { continue }
+                result[uid] = nums.map(\.floatValue)
+            }
+        }
+        return result
+    }
+
+    /// Positive/negative visual recipe search (`w₁·A + w₂·B - w₃·C`) and moodboard centroid retrieval
+    /// (`mode = "recipe_search"`), with optional normalized text-vector overlay and Hybrid RRF.
+    func recipeSearch(
+        terms: [TroveVecRecipeTerm],
+        textVec: [Float]? = nil,
+        textWeight: Float = 1.0,
+        excludeTermUids: Bool = true,
+        topK: Int = 240,
+        coarseK: Int = 2048,
+        minScore: Float? = nil,
+        allowedUids: [UInt64]? = nil,
+        lexicalUids: [UInt64]? = nil,
+        rrfK: Float = 60.0,
+        vecWeight: Float = 1.15,
+        lexWeight: Float = 0.85
+    ) -> TroveVecRecipeSearchResult {
+        if let textVec, textVec.count != Int(dim) {
+            return TroveVecRecipeSearchResult(hits: [], missingUids: [])
+        }
+        let termsJSON: [[String: Any]] = terms.map { term in
+            [
+                "itemUid": term.itemUid,
+                "weight": term.weight.isFinite ? Double(term.weight) : 0.0,
+            ]
+        }
+        var reqObj: [String: Any] = [
+            "mode": "recipe_search",
+            "terms": termsJSON,
+            "excludeTermUids": excludeTermUids,
+            "topK": max(1, min(5000, topK)),
+            "coarseK": max(64, min(50_000, coarseK)),
+            "rrfK": rrfK.isFinite ? max(1.0, Double(rrfK)) : 60.0,
+            "vecWeight": vecWeight.isFinite ? max(0.0, Double(vecWeight)) : 1.15,
+            "lexWeight": lexWeight.isFinite ? max(0.0, Double(lexWeight)) : 0.85,
+        ]
+        if textWeight.isFinite {
+            reqObj["textWeight"] = Double(textWeight)
+        }
+        if let minScore, minScore.isFinite { reqObj["minScore"] = Double(minScore) }
+        if let allowedUids { reqObj["allowedUids"] = allowedUids }
+        if let lexicalUids, !lexicalUids.isEmpty { reqObj["lexicalUids"] = lexicalUids }
+
+        guard let data = vecQueryData(queryVec: textVec, reqObj: reqObj, context: "vec.recipeSearch") else {
+            return TroveVecRecipeSearchResult(hits: [], missingUids: [])
+        }
+        let hits = Self.parseSearchHits(FFIJSON.dictArray(data, "hits") ?? [])
+        let missing = (FFIJSON.numArray(data, "missingUids", "missing_uids") ?? []).map(\.uint64Value)
+        return TroveVecRecipeSearchResult(hits: hits, missingUids: missing)
+    }
+
+    /// Deterministic greedy semantic clustering of a UID subset into Moodboard frames (`mode = "cluster_uids"`).
+    func clusterUids(
+        _ itemUids: [UInt64],
+        threshold: Float = 0.72,
+        maxClusters: Int = 12
+    ) -> TroveVecClusterResult {
+        guard !itemUids.isEmpty else {
+            return TroveVecClusterResult(clusters: [], unclusteredUids: [])
+        }
+        let safeThreshold: Double = threshold.isFinite ? Double(max(0.0, min(1.0, threshold))) : 0.72
+        let reqObj: [String: Any] = [
+            "mode": "cluster_uids",
+            "itemUids": itemUids,
+            "threshold": safeThreshold,
+            "maxClusters": max(0, min(512, maxClusters)),
+        ]
+        guard let data = vecQueryData(reqObj: reqObj, context: "vec.clusterUids") else {
+            return TroveVecClusterResult(clusters: [], unclusteredUids: itemUids)
+        }
+        let rawClusters = FFIJSON.dictArray(data, "clusters") ?? []
+        let clusters: [TroveVecCluster] = rawClusters.compactMap { c in
+            guard let rawUids = FFIJSON.numArray(c, "uids"), rawUids.count >= 2 else { return nil }
+            let uids = rawUids.map(\.uint64Value)
+            let centroid = FFIJSON.uint64(c, "centroidUid", "centroid_uid") ?? uids[0]
+            let avgScore = FFIJSON.float(c, "avgScore", "avg_score") ?? 0
+            return TroveVecCluster(uids: uids, centroidUid: centroid, avgScore: avgScore)
+        }
+        let unclustered = (FFIJSON.numArray(data, "unclusteredUids", "unclustered_uids") ?? []).map(\.uint64Value)
+        return TroveVecClusterResult(clusters: clusters, unclusteredUids: unclustered)
     }
 
     func findNearDuplicates(

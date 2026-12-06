@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "trove-bench"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "libc",
  "serde_json",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "trove-conditions"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "chrono",
  "regex",
@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "trove-core"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "bincode",
  "chrono",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "trove-ffi"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "bincode",
  "libc",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "trove-ingest"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "base64",
  "libc",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "trove-mcp"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "base64",
  "rusqlite",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "trove-migrate"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "trove-server"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "axum",
  "bytes",
@@ -1302,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "trove-store"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "libc",
  "rand",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "trove-types"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "chrono",
  "serde",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "trove-write"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "base64",
  "chrono",

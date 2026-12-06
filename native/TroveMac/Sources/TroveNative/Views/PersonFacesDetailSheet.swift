@@ -364,7 +364,7 @@ struct PersonFacesDetailSheet: View {
                 }
 
                 if list.isEmpty {
-                    ContentUnavailableView {
+                    TroveEmptyStateView {
                         Label(
                             TroveL10n.t("people.faces.empty_title", fallback: "暂无可显示的人脸"),
                             systemImage: "person.slash"
@@ -437,7 +437,7 @@ struct PersonFacesDetailSheet: View {
                 closeChildModalsAndDismiss()
             }
         }
-        .onChange(of: list.map(\.row)) { _, validRows in
+        .troveOnChange(of: list.map(\.row)) { _, validRows in
             if !selectedRows.isEmpty {
                 selectedRows.formIntersection(Set(validRows))
             }
@@ -445,7 +445,7 @@ struct PersonFacesDetailSheet: View {
                 closeChildModalsAndDismiss()
             }
         }
-        .onChange(of: faceEngine.people.map(\.id)) { _, validPersonIds in
+        .troveOnChange(of: faceEngine.people.map(\.id)) { _, validPersonIds in
             if !validPersonIds.contains(person.id) {
                 closeChildModalsAndDismiss()
             }
@@ -967,11 +967,11 @@ struct PersonRenameSheet: View {
             nameDraft = person.name
             collision = nil
         }
-        .onChange(of: person.id) { _, _ in
+        .troveOnChange(of: person.id) { _, _ in
             nameDraft = person.name
             collision = nil
         }
-        .onChange(of: nameDraft) { _, _ in
+        .troveOnChange(of: nameDraft) { _, _ in
             if collision != nil {
                 collision = nil
             }

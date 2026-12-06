@@ -145,7 +145,7 @@ struct DuplicatesSheet: View {
                 startScan()
             }
         }
-        .onChange(of: appState.privacyVault.stateRevision) { _, _ in
+        .troveOnChange(of: appState.privacyVault.stateRevision) { _, _ in
             startScan()
         }
         .sheet(item: $previewItem) { item in
@@ -261,7 +261,7 @@ struct DuplicatesSheet: View {
                 .pickerStyle(.segmented)
                 .frame(width: 470)
                 .accessibilityLabel(TroveL10n.t("dup.ui.mode_a11y", fallback: "选择查重算法模式"))
-                .onChange(of: controller.mode) { _, _ in
+                .troveOnChange(of: controller.mode) { _, _ in
                     startScan()
                 }
 
@@ -274,14 +274,14 @@ struct DuplicatesSheet: View {
                 .controlSize(.small)
                 .frame(width: 180)
                 .accessibilityLabel(TroveL10n.t("dup.ui.keep_policy", fallback: "自动保留策略"))
-                .onChange(of: controller.keepPolicy) { _, _ in
+                .troveOnChange(of: controller.keepPolicy) { _, _ in
                     keepIdOverrides.removeAll()
                 }
 
                 Toggle(TroveL10n.t("dup.ui.ignore_tiny", fallback: "忽略 <1 KB"), isOn: $controller.ignoreTinyFiles)
                     .toggleStyle(.checkbox)
                     .font(.caption)
-                    .onChange(of: controller.ignoreTinyFiles) { _, _ in
+                    .troveOnChange(of: controller.ignoreTinyFiles) { _, _ in
                         startScan()
                     }
 
@@ -479,7 +479,7 @@ struct DuplicatesSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if activeGroups.isEmpty {
-            ContentUnavailableView {
+            TroveEmptyStateView {
                 Label(emptyStateTitle, systemImage: "checkmark.seal")
             } description: {
                 Text(emptyStateDescription)

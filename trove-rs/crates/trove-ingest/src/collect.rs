@@ -60,10 +60,15 @@ pub fn merge_bounded_collected_urls(
     rev_dedup
 }
 
-const EXT_OK: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "avif", "bmp", "svg", "heic", "heif", "mp4", "mov",
-    "webm", "m4v", "pdf",
-];
+/// Unified URL-collection extension whitelist backed by the `trove_types` 184-extension SSoT
+/// (`KNOWN_EXT_TABLE` / `is_supported_creative_ext`) with an explicit executable-blacklist guard.
+pub fn is_allowed_collect_ext(ext: &str) -> bool {
+    let n = trove_types::norm_ext(ext);
+    if n.is_empty() || trove_types::is_rejected_executable_ext(&n) {
+        return false;
+    }
+    trove_types::ext_code_lower(&n) > 0 || trove_types::is_supported_creative_ext(&n)
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CollectItemInput {
@@ -144,7 +149,13 @@ impl Drop for TempDirGuard {
 }
 
 fn ext_from_mime(ctype: &str) -> Option<&'static str> {
-    match ctype {
+    let mime = ctype
+        .split(';')
+        .next()
+        .unwrap_or(ctype)
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
         "image/jpeg" | "image/jpg" => Some(".jpg"),
         "image/png" => Some(".png"),
         "image/webp" => Some(".webp"),
@@ -154,10 +165,33 @@ fn ext_from_mime(ctype: &str) -> Option<&'static str> {
         "image/svg+xml" => Some(".svg"),
         "image/heic" => Some(".heic"),
         "image/heif" => Some(".heif"),
+        "image/tiff" => Some(".tiff"),
+        "image/jxl" => Some(".jxl"),
+        "image/x-exr" => Some(".exr"),
+        "image/vnd.adobe.photoshop" | "application/x-photoshop" => Some(".psd"),
         "video/mp4" => Some(".mp4"),
         "video/webm" => Some(".webm"),
         "video/quicktime" => Some(".mov"),
+        "audio/mpeg" => Some(".mp3"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some(".wav"),
+        "audio/flac" | "audio/x-flac" => Some(".flac"),
+        "audio/ogg" => Some(".ogg"),
+        "audio/opus" => Some(".opus"),
+        "audio/mp4" | "audio/x-m4a" => Some(".m4a"),
+        "audio/aac" => Some(".aac"),
+        "audio/aiff" | "audio/x-aiff" => Some(".aiff"),
+        "model/gltf-binary" => Some(".glb"),
+        "model/gltf+json" => Some(".gltf"),
+        "model/vnd.usdz+zip" => Some(".usdz"),
+        "font/ttf" | "application/x-font-ttf" => Some(".ttf"),
+        "font/otf" | "application/x-font-opentype" => Some(".otf"),
+        "font/woff" => Some(".woff"),
+        "font/woff2" => Some(".woff2"),
         "application/pdf" => Some(".pdf"),
+        "application/zip" => Some(".zip"),
+        "application/json" => Some(".json"),
+        "text/markdown" => Some(".md"),
+        "text/plain" => Some(".txt"),
         _ => None,
     }
 }
@@ -175,6 +209,33 @@ pub fn sniff_ext_magic(head: &[u8]) -> Option<&'static str> {
     }
     if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
         return Some(".webp");
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return Some(".wav");
+    }
+    if head.len() >= 4 && &head[0..4] == b"fLaC" {
+        return Some(".flac");
+    }
+    if head.len() >= 4 && &head[0..4] == b"OggS" {
+        return Some(".ogg");
+    }
+    if head.len() >= 4 && &head[0..4] == b"glTF" {
+        return Some(".glb");
+    }
+    if head.len() >= 4 && &head[0..4] == b"8BPS" {
+        return Some(".psd");
+    }
+    if head.len() >= 4 && &head[0..4] == b"\x76\x2f\x31\x01" {
+        return Some(".exr");
+    }
+    if head.len() >= 4 && &head[0..4] == b"wOF2" {
+        return Some(".woff2");
+    }
+    if head.len() >= 4 && &head[0..4] == b"wOFF" {
+        return Some(".woff");
+    }
+    if head.len() >= 4 && &head[0..4] == b"OTTO" {
+        return Some(".otf");
     }
     if head.len() >= 2 && &head[0..2] == b"BM" {
         return Some(".bmp");
@@ -211,11 +272,25 @@ pub fn ext_for(url: &str, ctype: &str, head: &[u8]) -> String {
     let clean = url.split('?').next().unwrap_or(url);
     let clean = clean.split('#').next().unwrap_or(clean);
     let last_seg = clean.rsplit('/').next().unwrap_or("");
-    if let Some((_, suf)) = last_seg.rsplit_once('.') {
-        let low = suf.to_ascii_lowercase();
-        if EXT_OK.contains(&low.as_str()) {
+    let url_ext = last_seg
+        .rsplit_once('.')
+        .map(|(_, suf)| trove_types::norm_ext(suf))
+        .filter(|low| is_allowed_collect_ext(low));
+
+    // If the URL path ends with a web-wrapper extension (e.g. `.html`/`.htm`) yet the server
+    // returned a binary media payload (image/video/audio/pdf/font/3d), trust MIME/magic first.
+    if let Some(ref low) = url_ext {
+        let is_web_wrapper = matches!(low.as_str(), "html" | "htm");
+        if !is_web_wrapper {
             return format!(".{low}");
         }
+        if let Some(m) = ext_from_mime(ctype) {
+            return m.to_string();
+        }
+        if let Some(m) = sniff_ext_magic(head) {
+            return m.to_string();
+        }
+        return format!(".{low}");
     }
     if let Some(m) = ext_from_mime(ctype) {
         return m.to_string();
@@ -886,6 +961,66 @@ mod tests {
                 ("https://cdn.example.com/3.jpg".to_string(), "ID3".to_string()),
                 ("https://cdn.example.com/4.jpg".to_string(), "ID4".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn v095_collect_ext_ssot_covers_184_creative_exts_and_blocks_executables() {
+        // Every non-empty entry in `trove_types::KNOWN_EXT_TABLE` (184 slots, 183 exts) must be accepted.
+        assert!(trove_types::KNOWN_EXT_TABLE.len() >= 184);
+        for &ext in trove_types::KNOWN_EXT_TABLE.iter().skip(1) {
+            assert!(
+                is_allowed_collect_ext(ext),
+                "KNOWN_EXT_TABLE entry `.{ext}` must be allowed by collect SSoT"
+            );
+        }
+
+        // High-value non-image creative assets must never degrade to `.bin`
+        for (url, expected) in [
+            ("https://cdn.example.com/sfx/rain.wav?dl=1", ".wav"),
+            ("https://cdn.example.com/sfx/loop.flac", ".flac"),
+            ("https://cdn.example.com/sfx/theme.mp3", ".mp3"),
+            ("https://cdn.example.com/models/hero.glb", ".glb"),
+            ("https://cdn.example.com/models/hero.usdz", ".usdz"),
+            ("https://cdn.example.com/models/mesh.obj", ".obj"),
+            ("https://cdn.example.com/env/studio.hdr", ".hdr"),
+            ("https://cdn.example.com/render/pass.exr", ".exr"),
+            ("https://cdn.example.com/fonts/Inter.woff2", ".woff2"),
+            ("https://cdn.example.com/fonts/Inter.otf", ".otf"),
+            ("https://cdn.example.com/luts/kodak.cube", ".cube"),
+            ("https://cdn.example.com/design/keyart.psd", ".psd"),
+            ("https://cdn.example.com/design/ui.fig", ".fig"),
+            ("https://cdn.example.com/design/brand.ai", ".ai"),
+            ("https://cdn.example.com/shaders/bloom.wgsl", ".wgsl"),
+            ("https://cdn.example.com/pack/icons.zip", ".zip"),
+        ] {
+            assert_eq!(ext_for(url, "", b""), expected, "url={url}");
+        }
+
+        // Executable blacklist must always be hard-rejected
+        for &bad in trove_types::REJECTED_EXECUTABLE_EXTS {
+            assert!(
+                !is_allowed_collect_ext(bad),
+                "executable `.{bad}` must be rejected"
+            );
+            let url = format!("https://cdn.example.com/payload.{bad}");
+            assert_eq!(ext_for(&url, "", b"random"), ".bin", "bad url={url}");
+        }
+
+        // MIME & magic sniffing for newly covered creative formats + web-wrapper override
+        assert_eq!(ext_for("https://a.com/dl", "audio/wav; charset=binary", b""), ".wav");
+        assert_eq!(ext_for("https://a.com/dl", "model/gltf-binary", b""), ".glb");
+        assert_eq!(ext_for("https://a.com/dl", "font/woff2", b""), ".woff2");
+        assert_eq!(ext_for("https://a.com/dl", "", b"glTF\x02\x00\x00\x00"), ".glb");
+        assert_eq!(ext_for("https://a.com/dl", "", b"RIFF\x24\x00\x00\x00WAVEfmt "), ".wav");
+        assert_eq!(ext_for("https://a.com/dl", "", b"8BPS\x00\x01"), ".psd");
+        assert_eq!(
+            ext_for("https://a.com/view.html", "image/png", b"\x89PNG\r\n\x1a\n"),
+            ".png"
+        );
+        assert_eq!(
+            ext_for("https://a.com/article.html", "text/html; charset=utf-8", b"<!doctype html>"),
+            ".html"
         );
     }
 }

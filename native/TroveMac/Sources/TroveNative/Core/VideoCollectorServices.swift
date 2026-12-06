@@ -1590,7 +1590,7 @@ private enum VideoTrackProbe {
             return "H.264"
         case kCMVideoCodecType_HEVC, kCMVideoCodecType_HEVCWithAlpha:
             return "HEVC"
-        case kCMVideoCodecType_AV1:
+        case 0x6176_3031: // 'av01' (kCMVideoCodecType_AV1 is macOS 14.0+)
             return "AV1"
         case kCMVideoCodecType_VP9:
             return "VP9"

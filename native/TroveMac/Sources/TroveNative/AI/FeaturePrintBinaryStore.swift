@@ -2,22 +2,76 @@ import Accelerate
 import Foundation
 @preconcurrency import Vision
 
-/// Compact mmap-friendly binary store for Apple Vision `VNGenerateImageFeaturePrintRequestRevision2`
-/// vectors (`prints_v8_rev2.bin`), replacing the legacy 4× bloated JSON+Base64 `prints_v7.archive`.
+/// Compact mmap-friendly binary store for Apple Vision image FeaturePrint vectors:
+/// - macOS 14+: `VNGenerateImageFeaturePrintRequestRevision2` (768-d) in `prints_v8_rev2.bin`
+/// - macOS 13:  `VNGenerateImageFeaturePrintRequestRevision1` (2048-d) in `prints_v8_rev1.bin`
+/// Replaces the legacy 4× bloated JSON+Base64 `prints_v7.archive` while keeping Rev 1 and Rev 2
+/// caches strictly isolated by filename, binary header revision, and vector dimensionality.
 ///
 /// Binary layout (little-endian):
 /// - `[0..4]`   Magic `"TVFP"` (`0x54, 0x56, 0x46, 0x50`)
 /// - `[4..8]`   Format version `UInt32 = 2`
-/// - `[8..12]`  Vision request revision `UInt32 = 2` (`VNGenerateImageFeaturePrintRequestRevision2`)
-/// - `[12..16]` Vector dimension `UInt32` (typically `768` for Rev 2)
+/// - `[8..12]`  Vision request revision `UInt32` (`2` for Rev 2 on macOS 14+, `1` for Rev 1 on macOS 13)
+/// - `[12..16]` Vector dimension `UInt32` (`768` for Rev 2, `2048` for Rev 1)
 /// - `[16..20]` Entry count `UInt32`
 /// - Per entry (`entryCount` times):
 ///   - `idLen: UInt16` + UTF-8 `itemId` bytes
 /// - Followed by contiguous raw L2-normalized `Float32` matrix (`entryCount * dim * 4` bytes).
 final class FeaturePrintBinaryStore: @unchecked Sendable {
-    static let binaryFilename = "prints_v8_rev2.bin"
+    static let rev2BinaryFilename = "prints_v8_rev2.bin"
+    static let rev1BinaryFilename = "prints_v8_rev1.bin"
     static let legacyArchiveFilename = "prints_v7.archive"
-    static let targetRevision: Int = VNGenerateImageFeaturePrintRequestRevision2
+
+    /// Active Vision FeaturePrint revision: Rev 2 (768-d) on macOS 14+, Rev 1 (2048-d) on macOS 13.
+    static var targetRevision: Int {
+        if #available(macOS 14.0, *) {
+            return VNGenerateImageFeaturePrintRequestRevision2
+        }
+        return VNGenerateImageFeaturePrintRequestRevision1
+    }
+
+    /// Revision-keyed cache filename so Rev 1 (2048-d) and Rev 2 (768-d) files never collide.
+    static var binaryFilename: String {
+        binaryFilename(forRevision: targetRevision)
+    }
+
+    static func binaryFilename(forRevision revision: Int) -> String {
+        if #available(macOS 14.0, *), revision == VNGenerateImageFeaturePrintRequestRevision2 {
+            return rev2BinaryFilename
+        }
+        if revision == VNGenerateImageFeaturePrintRequestRevision1 {
+            return rev1BinaryFilename
+        }
+        return "prints_v8_rev\(revision).bin"
+    }
+
+    /// Expected vector dimensionality for `targetRevision` (`768` for Rev 2, `2048` for Rev 1).
+    static var expectedVectorDimension: Int {
+        expectedVectorDimension(forRevision: targetRevision)
+    }
+
+    static func expectedVectorDimension(forRevision revision: Int) -> Int {
+        if #available(macOS 14.0, *), revision == VNGenerateImageFeaturePrintRequestRevision2 {
+            return 768
+        }
+        if revision == VNGenerateImageFeaturePrintRequestRevision1 {
+            return 2048
+        }
+        return 0
+    }
+
+    static func isValidDimension(_ dim: Int, forRevision revision: Int) -> Bool {
+        guard dim > 0, dim <= 8192 else { return false }
+        let expected = expectedVectorDimension(forRevision: revision)
+        return expected > 0 && dim == expected
+    }
+
+    static var revisionDisplayLabel: String {
+        if #available(macOS 14.0, *) {
+            return "Rev 2"
+        }
+        return "Rev 1"
+    }
 
     private static let magic: [UInt8] = [0x54, 0x56, 0x46, 0x50] // "TVFP"
     private static let formatVersion: UInt32 = 2
@@ -27,6 +81,7 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
     private var rowIds: [String] = []
     private var matrix: [Float] = [] // row-major, L2-normalized Float32 vectors [count * dim]
     private var dim: Int = 0
+    private var storedRevision: Int = FeaturePrintBinaryStore.targetRevision
     private var loadedDir: URL?
     private var generation: UInt64 = 0
 
@@ -40,6 +95,10 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
 
     func dimension() -> Int {
         lock.withLock { dim }
+    }
+
+    func revision() -> Int {
+        lock.withLock { storedRevision }
     }
 
     func contains(_ itemId: String) -> Bool {
@@ -56,12 +115,23 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
         }
     }
 
-    func setVector(_ rawVec: [Float], for itemId: String, expectedDir: URL?, expectedGen: UInt64? = nil) {
-        guard !rawVec.isEmpty, !itemId.isEmpty else { return }
+    func setVector(
+        _ rawVec: [Float],
+        for itemId: String,
+        expectedDir: URL?,
+        expectedGen: UInt64? = nil,
+        revision: Int = FeaturePrintBinaryStore.targetRevision
+    ) {
+        guard !rawVec.isEmpty,
+              !itemId.isEmpty,
+              revision == Self.targetRevision,
+              Self.isValidDimension(rawVec.count, forRevision: revision)
+        else { return }
         let vec = AICoreMLSupport.l2Normalize(rawVec)
         lock.withLock {
             if let expectedDir, loadedDir != expectedDir { return }
             if let expectedGen, generation != expectedGen { return }
+            guard storedRevision == revision else { return }
             if dim == 0 {
                 dim = vec.count
             } else if vec.count != dim {
@@ -93,6 +163,7 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
             rowIds.removeAll()
             matrix.removeAll()
             dim = 0
+            storedRevision = Self.targetRevision
         }
     }
 
@@ -104,10 +175,11 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
             rowIds.removeAll()
             matrix.removeAll()
             dim = 0
+            storedRevision = Self.targetRevision
         }
     }
 
-    /// Computes a Vision FeaturePrint Rev 2 raw L2-normalized Float vector from an image path.
+    /// Computes a Vision FeaturePrint (Rev 2 on macOS 14+, Rev 1 on macOS 13) L2-normalized Float vector.
     static func computeFeaturePrintVectorSync(imagePath: String) -> [Float]? {
         guard let cgImg = AICoreMLSupport.loadCGImage(path: imagePath, maxSide: 512) else { return nil }
         return computeFeaturePrintVectorSync(cgImage: cgImg)
@@ -115,16 +187,21 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
 
     static func computeFeaturePrintVectorSync(cgImage: CGImage) -> [Float]? {
         let req = VNGenerateImageFeaturePrintRequest()
-        req.revision = VNGenerateImageFeaturePrintRequestRevision2
+        let rev = targetRevision
+        req.revision = rev
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         do {
             try handler.perform([req])
         } catch {
-            fputs("[FeaturePrintBinaryStore] Vision Rev 2 feature print failed: \(error.localizedDescription)\n", stderr)
+            fputs("[FeaturePrintBinaryStore] Vision \(revisionDisplayLabel) feature print failed: \(error.localizedDescription)\n", stderr)
             return nil
         }
-        guard let obs = req.results?.first as? VNFeaturePrintObservation else { return nil }
-        return extractNormalizedFloatVector(from: obs)
+        guard let obs = req.results?.first as? VNFeaturePrintObservation,
+              obs.requestRevision == rev,
+              let vec = extractNormalizedFloatVector(from: obs),
+              isValidDimension(vec.count, forRevision: rev)
+        else { return nil }
+        return vec
     }
 
     /// Extracts raw float features directly from `VNFeaturePrintObservation.data` (no NSKeyedArchiver bloat).
@@ -158,12 +235,15 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
         return AICoreMLSupport.l2Normalize(vec)
     }
 
-    /// Loads `prints_v8_rev2.bin` (mmap-backed) or seamlessly migrates legacy `prints_v7.archive` (JSON+Base64).
+    /// Loads the revision-keyed binary store (`prints_v8_rev2.bin` on macOS 14+, `prints_v8_rev1.bin`
+    /// on macOS 13) or seamlessly migrates matching-revision entries from legacy `prints_v7.archive`.
     func load(from dir: URL) -> Int? {
+        let activeRev = Self.targetRevision
         let alreadyLoaded: Int? = lock.withLock {
-            if loadedDir == dir { return rowIds.count }
+            if loadedDir == dir && storedRevision == activeRev { return rowIds.count }
             generation &+= 1
             loadedDir = dir
+            storedRevision = activeRev
             idToRow.removeAll()
             rowIds.removeAll()
             matrix.removeAll()
@@ -172,29 +252,61 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
         }
         if let c = alreadyLoaded { return c }
 
-        let binURL = dir.appendingPathComponent(Self.binaryFilename)
-        if let parsed = Self.readBinaryFile(at: binURL) {
-            return commitLoaded(ids: parsed.ids, matrix: parsed.matrix, dim: parsed.dim, expectedDir: dir)
+        let binURL = dir.appendingPathComponent(Self.binaryFilename(forRevision: activeRev))
+        if let parsed = Self.readBinaryFile(at: binURL, expectedRevision: activeRev) {
+            return commitLoaded(
+                ids: parsed.ids,
+                matrix: parsed.matrix,
+                dim: parsed.dim,
+                revision: parsed.revision,
+                expectedDir: dir
+            )
         }
 
         // Seamless one-time migration from legacy JSON+Base64 `prints_v7.archive`.
         let legacyURL = dir.appendingPathComponent(Self.legacyArchiveFilename)
         if FileManager.default.fileExists(atPath: legacyURL.path),
-           let migrated = Self.migrateLegacyArchive(from: legacyURL)
+           let migrated = Self.migrateLegacyArchive(from: legacyURL, expectedRevision: activeRev)
         {
             if !migrated.ids.isEmpty && migrated.dim > 0 {
-                try? Self.writeBinaryFile(ids: migrated.ids, matrix: migrated.matrix, dim: migrated.dim, to: binURL)
+                try? Self.writeBinaryFile(
+                    ids: migrated.ids,
+                    matrix: migrated.matrix,
+                    dim: migrated.dim,
+                    revision: activeRev,
+                    to: binURL
+                )
+                try? FileManager.default.removeItem(at: legacyURL)
+            } else if #available(macOS 14.0, *) {
+                try? FileManager.default.removeItem(at: legacyURL)
             }
-            try? FileManager.default.removeItem(at: legacyURL)
-            return commitLoaded(ids: migrated.ids, matrix: migrated.matrix, dim: migrated.dim, expectedDir: dir)
+            return commitLoaded(
+                ids: migrated.ids,
+                matrix: migrated.matrix,
+                dim: migrated.dim,
+                revision: activeRev,
+                expectedDir: dir
+            )
         }
 
         return lock.withLock { loadedDir == dir ? rowIds.count : nil }
     }
 
-    private func commitLoaded(ids: [String], matrix loadedMat: [Float], dim loadedDim: Int, expectedDir: URL) -> Int? {
+    private func commitLoaded(
+        ids: [String],
+        matrix loadedMat: [Float],
+        dim loadedDim: Int,
+        revision loadedRev: Int,
+        expectedDir: URL
+    ) -> Int? {
         lock.withLock {
             guard loadedDir == expectedDir else { return nil }
+            guard loadedRev == Self.targetRevision,
+                  storedRevision == loadedRev,
+                  Self.isValidDimension(loadedDim, forRevision: loadedRev)
+            else {
+                return rowIds.count
+            }
             if ids.isEmpty || loadedDim <= 0 || loadedMat.count != ids.count * loadedDim {
                 return rowIds.count
             }
@@ -221,16 +333,25 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
     }
 
     func save(to dir: URL, expectedGen: UInt64? = nil) {
-        let snap: (ids: [String], matrix: [Float], dim: Int)? = lock.withLock {
+        let snap: (ids: [String], matrix: [Float], dim: Int, revision: Int)? = lock.withLock {
             guard loadedDir == dir else { return nil }
             if let expectedGen, generation != expectedGen { return nil }
-            guard dim > 0, !rowIds.isEmpty, matrix.count == rowIds.count * dim else { return nil }
-            return (rowIds, matrix, dim)
+            guard Self.isValidDimension(dim, forRevision: storedRevision),
+                  !rowIds.isEmpty,
+                  matrix.count == rowIds.count * dim
+            else { return nil }
+            return (rowIds, matrix, dim, storedRevision)
         }
         guard let snap else { return }
-        let file = dir.appendingPathComponent(Self.binaryFilename)
+        let file = dir.appendingPathComponent(Self.binaryFilename(forRevision: snap.revision))
         do {
-            try Self.writeBinaryFile(ids: snap.ids, matrix: snap.matrix, dim: snap.dim, to: file)
+            try Self.writeBinaryFile(
+                ids: snap.ids,
+                matrix: snap.matrix,
+                dim: snap.dim,
+                revision: snap.revision,
+                to: file
+            )
         } catch {
             fputs("[FeaturePrintBinaryStore] failed saving binary prints to \(file.path): \(error.localizedDescription)\n", stderr)
         }
@@ -281,12 +402,15 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
 
     // MARK: - Binary Serialization & Legacy Migration
 
-    private static func readBinaryFile(at url: URL) -> (ids: [String], matrix: [Float], dim: Int)? {
+    private static func readBinaryFile(
+        at url: URL,
+        expectedRevision: Int = FeaturePrintBinaryStore.targetRevision
+    ) -> (ids: [String], matrix: [Float], dim: Int, revision: Int)? {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               data.count >= 20
         else { return nil }
 
-        return data.withUnsafeBytes { raw -> (ids: [String], matrix: [Float], dim: Int)? in
+        return data.withUnsafeBytes { raw -> (ids: [String], matrix: [Float], dim: Int, revision: Int)? in
             guard let base = raw.baseAddress else { return nil }
             let bytes = base.assumingMemoryBound(to: UInt8.self)
             for i in 0..<4 where bytes[i] != magic[i] { return nil }
@@ -310,11 +434,15 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
             let rev = readU32(8)
             let d = Int(readU32(12))
             let count = Int(readU32(16))
-            guard ver == formatVersion, rev == UInt32(targetRevision), d > 0, d <= 8192, count >= 0 else {
+            guard ver == formatVersion,
+                  rev == UInt32(expectedRevision),
+                  isValidDimension(d, forRevision: expectedRevision),
+                  count >= 0
+            else {
                 return nil
             }
             if count == 0 {
-                return ([], [], d)
+                return ([], [], d, expectedRevision)
             }
 
             // Overflow-safe upper bound check BEFORE reserveCapacity so a corrupt 20-byte header cannot OOM.
@@ -349,11 +477,26 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
             mat.withUnsafeMutableBytes { dst in
                 dst.copyBytes(from: UnsafeRawBufferPointer(start: base.advanced(by: cursor), count: matrixBytes))
             }
-            return (ids, mat, d)
+            return (ids, mat, d, expectedRevision)
         }
     }
 
-    private static func writeBinaryFile(ids: [String], matrix: [Float], dim: Int, to url: URL) throws {
+    private static func writeBinaryFile(
+        ids: [String],
+        matrix: [Float],
+        dim: Int,
+        revision: Int = FeaturePrintBinaryStore.targetRevision,
+        to url: URL
+    ) throws {
+        guard isValidDimension(dim, forRevision: revision),
+              matrix.count == ids.count * dim
+        else {
+            throw NSError(
+                domain: "FeaturePrintBinaryStore",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "FeaturePrint dimension/revision mismatch (rev=\(revision), dim=\(dim))"]
+            )
+        }
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -371,7 +514,7 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
         }
 
         appendU32(formatVersion)
-        appendU32(UInt32(targetRevision))
+        appendU32(UInt32(revision))
         appendU32(UInt32(dim))
         appendU32(UInt32(ids.count))
 
@@ -428,7 +571,10 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
         succeeded = true
     }
 
-    private static func migrateLegacyArchive(from url: URL) -> (ids: [String], matrix: [Float], dim: Int)? {
+    private static func migrateLegacyArchive(
+        from url: URL,
+        expectedRevision: Int = FeaturePrintBinaryStore.targetRevision
+    ) -> (ids: [String], matrix: [Float], dim: Int)? {
         guard let data = try? Data(contentsOf: url),
               let rawDict = try? JSONDecoder().decode([String: Data].self, from: data)
         else { return nil }
@@ -440,8 +586,9 @@ final class FeaturePrintBinaryStore: @unchecked Sendable {
 
         for (iid, blob) in rawDict {
             guard let obs = try? NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: blob),
-                  obs.requestRevision == VNGenerateImageFeaturePrintRequestRevision2,
-                  let vec = extractNormalizedFloatVector(from: obs)
+                  obs.requestRevision == expectedRevision,
+                  let vec = extractNormalizedFloatVector(from: obs),
+                  isValidDimension(vec.count, forRevision: expectedRevision)
             else { continue }
             if detectedDim == 0 {
                 detectedDim = vec.count

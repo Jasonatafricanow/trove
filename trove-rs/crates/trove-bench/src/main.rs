@@ -86,7 +86,7 @@ fn sample_mem_stats() -> MemStats {
         min_address: u64,
         max_address: u64,
         ledger_phys_footprint_peak: i64,
-        _rest: [i64; 24],
+        _rest: [i64; 32],
     }
 
     extern "C" {

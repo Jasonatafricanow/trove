@@ -4,7 +4,7 @@
     "description": "Extension name"
   },
   "extDescription": {
-    "message": "Save web images, videos, screenshots, bookmarks, offline web archives, color palettes, and text/code/prompt clips to your local Trove library (14 site adapters + offline queue).",
+    "message": "Save web images, MSE video frames + timestamps, full-page scroll & region screenshots, Reader Clean Markdown, offline web archives, color palettes, and clips to local Trove (21 site adapters + offline queue).",
     "description": "Extension description"
   },
   "actionDefaultTitle": {
@@ -328,7 +328,7 @@
     "description": "Bookmark button tooltip"
   },
   "btnArchivePageTitle": {
-    "message": "Offline web archive (scripts stripped, max 12 MiB)",
+    "message": "Offline web archive (CSS bg/fonts inlined, scripts stripped, max 12 MiB)",
     "description": "Web archive button tooltip"
   },
   "btnExtractPaletteTitle": {
@@ -360,7 +360,7 @@
     "description": "Popup footer drag label"
   },
   "footDragBody": {
-    "message": ": Drag any image/video/SVG to save (canvas apps auto-exempt, per-site toggle), with 14 site adapters & offline queue.",
+    "message": ": Drag any image/video/SVG to save (canvas apps auto-exempt, per-site toggle), with 21 site adapters & offline queue.",
     "description": "Popup footer drag description"
   },
   "queueLabel": {
@@ -914,5 +914,169 @@
   "toastNoDownloadableImages": {
     "message": "No downloadable images found",
     "description": "Batch modal opened with zero items"
+  },
+  "menuCaptureFullPage": {
+    "message": "Capture Full Page (Scroll)",
+    "description": "Context menu: full-page scroll capture"
+  },
+  "menuCaptureVideoFrame": {
+    "message": "Capture Video Frame & Timestamp",
+    "description": "Context menu: capture MSE video frame with timestamp"
+  },
+  "menuReaderMarkdown": {
+    "message": "Save Clean Markdown (Reader)",
+    "description": "Context menu: extract clean Reader Markdown"
+  },
+  "btnCapFullPage": {
+    "message": "Full Page",
+    "description": "Popup button: full-page scroll screenshot"
+  },
+  "btnCapFullPageTitle": {
+    "message": "Scroll and stitch full-page screenshot (anti-ghosting)",
+    "description": "Popup button tooltip: full-page scroll screenshot"
+  },
+  "btnCapVideoFrame": {
+    "message": "Video Frame",
+    "description": "Popup button: capture current HD video frame + timestamp"
+  },
+  "btnCapVideoFrameTitle": {
+    "message": "Capture current HD video frame + timestamp deep link",
+    "description": "Popup button tooltip: video frame capture"
+  },
+  "btnReaderMarkdown": {
+    "message": "Reader MD",
+    "description": "Popup button: extract clean Reader Markdown"
+  },
+  "btnReaderMarkdownTitle": {
+    "message": "Extract clean Reader Markdown article for FTS5/AI",
+    "description": "Popup button tooltip: Reader Markdown"
+  },
+  "tagFullPage": {
+    "message": "full-page",
+    "description": "Auto tag for full-page scroll screenshots"
+  },
+  "tagVideoFrame": {
+    "message": "video-frame",
+    "description": "Auto tag for video frame captures"
+  },
+  "tagTimestamp": {
+    "message": "timestamp",
+    "description": "Auto tag for timestamped video bookmarks"
+  },
+  "tagReader": {
+    "message": "reader",
+    "description": "Auto tag for Reader Clean Markdown clips"
+  },
+  "fullPageTitlePrefix": {
+    "message": "FullPage_",
+    "description": "Full-page screenshot filename prefix"
+  },
+  "errCaptureModuleMissing": {
+    "message": "Capture module not loaded",
+    "description": "Capture module missing error"
+  },
+  "errFullPageCanvas": {
+    "message": "Unable to allocate screenshot canvas",
+    "description": "Full-page canvas allocation error"
+  },
+  "errFullPageEncode": {
+    "message": "Failed to encode full-page screenshot",
+    "description": "Full-page canvas encoding error"
+  },
+  "errFullPageTooLarge": {
+    "message": "Full-page screenshot exceeds the 16 MiB upload limit",
+    "description": "Full-page upload size limit error"
+  },
+  "errFullPageCannotRun": {
+    "message": "Full-page screenshot is unavailable on this page (refresh and try again)",
+    "description": "Full-page capture unreachable error"
+  },
+  "toastFullPageBusy": {
+    "message": "Full-page screenshot is already running (press Esc to cancel)",
+    "description": "Toast when full-page capture already running"
+  },
+  "toastFullPageCancelled": {
+    "message": "Full-page screenshot cancelled",
+    "description": "Toast when user cancels full-page capture"
+  },
+  "toastUploadingFullPage": {
+    "message": "Stitching & uploading full-page screenshot ($1 slices)…",
+    "description": "Toast while uploading stitched full-page screenshot"
+  },
+  "toastFullPageSaved": {
+    "message": "Saved full-page screenshot ($1 slices, $2×$3)",
+    "description": "Toast after full-page screenshot saved"
+  },
+  "toastFullPageSavedCapped": {
+    "message": "Saved full-page screenshot ($1 slices, capped at safe height)",
+    "description": "Toast after height-capped full-page screenshot saved"
+  },
+  "toastFullPageFailed": {
+    "message": "Full-page screenshot failed: $1",
+    "description": "Toast when full-page screenshot fails"
+  },
+  "errVideoModuleMissing": {
+    "message": "Video capture module not loaded",
+    "description": "Video frame module missing error"
+  },
+  "errVideoInternal": {
+    "message": "Video frame capture is not supported on built-in browser pages",
+    "description": "Video capture blocked on internal page"
+  },
+  "errVideoCannotRun": {
+    "message": "Unable to capture video frame on this page (refresh and try again)",
+    "description": "Video capture script unreachable error"
+  },
+  "errNoVideoFound": {
+    "message": "No active video found on this page",
+    "description": "No video element found on page"
+  },
+  "errVideoNotVisible": {
+    "message": "Video is cross-origin restricted and not visible in viewport",
+    "description": "Cross-origin video offscreen fallback error"
+  },
+  "errVideoFrameEncode": {
+    "message": "Failed to encode captured video frame",
+    "description": "Video frame encoding error"
+  },
+  "toastVideoFrameSaved": {
+    "message": "Saved video frame @ $1 with timestamp link",
+    "description": "Toast after video frame captured and saved"
+  },
+  "toastVideoFrameFailed": {
+    "message": "Video frame capture failed: $1",
+    "description": "Toast when video frame capture fails"
+  },
+  "errReaderModuleMissing": {
+    "message": "Reader Markdown module not loaded",
+    "description": "Reader module missing error"
+  },
+  "errReaderHttpOnly": {
+    "message": "Reader Markdown only supports http/https pages",
+    "description": "Reader non-HTTP page error"
+  },
+  "errReaderCannotRun": {
+    "message": "Unable to extract Markdown on this page (refresh and try again)",
+    "description": "Reader script unreachable error"
+  },
+  "errReaderNoResponse": {
+    "message": "No response from Reader Markdown",
+    "description": "Reader no response error"
+  },
+  "errReaderEmpty": {
+    "message": "Unable to extract readable article content from this page",
+    "description": "Reader found no readable content"
+  },
+  "errReaderSendFailed": {
+    "message": "Failed to send Reader Markdown",
+    "description": "Fallback Reader submit error"
+  },
+  "toastReaderSaved": {
+    "message": "Saved clean Markdown ($1 words)",
+    "description": "Toast after Reader Markdown saved"
+  },
+  "toastReaderFailed": {
+    "message": "Reader Markdown failed: $1",
+    "description": "Toast when Reader Markdown fails"
   }
 }

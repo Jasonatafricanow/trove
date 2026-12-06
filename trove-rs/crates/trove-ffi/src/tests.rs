@@ -1349,14 +1349,26 @@ fn ffi_m4_sync_safe_conflict_xmp_phash_and_export() {
 
     let sum0: Value = serde_json::from_str(&take_c_string(trove_lib_summary_json(lib))).unwrap();
     assert_eq!(sum0["isCloudSyncedPath"], json!(true), "{sum0}");
-    assert_eq!(sum0["syncSafeMode"], json!(false), "{sum0}");
+    // v0.9.5 P1: all cloud-synced folders (including Syncthing `.stfolder`) auto-enable Sync-Safe (`DELETE`) mode.
+    assert_eq!(sum0["syncSafeMode"], json!(true), "{sum0}");
     assert_eq!(sum0["hasSyncConflict"], json!(false), "{sum0}");
     assert_eq!(sum0["conflictFiles"], json!([]));
     assert_eq!(sum0["xmpMode"], json!("off"));
     assert_eq!(sum0["writable"], json!(true));
+    assert!(!lib_path.join("catalog.sqlite-wal").exists());
 
-    // 2. Toggle Sync-Safe Mode ON via trove_lib_workflow_mutate_json
+    // 2. Toggle Sync-Safe Mode OFF (explicit opt-out) then back ON via trove_lib_workflow_mutate_json
     let c_op_ss = CString::new("library.set_sync_safe_mode").unwrap();
+    let c_off = CString::new(r#"{"enabled":false}"#).unwrap();
+    let ss_off_res: Value = serde_json::from_str(&take_c_string(trove_lib_workflow_mutate_json(
+        lib,
+        c_op_ss.as_ptr(),
+        c_off.as_ptr(),
+    )))
+    .unwrap();
+    assert_eq!(ss_off_res["status"], json!("success"), "{ss_off_res}");
+    assert_eq!(ss_off_res["data"]["syncSafeMode"], json!(false), "{ss_off_res}");
+
     let c_on = CString::new(r#"{"enabled":true}"#).unwrap();
     let ss_res: Value = serde_json::from_str(&take_c_string(trove_lib_workflow_mutate_json(
         lib,
@@ -4749,5 +4761,404 @@ fn loopback_http_hides_private_vault_folders_tags_and_collect_check_zero_leak() 
     trove_ingest_http_stop(rt);
     trove_ingest_runtime_free(rt);
     trove_lib_free(lib);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v095_wave2_ffi_slab_bits7_10_revisions_batch_ai_aigc_c2pa_and_presets() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "trove_v095_w2_ffi_glue_{}_{nanos}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let lib_dir = base.join("Wave2Glue.trovelib");
+    let inplace_dir = base.join("InPlaceReadOnlyRev");
+    let state_dir = base.join("state");
+    fs::create_dir_all(&inplace_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let hero_rel = trove_store::managed_media_rel_path("A_HERO", "HeroShot", "png");
+    let plain_rel = trove_store::managed_media_rel_path("A_PLAIN", "PlainShot", "png");
+    let model_rel = trove_store::managed_media_rel_path("A_MODEL", "flux_dev", "safetensors");
+
+    let hero_v1_bytes = b"HERO_PNG_V1_ORIGINAL_BYTES_1234567890";
+    let hero_v2_bytes = b"HERO_PNG_V2_EDITED_BYTES_ABCDEFGHIJK";
+
+    {
+        let mut store = trove_store::Store::create_managed(&lib_dir, "Wave2Glue").unwrap();
+        let hero_abs = lib_dir.join("media").join(&hero_rel);
+        let plain_abs = lib_dir.join("media").join(&plain_rel);
+        let model_abs = lib_dir.join("media").join(&model_rel);
+        for p in [&hero_abs, &plain_abs, &model_abs] {
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+        }
+        fs::write(&hero_abs, hero_v1_bytes).unwrap();
+        fs::write(&plain_abs, b"PLAIN_PNG_BYTES").unwrap();
+        fs::write(&model_abs, b"SAFETENSORS_WEIGHTS").unwrap();
+
+        let hero_upsert = trove_store::AssetUpsert {
+            ai_meta: Some(trove_store::AssetAiMetaRow {
+                asset_id: "A_HERO".into(),
+                generator: Some("ComfyUI".into()),
+                prompt: "cinematic neon portrait".into(),
+                negative_prompt: String::new(),
+                model_name: Some("flux_dev.safetensors".into()),
+                model_hash: None,
+                sampler: None,
+                scheduler: None,
+                seed: Some("42".into()),
+                steps: Some(28),
+                cfg_scale: Some(4.5),
+                loras_json: None,
+                workflow_json: None,
+                raw_params_text: None,
+            }),
+            ..test_helpers::base_asset_upsert(trove_store::AssetRow {
+                size_bytes: hero_v1_bytes.len() as i64,
+                mime: Some("image/png".into()),
+                ..test_helpers::base_asset_row("A_HERO", "HeroShot", "png", hero_rel.clone())
+            })
+        };
+        let plain_upsert = test_helpers::base_asset_upsert(trove_store::AssetRow {
+            size_bytes: 15,
+            mime: Some("image/png".into()),
+            ..test_helpers::base_asset_row("A_PLAIN", "PlainShot", "png", plain_rel.clone())
+        });
+        let model_upsert = test_helpers::base_asset_upsert(trove_store::AssetRow {
+            size_bytes: 19,
+            ..test_helpers::base_asset_row("A_MODEL", "flux_dev", "safetensors", model_rel.clone())
+        });
+        store
+            .upsert_assets_batch(&[plain_upsert, hero_upsert, model_upsert], "seed w2 glue")
+            .unwrap();
+        store
+            .upsert_asset_domain_meta(
+                &trove_store::AssetDomainMetaRow {
+                    asset_id: "A_HERO".into(),
+                    meta_json: Some(
+                        json!({
+                            "hasC2pa": true,
+                            "c2pa": {
+                                "issuer": "Trove Studio CA",
+                                "digitalSourceType": "ai_generated",
+                                "claimGenerator": "TroveGen/1.0",
+                                "actions": ["c2pa.created", "c2pa.edited"],
+                                "signedAt": "2026-12-06T12:00:00Z",
+                                "verifiedChain": true
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    ..Default::default()
+                },
+                "seed c2pa domain meta",
+            )
+            .unwrap();
+    }
+
+    let c_lib_dir = CString::new(lib_dir.to_string_lossy().as_bytes()).unwrap();
+    let lib = trove_lib_open(c_lib_dir.as_ptr(), std::ptr::null());
+    assert!(!lib.is_null());
+
+    // Locate item indices via trove_item_id
+    let count = trove_lib_item_count(lib) as u32;
+    let mut idx_map = std::collections::HashMap::new();
+    for i in 0..count {
+        let id = take_c_string(trove_item_id(lib, i));
+        idx_map.insert(id, i);
+    }
+    let idx_plain = *idx_map.get("A_PLAIN").unwrap();
+    let idx_hero = *idx_map.get("A_HERO").unwrap();
+    let idx_model = *idx_map.get("A_MODEL").unwrap();
+
+    let read_slab = |indices: &[u32], mask: u32| -> Vec<String> {
+        let blob = trove_items_card_meta_slab(lib, indices.as_ptr(), indices.len(), mask);
+        assert!(!blob.is_null());
+        let out = unsafe {
+            let b = &*blob;
+            assert_eq!(b.count, indices.len());
+            let offs = std::slice::from_raw_parts(b.offsets, b.count + 1);
+            let bytes = if b.data.is_null() {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(b.data, b.data_len)
+            };
+            (0..b.count)
+                .map(|i| {
+                    std::str::from_utf8(&bytes[offs[i] as usize..offs[i + 1] as usize])
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+        trove_id_blob_free(blob);
+        out
+    };
+
+    let wf_get = |sec: &str| -> Value {
+        let cs = CString::new(sec).unwrap();
+        serde_json::from_str(&take_c_string(trove_lib_workflow_get_json(lib, cs.as_ptr()))).unwrap()
+    };
+    let wf_mut = |op: &str, payload: &Value| -> Value {
+        let co = CString::new(op).unwrap();
+        let cp = CString::new(payload.to_string()).unwrap();
+        serde_json::from_str(&take_c_string(trove_lib_workflow_mutate_json(
+            lib,
+            co.as_ptr(),
+            cp.as_ptr(),
+        )))
+        .unwrap()
+    };
+
+    // 1. Plain visual asset with no sparse RAM meta MUST return 0-byte slice even for mask 0x7FF
+    let init_slab = read_slab(&[idx_plain, idx_hero], 0x780);
+    assert!(init_slab[0].is_empty(), "plain card must be 0 bytes: {}", init_slab[0]);
+    let hero_init: Value = serde_json::from_str(&init_slab[1]).unwrap();
+    assert_eq!(hero_init["c2pa"]["src"], json!("ai_generated"));
+    assert_eq!(hero_init["c2pa"]["iss"], json!("Trove Studio CA"));
+
+    // 2. get("c2pa:A_HERO") returns full C2PA claim payload
+    let c2pa_resp = wf_get("c2pa:A_HERO");
+    assert_eq!(c2pa_resp["status"], json!("success"), "{c2pa_resp}");
+    assert_eq!(c2pa_resp["data"]["assetId"], json!("A_HERO"));
+    assert_eq!(c2pa_resp["data"]["hasC2pa"], json!(true));
+    assert_eq!(c2pa_resp["data"]["digitalSourceType"], json!("ai_generated"));
+    assert_eq!(c2pa_resp["data"]["issuer"], json!("Trove Studio CA"));
+    assert_eq!(c2pa_resp["data"]["claimGenerator"], json!("TroveGen/1.0"));
+    assert_eq!(c2pa_resp["data"]["verifiedChain"], json!(true));
+    assert_eq!(
+        c2pa_resp["data"]["actions"],
+        json!(["c2pa.created", "c2pa.edited"])
+    );
+
+    // 3. asset_quality.batch_upsert -> merged `upserted` + immediate #78 bit 7 (0x080) RAM visibility
+    let qual_res = wf_mut(
+        "asset_quality.batch_upsert",
+        &json!({
+            "items": [{
+                "assetId": "A_HERO",
+                "aestheticScore": 0.92,
+                "sharpScore": 0.88,
+                "blurScore": 0.05,
+                "eyesClosed": true,
+                "isUtility": true
+            }]
+        }),
+    );
+    assert_eq!(qual_res["status"], json!("success"), "{qual_res}");
+    assert_eq!(qual_res["data"]["upserted"], json!(1), "{qual_res}");
+    let slab_b7 = read_slab(&[idx_plain, idx_hero], 1 << 7);
+    assert!(slab_b7[0].is_empty());
+    let q_val: Value = serde_json::from_str(&slab_b7[1]).unwrap();
+    assert!((q_val["qual"]["ae"].as_f64().unwrap() - 0.92).abs() < 1e-4);
+    assert!((q_val["qual"]["sh"].as_f64().unwrap() - 0.88).abs() < 1e-4);
+    assert!((q_val["qual"]["bl"].as_f64().unwrap() - 0.05).abs() < 1e-4);
+    assert_eq!(q_val["qual"]["ec"], json!(true));
+    assert_eq!(q_val["qual"]["ut"], json!(true));
+
+    // 4. asset_ai_enrichment.batch_upsert -> merged `upserted` + #78 bit 8 (0x100) with <=120 char cap
+    let long_caption = "霓虹赛博朋克人像摄影".repeat(16); // 160 Unicode chars -> truncated to 120
+    let ai_res = wf_mut(
+        "asset_ai_enrichment.batch_upsert",
+        &json!({
+            "items": [{
+                "assetId": "A_HERO",
+                "caption": long_caption,
+                "style": "cyberpunk",
+                "lighting": "neon_rim",
+                "mood": "dramatic",
+                "shadowTags": ["portrait", "neon"],
+                "modelId": "qwen2.5-vl"
+            }]
+        }),
+    );
+    assert_eq!(ai_res["status"], json!("success"), "{ai_res}");
+    assert_eq!(ai_res["data"]["upserted"], json!(1), "{ai_res}");
+    let slab_b8 = read_slab(&[idx_plain, idx_hero], 1 << 8);
+    assert!(slab_b8[0].is_empty());
+    let ai_val: Value = serde_json::from_str(&slab_b8[1]).unwrap();
+    assert_eq!(ai_val["ai"]["st"], json!("cyberpunk"));
+    assert_eq!(ai_val["ai"]["lt"], json!("neon_rim"));
+    assert_eq!(ai_val["ai"]["md"], json!("dramatic"));
+    assert_eq!(ai_val["ai"]["cap"].as_str().unwrap().chars().count(), 120);
+
+    // 5. asset_text.replace (timecoded chunks) + video_keyframes.replace + single-asset video_keyframes:<id>
+    let txt_res = wf_mut(
+        "asset_text.replace",
+        &json!({
+            "assetId": "A_HERO",
+            "sourceKind": "transcript",
+            "lang": "zh-Hans",
+            "chunks": [
+                {"chunkIndex": 0, "tsStartSec": 1.25, "tsEndSec": 4.5, "text": "霓虹光影开场镜头"},
+                {"chunkIndex": 1, "tsStartSec": 4.5, "tsEndSec": 9.0, "text": "第二段对白台词"}
+            ]
+        }),
+    );
+    assert_eq!(txt_res["status"], json!("success"), "{txt_res}");
+    assert_eq!(txt_res["data"]["written"], json!(2), "{txt_res}");
+    let txt_get = wf_get("asset_text:A_HERO");
+    assert_eq!(txt_get["status"], json!("success"));
+    assert_eq!(txt_get["data"]["chunks"].as_array().unwrap().len(), 2);
+
+    let kf_mut = wf_mut(
+        "video_keyframes.replace",
+        &json!({
+            "assetId": "A_HERO",
+            "frames": [
+                {"frameIdx": 0, "tsSec": 0.5, "thumbRelPath": "kf_0.jpg"},
+                {"frameIdx": 1, "tsSec": 3.25}
+            ]
+        }),
+    );
+    assert_eq!(kf_mut["status"], json!("success"), "{kf_mut}");
+    let kf_get = wf_get("video_keyframes:A_HERO");
+    assert_eq!(kf_get["status"], json!("success"), "{kf_get}");
+    assert_eq!(kf_get["data"]["assetId"], json!("A_HERO"));
+    assert_eq!(kf_get["data"]["frames"].as_array().unwrap().len(), 2);
+
+    // 6. aigc_links.reconcile (dryRun then apply) -> merged `created`/`skipped` + live #78 bit 9 `lnk`
+    let dry_res = wf_mut("aigc_links.reconcile", &json!({"dryRun": true}));
+    assert_eq!(dry_res["status"], json!("success"), "{dry_res}");
+    assert!(dry_res["data"]["created"].as_u64().unwrap() >= 1, "{dry_res}");
+    assert!(read_slab(&[idx_hero], 1 << 9)[0].is_empty());
+
+    let link_res = wf_mut("aigc_links.reconcile", &json!({"dryRun": false}));
+    assert_eq!(link_res["status"], json!("success"), "{link_res}");
+    assert!(link_res["data"]["created"].as_u64().unwrap() >= 1, "{link_res}");
+    let slab_b9_links = read_slab(&[idx_hero, idx_model], 1 << 9);
+    let hero_lnk: Value = serde_json::from_str(&slab_b9_links[0]).unwrap();
+    let model_lnk: Value = serde_json::from_str(&slab_b9_links[1]).unwrap();
+    assert!(hero_lnk["lnk"].as_u64().unwrap() >= 1, "{hero_lnk}");
+    assert!(model_lnk["lnk"].as_u64().unwrap() >= 1, "{model_lnk}");
+    assert!(hero_lnk.get("rev").is_none());
+
+    // 7. First-class APFS revisions: create -> list -> mutate file -> restore (with pre_restore backup) -> delete
+    let rev_create = wf_mut(
+        "revision.create",
+        &json!({"assetId": "A_HERO", "label": "Initial master", "source": "manual"}),
+    );
+    assert_eq!(rev_create["status"], json!("success"), "{rev_create}");
+    let rev1_id = rev_create["data"]["memberId"].as_str().unwrap().to_string();
+    assert_eq!(rev_create["data"]["revNum"], json!(1));
+    assert_eq!(rev_create["data"]["sizeBytes"], json!(hero_v1_bytes.len()));
+    assert!(!rev_create["data"]["sha256Hex"].as_str().unwrap().is_empty());
+
+    let rev_list1 = wf_get("revisions:A_HERO");
+    assert_eq!(rev_list1["status"], json!("success"), "{rev_list1}");
+    assert_eq!(rev_list1["data"]["revisions"].as_array().unwrap().len(), 1);
+    assert_eq!(rev_list1["data"]["revisions"][0]["memberId"], json!(rev1_id));
+
+    // Bit 9 immediately reflects rev=1 AND lnk>=1 in RAM (zero reload!)
+    let slab_b9_rev1: Value = serde_json::from_str(&read_slab(&[idx_hero], 1 << 9)[0]).unwrap();
+    assert_eq!(slab_b9_rev1["rev"], json!(1));
+    assert!(slab_b9_rev1["lnk"].as_u64().unwrap() >= 1);
+
+    // Overwrite live media file with v2 bytes, then restore rev1 (creating pre_restore backup rev2)
+    let hero_abs = lib_dir.join("media").join(&hero_rel);
+    fs::write(&hero_abs, hero_v2_bytes).unwrap();
+    let rev_restore = wf_mut(
+        "revision.restore",
+        &json!({"assetId": "A_HERO", "memberId": rev1_id, "backupCurrent": true}),
+    );
+    assert_eq!(rev_restore["status"], json!("success"), "{rev_restore}");
+    assert_eq!(rev_restore["data"]["restoredMemberId"], json!(rev1_id));
+    let backup_id = rev_restore["data"]["backupMemberId"].as_str().unwrap().to_string();
+    assert_eq!(fs::read(&hero_abs).unwrap(), hero_v1_bytes);
+
+    let slab_b9_rev2: Value = serde_json::from_str(&read_slab(&[idx_hero], 1 << 9)[0]).unwrap();
+    assert_eq!(slab_b9_rev2["rev"], json!(2));
+
+    // Delete backup revision -> rev drops back to 1
+    let rev_del = wf_mut(
+        "revision.delete",
+        &json!({"assetId": "A_HERO", "memberId": backup_id}),
+    );
+    assert_eq!(rev_del["status"], json!("success"), "{rev_del}");
+    assert_eq!(rev_del["data"]["deletedMemberId"], json!(backup_id));
+    let slab_b9_after_del: Value = serde_json::from_str(&read_slab(&[idx_hero], 1 << 9)[0]).unwrap();
+    assert_eq!(slab_b9_after_del["rev"], json!(1));
+
+    // 8. Full sparse RAM mask 0x780 returns all 4 bits (7..=10) for A_HERO and 0 bytes for A_PLAIN
+    let full_sparse = read_slab(&[idx_plain, idx_hero], 0x780);
+    assert!(full_sparse[0].is_empty());
+    let hero_all: Value = serde_json::from_str(&full_sparse[1]).unwrap();
+    assert!(hero_all["qual"].is_object());
+    assert!(hero_all["ai"].is_object());
+    assert_eq!(hero_all["rev"], json!(1));
+    assert!(hero_all["lnk"].as_u64().unwrap() >= 1);
+    assert_eq!(hero_all["c2pa"]["src"], json!("ai_generated"));
+
+    // 9. Workspace scene presets via kv:workspace_presets + workflow_kv.{set,delete}
+    let preset_set = wf_mut(
+        "workflow_kv.set",
+        &json!({
+            "section": "workspace_presets",
+            "key": "culling_pro",
+            "value": {
+                "id": "culling_pro",
+                "name": "Culling Pro",
+                "icon": "sparkles",
+                "lens": "all",
+                "layoutMode": "masonry",
+                "sort": "btime_desc",
+                "groupBy": "none",
+                "showSidebar": true,
+                "showInspector": true,
+                "cardMetaMode": "quality",
+                "builtIn": false,
+                "updatedAtMs": 1_700_000_000_000i64
+            }
+        }),
+    );
+    assert_eq!(preset_set["status"], json!("success"), "{preset_set}");
+    let presets_get = wf_get("kv:workspace_presets");
+    assert_eq!(presets_get["status"], json!("success"), "{presets_get}");
+    assert_eq!(
+        presets_get["data"]["entries"]["culling_pro"]["name"],
+        json!("Culling Pro")
+    );
+    let preset_del = wf_mut(
+        "workflow_kv.delete",
+        &json!({"section": "workspace_presets", "key": "culling_pro"}),
+    );
+    assert_eq!(preset_del["status"], json!("success"), "{preset_del}");
+    let presets_after = wf_get("kv:workspace_presets");
+    assert!(presets_after["data"]["entries"]["culling_pro"].is_null());
+
+    trove_lib_free(lib);
+
+    // 10. In-Place fail-closed check: revision.create MUST refuse and leave user disk untouched
+    let ip_file = inplace_dir.join("photo.png");
+    fs::write(&ip_file, b"INPLACE_USER_DISK_FILE").unwrap();
+    let c_ip = CString::new(inplace_dir.to_string_lossy().as_bytes()).unwrap();
+    let c_st = CString::new(state_dir.to_string_lossy().as_bytes()).unwrap();
+    let ip_lib = trove_lib_open_inplace(c_ip.as_ptr(), c_st.as_ptr(), std::ptr::null());
+    assert!(!ip_lib.is_null());
+    let ip_aid = take_c_string(trove_item_id(ip_lib, 0));
+    let op_rc = CString::new("revision.create").unwrap();
+    let pl_rc = CString::new(json!({"assetId": ip_aid}).to_string()).unwrap();
+    let ip_rev_res: Value = serde_json::from_str(&take_c_string(trove_lib_workflow_mutate_json(
+        ip_lib,
+        op_rc.as_ptr(),
+        pl_rc.as_ptr(),
+    )))
+    .unwrap();
+    assert_eq!(
+        ip_rev_res["status"],
+        json!("error"),
+        "In-Place revision.create MUST fail closed: {ip_rev_res}"
+    );
+    assert_eq!(fs::read(&ip_file).unwrap(), b"INPLACE_USER_DISK_FILE");
+    let entries_on_disk: Vec<_> = fs::read_dir(&inplace_dir).unwrap().collect();
+    assert_eq!(entries_on_disk.len(), 1, "In-Place root must have zero private file pollution");
+
+    trove_lib_free(ip_lib);
     let _ = fs::remove_dir_all(&base);
 }

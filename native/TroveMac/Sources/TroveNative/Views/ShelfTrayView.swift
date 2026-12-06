@@ -8,6 +8,8 @@ struct ShelfTrayView: View {
     @ViewState private var tagDraft: String = ""
     @ViewState private var showTagPopover: Bool = false
     @ViewState private var isDropTargeted: Bool = false
+    @ViewState private var draggingShelfItemId: String? = nil
+    @ViewState private var dropTargetShelfItemId: String? = nil
 
     private struct PathCacheKey: Equatable {
         let ids: [String]
@@ -31,24 +33,34 @@ struct ShelfTrayView: View {
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                // Pinned Leading: Shelf badge & item count
-                HStack(spacing: 5) {
-                    Image(systemName: "tray.full.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(TroveL10n.termShelf)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                    Text("\(ids.count)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(TroveGlassTokens.recessedWellFill, in: Capsule())
+                // Pinned Leading: Shelf badge, count & Native NSDraggingSource "Drag All N Items" handle (Drop-Shelf 2.0)
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "tray.full.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(TroveL10n.termShelf)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Text("\(ids.count)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(TroveGlassTokens.recessedWellFill, in: Capsule())
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(TroveL10n.f("shelf.a11y.count", fallback: "暂存架，共 %d 项", ids.count))
+
+                    if !ids.isEmpty {
+                        ShelfBatchDragHandleView(
+                            appState: appState,
+                            itemIds: ids,
+                            isDisabled: PrivacyVaultController.shared.isPrivacyShieldActive || appState.isInPlaceOfflineReadOnly
+                        )
+                    }
                 }
                 .fixedSize()
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(TroveL10n.f("shelf.a11y.count", fallback: "暂存架，共 %d 项", ids.count))
 
                 Rectangle()
                     .fill(TroveGlassTokens.hairlineDivider)
@@ -157,6 +169,7 @@ struct ShelfTrayView: View {
                         ) {
                             appState.openCompare(itemIds: Array(ids.prefix(4)))
                         }
+                        .help(TroveL10n.t("shelf.v095.compare_ordered_help", fallback: "按暂存架顺序并排对比前 4 项"))
                         .accessibilityLabel(TroveL10n.termCompare)
 
                         ShelfActionButton(
@@ -166,16 +179,27 @@ struct ShelfTrayView: View {
                         ) {
                             appState.openSurvey(itemIds: Array(ids.prefix(9)))
                         }
+                        .help(TroveL10n.t("shelf.v095.survey_ordered_help", fallback: "按暂存架顺序进入联系表审片"))
                         .accessibilityLabel(TroveL10n.termSurvey)
 
                         ShelfActionButton(
-                            title: TroveL10n.termMoodboard,
+                            title: TroveL10n.t("shelf.v095.action.new_moodboard", fallback: "新建情绪板"),
+                            systemImage: "rectangle.3.group.bubble.left",
+                            disabled: ids.isEmpty || !appState.isWritable
+                        ) {
+                            appState.createMoodboardFromOrderedItemIds(ids)
+                        }
+                        .help(appState.isWritable ? TroveL10n.t("shelf.v095.new_moodboard_help", fallback: "按暂存架当前顺序一键新建情绪板") : roReason)
+                        .accessibilityLabel(TroveL10n.t("shelf.v095.action.new_moodboard", fallback: "新建情绪板"))
+
+                        ShelfActionButton(
+                            title: nil,
                             systemImage: "rectangle.3.group",
                             disabled: ids.isEmpty || !appState.isWritable
                         ) {
                             appState.addItemIdsToMoodboard(ids, boardId: appState.activeMoodboardId)
                         }
-                        .help(appState.isWritable ? TroveL10n.t("shelf.action.moodboard_help", fallback: "将暂存架素材加入情绪板") : roReason)
+                        .help(appState.isWritable ? TroveL10n.t("shelf.action.moodboard_help", fallback: "将暂存架素材加入当前情绪板") : roReason)
                         .accessibilityLabel(TroveL10n.t("shelf.a11y.moodboard", fallback: "加入情绪板"))
 
                         ShelfActionButton(
@@ -248,7 +272,7 @@ struct ShelfTrayView: View {
             }
 
             if ids.isEmpty {
-                Text(TroveL10n.t("shelf.empty_hint", fallback: "选中素材按 B 或从画布/Finder 直接拖入暂存架，可跨视图收集并拖出至 Finder / Figma / 侧栏文件夹。"))
+                Text(TroveL10n.t("shelf.empty_hint", fallback: "选中素材按 B 或从画布/Finder 直接拖入暂存架，可拖拽排序并整批拖出至 Figma / DaVinci / Logic / Finder。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -256,20 +280,42 @@ struct ShelfTrayView: View {
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 8) {
-                        ForEach(ids, id: \.self) { iid in
+                        ForEach(Array(ids.enumerated()), id: \.element) { orderIdx, iid in
                             ShelfThumbCell(
                                 itemId: iid,
+                                orderNumber: orderIdx + 1,
+                                totalCount: ids.count,
                                 thumbPath: cachedThumbPaths[iid],
+                                isDropInsertionBefore: dropTargetShelfItemId == iid && draggingShelfItemId != iid,
                                 onRemove: { appState.removeIdFromShelf(iid) },
+                                onMoveLeft: { appState.moveShelfItem(id: iid, offset: -1) },
+                                onMoveRight: { appState.moveShelfItem(id: iid, offset: 1) },
                                 onOpenLightbox: {
                                     if let idx = appState.itemIndex(forItemId: iid) {
                                         appState.openLightbox(itemIdx: idx)
                                     }
                                 },
                                 onReveal: { appState.revealAndSelectItem(itemId: iid) },
-                                onMakeDragProvider: { makeDragProvider(forItemId: iid) }
+                                onMakeDragProvider: {
+                                    draggingShelfItemId = iid
+                                    return makeDragProvider(forItemId: iid)
+                                }
                             )
                             .equatable()
+                            .onDrop(
+                                of: [.text, .utf8PlainText, .fileURL],
+                                delegate: ShelfReorderDropDelegate(
+                                    targetItemId: iid,
+                                    draggingItemId: $draggingShelfItemId,
+                                    dropTargetItemId: $dropTargetShelfItemId,
+                                    onReorder: { sourceId, targetId in
+                                        appState.reorderShelfItem(id: sourceId, before: targetId)
+                                    },
+                                    onExternalDrop: { providers in
+                                        handleShelfDrop(providers)
+                                    }
+                                )
+                            )
                         }
                     }
                     .padding(.vertical, 2)
@@ -294,7 +340,7 @@ struct ShelfTrayView: View {
         .onAppear {
             refreshThumbPaths(for: pathCacheKey)
         }
-        .onChange(of: pathCacheKey) { _, nextKey in
+        .troveOnChange(of: pathCacheKey) { _, nextKey in
             refreshThumbPaths(for: nextKey)
         }
         .onDrop(of: [.fileURL, .folder, .utf8PlainText, .text], isTargeted: $isDropTargeted) { providers in
@@ -573,8 +619,13 @@ private struct ShelfActionButton: View {
 
 private struct ShelfThumbCell: View, Equatable {
     let itemId: String
+    let orderNumber: Int
+    let totalCount: Int
     let thumbPath: String?
+    let isDropInsertionBefore: Bool
     let onRemove: () -> Void
+    let onMoveLeft: () -> Void
+    let onMoveRight: () -> Void
     let onOpenLightbox: () -> Void
     let onReveal: () -> Void
     let onMakeDragProvider: () -> NSItemProvider
@@ -582,58 +633,327 @@ private struct ShelfThumbCell: View, Equatable {
     @ViewState private var isHovered: Bool = false
 
     static func == (lhs: ShelfThumbCell, rhs: ShelfThumbCell) -> Bool {
-        lhs.itemId == rhs.itemId && lhs.thumbPath == rhs.thumbPath
+        lhs.itemId == rhs.itemId
+            && lhs.orderNumber == rhs.orderNumber
+            && lhs.totalCount == rhs.totalCount
+            && lhs.thumbPath == rhs.thumbPath
+            && lhs.isDropInsertionBefore == rhs.isDropInsertionBefore
     }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Button(action: onOpenLightbox) {
-                AsyncItemThumbnailView(itemId: itemId, path: thumbPath, maxPixel: 128)
-                    .frame(width: 54, height: 54)
-                    .clipShape(RoundedRectangle(cornerRadius: TroveGlassTokens.thumbRadius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: TroveGlassTokens.thumbRadius, style: .continuous)
-                            .strokeBorder(
-                                isHovered ? TroveGlassTokens.specularHoverBorder : TroveGlassTokens.specularBorder,
-                                lineWidth: 0.6
-                            )
-                    )
+        HStack(spacing: 4) {
+            if isDropInsertionBefore {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(Color.accentColor)
+                    .frame(width: 3, height: 48)
             }
-            .buttonStyle(.plain)
-            .troveNoFocusRing()
-            .accessibilityLabel(TroveL10n.t("shelf.thumb.view_lightbox", fallback: "查看大图"))
 
-            Button {
-                onRemove()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white, .black.opacity(0.72))
+            ZStack(alignment: .topTrailing) {
+                Button(action: onOpenLightbox) {
+                    ZStack(alignment: .bottomLeading) {
+                        AsyncItemThumbnailView(itemId: itemId, path: thumbPath, maxPixel: 128)
+                            .frame(width: 54, height: 54)
+                            .clipShape(RoundedRectangle(cornerRadius: TroveGlassTokens.thumbRadius, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: TroveGlassTokens.thumbRadius, style: .continuous)
+                                    .strokeBorder(
+                                        isHovered ? TroveGlassTokens.specularHoverBorder : TroveGlassTokens.specularBorder,
+                                        lineWidth: 0.6
+                                    )
+                            )
+
+                        if isHovered || totalCount <= 9 {
+                            Text("\(orderNumber)")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.black.opacity(0.62), in: Capsule())
+                                .padding(3)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .troveNoFocusRing()
+                .accessibilityLabel(TroveL10n.t("shelf.thumb.view_lightbox", fallback: "查看大图"))
+
+                Button {
+                    onRemove()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white, .black.opacity(0.72))
+                }
+                .buttonStyle(.plain)
+                .troveNoFocusRing()
+                .offset(x: 4, y: -4)
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
+                .help(TroveL10n.t("shelf.thumb.remove", fallback: "移出暂存架"))
+                .accessibilityLabel(TroveL10n.t("shelf.thumb.remove", fallback: "移出暂存架"))
             }
-            .buttonStyle(.plain)
-            .troveNoFocusRing()
-            .offset(x: 4, y: -4)
-            .opacity(isHovered ? 1 : 0)
-            .allowsHitTesting(isHovered)
-            .help(TroveL10n.t("shelf.thumb.remove", fallback: "移出暂存架"))
-            .accessibilityLabel(TroveL10n.t("shelf.thumb.remove", fallback: "移出暂存架"))
+            .onHover { isHovered = $0 }
+            .troveMotion(TroveMotion.hover, value: isHovered)
+            .onDrag {
+                onMakeDragProvider()
+            }
+            .contextMenu {
+                Button(TroveL10n.t("shelf.thumb.view_lightbox", fallback: "查看大图")) {
+                    onOpenLightbox()
+                }
+                Button(TroveL10n.t("shelf.thumb.reveal_in_library", fallback: "在图库中定位")) {
+                    onReveal()
+                }
+                if totalCount > 1 {
+                    Divider()
+                    Button(TroveL10n.t("shelf.v095.thumb.move_left", fallback: "向前移动一位")) {
+                        onMoveLeft()
+                    }
+                    .disabled(orderNumber <= 1)
+                    Button(TroveL10n.t("shelf.v095.thumb.move_right", fallback: "向后移动一位")) {
+                        onMoveRight()
+                    }
+                    .disabled(orderNumber >= totalCount)
+                }
+                Divider()
+                Button(TroveL10n.t("shelf.thumb.remove", fallback: "移出暂存架")) {
+                    onRemove()
+                }
+            }
         }
-        .onHover { isHovered = $0 }
-        .troveMotion(TroveMotion.hover, value: isHovered)
-        .onDrag {
-            onMakeDragProvider()
+    }
+}
+
+// MARK: - In-Shelf Drag Reorder Delegate (Drop-Shelf 2.0)
+
+private struct ShelfReorderDropDelegate: DropDelegate {
+    let targetItemId: String
+    @Binding var draggingItemId: String?
+    @Binding var dropTargetItemId: String?
+    let onReorder: (String, String) -> Void
+    let onExternalDrop: ([NSItemProvider]) -> Bool
+
+    func dropEntered(info: DropInfo) {
+        if let dragging = draggingItemId, dragging != targetItemId {
+            dropTargetItemId = targetItemId
         }
-        .contextMenu {
-            Button(TroveL10n.t("shelf.thumb.view_lightbox", fallback: "查看大图")) {
-                onOpenLightbox()
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        if let dragging = draggingItemId, dragging != targetItemId {
+            dropTargetItemId = targetItemId
+            return DropProposal(operation: .move)
+        }
+        return DropProposal(operation: .copy)
+    }
+
+    func dropExited(info: DropInfo) {
+        if dropTargetItemId == targetItemId {
+            dropTargetItemId = nil
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        defer {
+            dropTargetItemId = nil
+            draggingItemId = nil
+        }
+        if let sourceId = draggingItemId, sourceId != targetItemId {
+            onReorder(sourceId, targetItemId)
+            return true
+        }
+        let providers = info.itemProviders(for: [.fileURL, .folder, .utf8PlainText, .text])
+        return onExternalDrop(providers)
+    }
+}
+
+// MARK: - Native AppKit NSDraggingSource "Drag All N Items" Multi-File Batch Handle (Drop-Shelf 2.0)
+
+private struct ShelfBatchDragHandleView: View {
+    let appState: AppState
+    let itemIds: [String]
+    let isDisabled: Bool
+
+    var body: some View {
+        let labelText = TroveL10n.f("shelf.v095.drag_all", fallback: "拖出全部 %d 项", itemIds.count)
+        ZStack {
+            HStack(spacing: 4.5) {
+                Image(systemName: "square.on.square.dashed")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(labelText)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
             }
-            Button(TroveL10n.t("shelf.thumb.reveal_in_library", fallback: "在图库中定位")) {
-                onReveal()
-            }
-            Divider()
-            Button(TroveL10n.t("shelf.thumb.remove", fallback: "移出暂存架")) {
-                onRemove()
+            .foregroundStyle(isDisabled ? Color.secondary.opacity(0.45) : Color.accentColor)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                (isDisabled ? TroveGlassTokens.recessedWellFill : Color.accentColor.opacity(0.14)),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isDisabled ? TroveGlassTokens.specularBorder : Color.accentColor.opacity(0.32),
+                        lineWidth: 0.65
+                    )
+                    .allowsHitTesting(false)
+            )
+            .allowsHitTesting(false)
+
+            if !isDisabled {
+                ShelfBatchDragSourceRepresentable(appState: appState, itemIds: itemIds)
             }
         }
+        .fixedSize()
+        .help(TroveL10n.t("shelf.v095.drag_all_help", fallback: "按住并整批拖出至 Figma、DaVinci Resolve、Logic Pro、Finder 或情绪板"))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(labelText)
+    }
+}
+
+private struct ShelfBatchDragSourceRepresentable: NSViewRepresentable {
+    let appState: AppState
+    let itemIds: [String]
+
+    final class BatchDragHostView: NSView, NSDraggingSource {
+        weak var appState: AppState?
+        var itemIds: [String] = []
+        private var dragOrigin: NSPoint? = nil
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+            true
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .openHand)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            dragOrigin = convert(event.locationInWindow, from: nil)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            dragOrigin = nil
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let origin = dragOrigin,
+                  let st = appState,
+                  let lib = st.libHandle,
+                  !PrivacyVaultController.shared.isPrivacyShieldActive
+            else { return }
+            let cur = convert(event.locationInWindow, from: nil)
+            guard hypot(cur.x - origin.x, cur.y - origin.y) >= 3.0 else { return }
+            dragOrigin = nil
+
+            let customType = NSPasteboard.PasteboardType("com.trove.item-id")
+            let fallbackIcon = NSWorkspace.shared.icon(for: .image)
+            var extIconCache: [String: NSImage] = [:]
+            var draggingItems: [NSDraggingItem] = []
+            draggingItems.reserveCapacity(itemIds.count)
+            let maxPreviewStack = 5
+            let baseFrame = NSRect(x: cur.x - 24, y: cur.y - 24, width: 48, height: 48)
+            var skippedCloudOrMissing = 0
+
+            for iid in itemIds {
+                guard !st.isItemHiddenInLockedVault(itemId: iid),
+                      let idx = st.itemIndex(forItemId: iid)
+                else { continue }
+
+                let rawOrig = lib.originalPath(itemIdx: idx)
+                let rawThumb = lib.thumbPath(itemIdx: idx)
+                let resolvedPath: String? = {
+                    if let p = rawOrig, !p.isEmpty, !ApplePhotosURI.isApplePhotosPath(p), FileManager.default.fileExists(atPath: p) {
+                        return p
+                    }
+                    if let p = rawThumb, !p.isEmpty, !ApplePhotosURI.isApplePhotosPath(p), FileManager.default.fileExists(atPath: p) {
+                        return p
+                    }
+                    return nil
+                }()
+
+                guard let path = resolvedPath else {
+                    skippedCloudOrMissing += 1
+                    continue
+                }
+                let url = URL(fileURLWithPath: path)
+                let pbItem = NSPasteboardItem()
+                pbItem.setString(url.absoluteString, forType: .fileURL)
+                pbItem.setString(iid, forType: customType)
+
+                let dItem = NSDraggingItem(pasteboardWriter: pbItem)
+                let stackIdx = draggingItems.count
+                if stackIdx < maxPreviewStack {
+                    var preview = AsyncThumbnailCache.shared.cachedImage(itemId: iid, maxPixel: 128)
+                        ?? AsyncThumbnailCache.shared.cachedImage(itemId: iid, maxPixel: 256)
+                    if preview == nil {
+                        let ext = url.pathExtension.lowercased()
+                        if !ext.isEmpty {
+                            if let cached = extIconCache[ext] {
+                                preview = cached
+                            } else {
+                                let icon = UTType(filenameExtension: ext).map { NSWorkspace.shared.icon(for: $0) } ?? fallbackIcon
+                                extIconCache[ext] = icon
+                                preview = icon
+                            }
+                        } else {
+                            preview = fallbackIcon
+                        }
+                    }
+                    let frame = NSRect(
+                        x: cur.x - 26 + CGFloat(stackIdx * 4),
+                        y: cur.y - 26 + CGFloat(stackIdx * 4),
+                        width: 52,
+                        height: 52
+                    )
+                    dItem.setDraggingFrame(frame, contents: preview)
+                } else {
+                    dItem.setDraggingFrame(baseFrame, contents: nil)
+                }
+                draggingItems.append(dItem)
+            }
+
+            guard !draggingItems.isEmpty else {
+                st.showToast(
+                    TroveL10n.t("shelf.v095.drag_all_no_local", fallback: "暂存架中无可拖出的本地文件（可能尚未下载或原文件缺失）"),
+                    severity: .warning
+                )
+                return
+            }
+
+            if skippedCloudOrMissing > 0 {
+                st.showToast(
+                    TroveL10n.f("shelf.v095.drag_all_partial", fallback: "已拖出 %d 项本地文件（跳过 %d 项缺失或仅云端素材）", draggingItems.count, skippedCloudOrMissing),
+                    severity: .info
+                )
+            }
+
+            let session = beginDraggingSession(with: draggingItems, event: event, source: self)
+            session.draggingFormation = .pile
+        }
+
+        func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+            switch context {
+            case .outsideApplication:
+                return [.copy]
+            case .withinApplication:
+                return [.copy, .generic, .move]
+            @unknown default:
+                return [.copy]
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> BatchDragHostView {
+        let v = BatchDragHostView(frame: .zero)
+        v.appState = appState
+        v.itemIds = itemIds
+        return v
+    }
+
+    func updateNSView(_ nsView: BatchDragHostView, context: Context) {
+        nsView.appState = appState
+        nsView.itemIds = itemIds
     }
 }

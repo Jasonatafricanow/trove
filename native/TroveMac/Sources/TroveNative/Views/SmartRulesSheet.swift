@@ -371,7 +371,7 @@ struct SmartRulesSheet: View {
 
             Section {
                 if rules.isEmpty {
-                    ContentUnavailableView(
+                    TroveEmptyStateView(
                         TroveL10n.t("smartrules.s2.empty.rules_title", fallback: "暂无规则"),
                         systemImage: "wand.and.stars",
                         description: Text(TroveL10n.t("smartrules.s2.empty.rules_desc", fallback: "设置筛选条件与归类动作后，可试运行并立即应用，或配置为导入/采集与 Watch 自动触发。"))
@@ -707,7 +707,7 @@ struct SmartRulesSheet: View {
 
             Section {
                 if groups.isEmpty {
-                    ContentUnavailableView(
+                    TroveEmptyStateView(
                         TroveL10n.t("smartrules.s2.exgroup.empty_title", fallback: "暂无互斥文件夹组"),
                         systemImage: "arrow.left.arrow.right.square",
                         description: Text(TroveL10n.t("smartrules.s2.exgroup.empty_desc", fallback: "选择至少两个文件夹后，即可创建自动互斥的工作流状态组。"))

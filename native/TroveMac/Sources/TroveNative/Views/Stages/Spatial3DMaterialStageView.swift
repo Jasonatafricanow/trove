@@ -10,10 +10,51 @@ import SceneKit
 import simd
 import SwiftUI
 
-// MARK: - Shared 3D / PBR Stage HDRI Lighting Environment
+// MARK: - Shared 3D / PBR Stage HDRI Lighting & PBR Material Try-On Environment
 
-/// Shared environment state allowing any 360° HDRI asset inspected in Trove to be
-/// applied live as the IBL lighting environment for 3D Model and PBR Material stages.
+/// Selected PBR material texture set applied temporarily ("try-on") onto any 3D model stage
+/// or dual-model Look-Dev compare session without mutating the source 3D asset.
+struct SpatialPBRTryOnSelection: Equatable, Sendable {
+    let id: String
+    let title: String
+    let maps: SpatialPBRTextureSet
+    var tiling: Float = 1.0
+    var flipNormalY: Bool = false
+}
+
+/// Shared camera transform synchronizer for Dual-Model Look-Dev comparison viewports.
+@MainActor
+final class SpatialSyncedCameraCoordinator: ObservableObject {
+    struct CameraPose: Equatable {
+        let transform: simd_float4x4
+        let target: SIMD3<Float>
+        let fieldOfView: CGFloat
+    }
+
+    private var listeners: [String: (CameraPose) -> Void] = [:]
+    private(set) var latestPose: CameraPose? = nil
+    @Published var syncEnabled: Bool = true
+
+    func register(peerID: String, onReceivePose: @escaping (CameraPose) -> Void) {
+        guard !peerID.isEmpty else { return }
+        listeners[peerID] = onReceivePose
+    }
+
+    func unregister(peerID: String) {
+        listeners.removeValue(forKey: peerID)
+    }
+
+    func broadcast(from peerID: String, pose: CameraPose) {
+        guard syncEnabled else { return }
+        latestPose = pose
+        for (otherID, handler) in listeners where otherID != peerID {
+            handler(pose)
+        }
+    }
+}
+
+/// Shared environment state allowing any 360° HDRI asset or PBR material bundle inspected in Trove
+/// to be applied live as IBL lighting or temporary Look-Dev material try-on on 3D Model stages.
 @MainActor
 final class SpatialStageEnvironment: ObservableObject {
     static let shared = SpatialStageEnvironment()
@@ -22,6 +63,8 @@ final class SpatialStageEnvironment: ObservableObject {
     @Published private(set) var activeHDRITitle: String? = nil
     @Published var environmentExposureEV: Float = 0.0
     @Published var environmentIntensity: Float = 1.15
+
+    @Published private(set) var activePBRTryOn: SpatialPBRTryOnSelection? = nil
 
     private var cachedPath: String? = nil
     private var cachedImage: CGImage? = nil
@@ -48,6 +91,38 @@ final class SpatialStageEnvironment: ObservableObject {
     func isActiveHDRI(path: String) -> Bool {
         guard let cur = activeHDRIPath else { return false }
         return cur == path
+    }
+
+    func setActivePBRTryOn(
+        id: String,
+        title: String,
+        maps: SpatialPBRTextureSet,
+        tiling: Float = 1.0,
+        flipNormalY: Bool = false
+    ) {
+        guard maps.hasAnyRenderableTexture else { return }
+        activePBRTryOn = SpatialPBRTryOnSelection(
+            id: id,
+            title: title.isEmpty ? "PBR Material" : title,
+            maps: maps,
+            tiling: max(1.0, min(8.0, tiling)),
+            flipNormalY: flipNormalY
+        )
+    }
+
+    func updateActivePBRTryOn(tiling: Float? = nil, flipNormalY: Bool? = nil) {
+        guard var current = activePBRTryOn else { return }
+        if let tiling { current.tiling = max(1.0, min(8.0, tiling)) }
+        if let flipNormalY { current.flipNormalY = flipNormalY }
+        activePBRTryOn = current
+    }
+
+    func clearActivePBRTryOn() {
+        activePBRTryOn = nil
+    }
+
+    func isActivePBRTryOn(id: String) -> Bool {
+        activePBRTryOn?.id == id
     }
 
     func cachedEnvironmentCGImage(for path: String) -> CGImage? {
@@ -89,6 +164,107 @@ final class SpatialStageEnvironment: ObservableObject {
             return RadianceHDRDecoder.decodeToCGImage(url: url, maxPixel: maxPixelSize)
         }
         return nil
+    }
+
+    /// Decodes a `SpatialPBRTryOnSelection` into a ready-to-bind SceneKit PBR `SCNMaterial` off the main thread.
+    nonisolated static func buildPBRTryOnSCNMaterialOffThread(
+        _ selection: SpatialPBRTryOnSelection,
+        maxPixelSize: Int = 1024
+    ) -> SCNMaterial {
+        let mat = SCNMaterial()
+        mat.name = "trove_tryon_\(selection.title)"
+        mat.lightingModel = .physicallyBased
+        mat.isDoubleSided = false
+
+        let tiling = CGFloat(max(1.0, min(8.0, selection.tiling)))
+        let uvTransform = SCNMatrix4MakeScale(tiling, tiling, 1.0)
+        func configure(_ prop: SCNMaterialProperty) {
+            prop.wrapS = .repeat
+            prop.wrapT = .repeat
+            prop.contentsTransform = uvTransform
+        }
+
+        func decodeMap(_ path: String?) -> CGImage? {
+            guard let path, !path.isEmpty,
+                  !ICloudPlatformService.isDataless(path: path),
+                  FileManager.default.fileExists(atPath: path)
+            else { return nil }
+            return MediaImageDecoder.loadCGImage(atPath: path, maxPixelSize: maxPixelSize)
+        }
+
+        let maps = selection.maps
+        if let albedo = decodeMap(maps.albedo) {
+            mat.diffuse.contents = albedo
+            configure(mat.diffuse)
+        } else {
+            mat.diffuse.contents = NSColor(calibratedWhite: 0.78, alpha: 1.0)
+        }
+
+        if let normRaw = decodeMap(maps.normal) {
+            mat.normal.contents = selection.flipNormalY ? (invertGreenChannel(normRaw) ?? normRaw) : normRaw
+            mat.normal.intensity = 1.0
+            configure(mat.normal)
+        }
+
+        if let rough = decodeMap(maps.roughness ?? maps.ormPacked) {
+            mat.roughness.contents = rough
+            if maps.roughnessUsesGreen { mat.roughness.textureComponents = .green }
+            mat.roughness.intensity = 1.0
+            configure(mat.roughness)
+        } else {
+            mat.roughness.contents = NSNumber(value: 0.52)
+        }
+
+        if let metal = decodeMap(maps.metallic ?? maps.ormPacked) {
+            mat.metalness.contents = metal
+            if maps.metallicUsesBlue { mat.metalness.textureComponents = .blue }
+            mat.metalness.intensity = 1.0
+            configure(mat.metalness)
+        } else {
+            mat.metalness.contents = NSNumber(value: 0.05)
+        }
+
+        if let ao = decodeMap(maps.ao ?? maps.ormPacked) {
+            mat.ambientOcclusion.contents = ao
+            if maps.ormPacked != nil && (maps.ao == nil || maps.ao == maps.ormPacked) {
+                mat.ambientOcclusion.textureComponents = .red
+            }
+            mat.ambientOcclusion.intensity = 1.0
+            configure(mat.ambientOcclusion)
+        }
+
+        if let emissive = decodeMap(maps.emissive) {
+            mat.emission.contents = emissive
+            configure(mat.emission)
+        }
+
+        return mat
+    }
+
+    private nonisolated static func invertGreenChannel(_ image: CGImage) -> CGImage? {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0, w <= 4096, h <= 4096 else { return nil }
+        let bpr = w * 4
+        var pixels = [UInt8](repeating: 0, count: bpr * h)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bpr,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else { return nil }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var i = 1
+        let total = pixels.count
+        while i < total {
+            pixels[i] = 255 &- pixels[i]
+            i += 4
+        }
+        return ctx.makeImage()
     }
 }
 
@@ -238,8 +414,13 @@ struct Spatial3DGeometryStats: Equatable, Sendable {
     let boundsWidth: Float
     let boundsHeight: Float
     let boundsDepth: Float
+    var skinnedNodeCount: Int = 0
+    var boneCount: Int = 0
+    var morphTargetCount: Int = 0
 
     var hasAnimations: Bool { animationCount > 0 && maxAnimationDuration > 0.01 }
+    var hasSkeleton: Bool { skinnedNodeCount > 0 || boneCount > 0 }
+    var hasMorphTargets: Bool { morphTargetCount > 0 }
 }
 
 enum Spatial3DLoadState: Equatable, Sendable {
@@ -411,8 +592,19 @@ enum SpatialSplatLoadState: Equatable, Sendable {
 // MARK: - Unified Phase 3 D4 Spatial / PBR / HDRI / 3DGS Inspection Stage
 
 struct Spatial3DMaterialStageView: View {
+    struct LibraryLookDevCandidate: Identifiable, Equatable, Sendable {
+        let id: String
+        let itemIdx: UInt32
+        let title: String
+        let path: String
+        let subtitle: String
+        let maps: SpatialPBRTextureSet?
+    }
+
     let context: AssetStageContext
     let primaryURL: URL
+    let libHandle: TroveLibraryHandle?
+    let vaultFilter: StageVaultFilter
     let onOpenQuickLook: (() -> Void)?
     let onOpenDefaultApp: (() -> Void)?
     let onToast: ((String, ToastSeverity) -> Void)?
@@ -443,11 +635,17 @@ struct Spatial3DMaterialStageView: View {
     @ViewState private var hdriViewMode: HDRIViewMode = .sphere360
     @ViewState private var hdriIsLoading: Bool = false
 
-    // 3D Model state
+    // 3D Model state + Look-Dev (PBR Material Try-On × HDRI × Morph Inspection)
     @ViewState private var modelShadingMode: Model3DShadingMode = .shaded
     @ViewState private var modelAutoRotate: Bool = false
     @ViewState private var modelIsAnimPlaying: Bool = true
     @ViewState private var modelResetCameraToken: Int = 0
+    @ViewState private var modelMorphOverrideEnabled: Bool = false
+    @ViewState private var modelMorphWeight: Float = 0.0
+    @ViewState private var showLookDevPopover: Bool = false
+    @ViewState private var isLoadingLookDevLibrary: Bool = false
+    @ViewState private var libraryPBRCandidates: [LibraryLookDevCandidate] = []
+    @ViewState private var libraryHDRICandidates: [LibraryLookDevCandidate] = []
 
     // 3DGS Splat state
     @ViewState private var splatPointSize: Float = 4.0
@@ -456,12 +654,16 @@ struct Spatial3DMaterialStageView: View {
     init(
         context: AssetStageContext,
         primaryURL: URL,
+        libHandle: TroveLibraryHandle? = nil,
+        vaultFilter: StageVaultFilter = .none,
         onOpenQuickLook: (() -> Void)? = nil,
         onOpenDefaultApp: (() -> Void)? = nil,
         onToast: ((String, ToastSeverity) -> Void)? = nil
     ) {
         self.context = context
         self.primaryURL = primaryURL
+        self.libHandle = libHandle
+        self.vaultFilter = vaultFilter
         self.onOpenQuickLook = onOpenQuickLook
         self.onOpenDefaultApp = onOpenDefaultApp
         self.onToast = onToast
@@ -555,14 +757,19 @@ struct Spatial3DMaterialStageView: View {
         .onAppear {
             installKeyboardMonitor()
         }
-        .onChange(of: assetTaskKey) { _, _ in
+        .troveOnChange(of: assetTaskKey) { _, _ in
             updateKeyboardMonitorHandler()
         }
-        .onChange(of: modelShadingMode) { _, _ in
+        .troveOnChange(of: modelShadingMode) { _, _ in
             updateKeyboardMonitorHandler()
         }
         .onDisappear {
             keyMonitorController.detach()
+        }
+        .troveOnChange(of: vaultFilter) { _, _ in
+            libraryPBRCandidates = []
+            libraryHDRICandidates = []
+            if showLookDevPopover { loadLookDevLibraryCandidates() }
         }
     }
 
@@ -715,6 +922,22 @@ struct Spatial3DMaterialStageView: View {
             }
 
             Spacer(minLength: 8)
+
+            if let tryOn = stageEnv.activePBRTryOn, activeMode == .model3D {
+                Button {
+                    stageEnv.clearActivePBRTryOn()
+                    onToast?(TroveL10n.t("spatial.lookdev.toast.pbr_cleared", fallback: "已恢复 3D 模型原始材质"), .info)
+                } label: {
+                    Label(
+                        TroveL10n.f("spatial.lookdev.reset_pbr", fallback: "恢复原材质（%@）", tryOn.title),
+                        systemImage: "circle.hexagongrid.fill"
+                    )
+                    .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
+                .controlSize(.small)
+            }
 
             if let envTitle = stageEnv.activeHDRITitle,
                (activeMode == .model3D || activeMode == .pbrMaterial)
@@ -1018,6 +1241,9 @@ struct Spatial3DMaterialStageView: View {
                         resetCameraToken: modelResetCameraToken,
                         reduceMotion: reduceMotion,
                         envHDRIPath: stageEnv.activeHDRIPath,
+                        envIntensity: stageEnv.environmentIntensity,
+                        pbrTryOn: stageEnv.activePBRTryOn,
+                        morphWeightOverride: modelMorphOverrideEnabled ? modelMorphWeight : nil,
                         onLoadStateChanged: { state in
                             modelLoadEntry = (currentKey, state)
                         }
@@ -1151,6 +1377,39 @@ struct Spatial3DMaterialStageView: View {
                     .help(TroveL10n.t("spatial.pbr.flip_normal_y.help", fallback: "切换 OpenGL (+Y) 与 DirectX (-Y) 法线贴图绿色通道方向"))
 
                     Spacer(minLength: 4)
+
+                    let tryOnId = context.itemId.isEmpty ? primaryURL.path : context.itemId
+                    let isTryingOn = stageEnv.isActivePBRTryOn(id: tryOnId)
+                    Button {
+                        if isTryingOn {
+                            stageEnv.clearActivePBRTryOn()
+                            onToast?(TroveL10n.t("spatial.lookdev.toast.pbr_cleared", fallback: "已恢复 3D 模型原始材质"), .info)
+                        } else {
+                            let label = context.name.isEmpty ? primaryURL.deletingPathExtension().lastPathComponent : context.name
+                            stageEnv.setActivePBRTryOn(
+                                id: tryOnId,
+                                title: label,
+                                maps: maps,
+                                tiling: pbrTiling,
+                                flipNormalY: pbrFlipNormalY
+                            )
+                            onToast?(
+                                TroveL10n.f("spatial.lookdev.toast.pbr_equipped", fallback: "已将「%@」设为 3D 模型试穿材质", label),
+                                .success
+                            )
+                        }
+                    } label: {
+                        Label(
+                            isTryingOn
+                                ? TroveL10n.t("spatial.lookdev.pbr_active", fallback: "3D 试穿中")
+                                : TroveL10n.t("spatial.lookdev.try_on_3d", fallback: "试穿到 3D 模型"),
+                            systemImage: isTryingOn ? "checkmark.circle.fill" : "cube.transparent"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(isTryingOn ? .green : .cyan)
+                    .controlSize(.small)
 
                     Picker("", selection: $pbrExportStandard) {
                         ForEach(PBRNamingStandard.allCases) { std in
@@ -1338,6 +1597,42 @@ struct Spatial3DMaterialStageView: View {
                         .controlSize(.small)
                     }
 
+                    if stats.hasMorphTargets {
+                        HStack(spacing: 5) {
+                            Toggle(isOn: $modelMorphOverrideEnabled) {
+                                Text(TroveL10n.t("spatial.3d.morph_inspect", fallback: "变形"))
+                                    .font(.caption)
+                            }
+                            .toggleStyle(.checkbox)
+                            if modelMorphOverrideEnabled {
+                                Slider(value: $modelMorphWeight, in: 0.0...1.0, step: 0.02)
+                                    .frame(width: 68)
+                                Text(String(format: "%.0f%%", modelMorphWeight * 100))
+                                    .font(.caption2.monospacedDigit())
+                                    .frame(width: 30, alignment: .trailing)
+                            }
+                        }
+                    }
+
+                    Button {
+                        showLookDevPopover.toggle()
+                        if showLookDevPopover {
+                            loadLookDevLibraryCandidates()
+                        }
+                    } label: {
+                        Label(
+                            TroveL10n.t("spatial.lookdev.button", fallback: "Look-Dev 材质/光"),
+                            systemImage: "sparkles.rectangle.stack"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint((stageEnv.activePBRTryOn != nil || stageEnv.activeHDRIPath != nil) ? .cyan : nil)
+                    .controlSize(.small)
+                    .popover(isPresented: $showLookDevPopover, arrowEdge: .top) {
+                        lookDevLibraryPopover
+                    }
+
                     Spacer(minLength: 4)
 
                     Text(TroveL10n.t("spatial.3d.hint_shortcuts", fallback: "拖拽旋转 · 滚轮缩放 · 双击 / R 复位 · W 线框"))
@@ -1434,6 +1729,297 @@ struct Spatial3DMaterialStageView: View {
 
     private func revealInFinder(_ url: URL) {
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    // MARK: - 3D Model × PBR Material × HDRI Look-Dev Popover
+
+    private var lookDevLibraryPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(TroveL10n.t("spatial.lookdev.title", fallback: "3D Look-Dev 联动试穿"), systemImage: "sparkles.rectangle.stack")
+                    .font(.headline)
+                Spacer()
+                if isLoadingLookDevLibrary {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            // Section 1: PBR Material Try-On
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(TroveL10n.t("spatial.lookdev.pbr_section", fallback: "库内 PBR 材质试穿"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if stageEnv.activePBRTryOn != nil {
+                        Button(TroveL10n.t("spatial.lookdev.restore_original", fallback: "恢复模型原材质")) {
+                            stageEnv.clearActivePBRTryOn()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+
+                if let active = stageEnv.activePBRTryOn {
+                    HStack(spacing: 8) {
+                        Text(TroveL10n.f("spatial.pbr.tiling", fallback: "平铺 %.0f×", active.tiling))
+                            .font(.caption2.monospacedDigit())
+                        Slider(
+                            value: Binding(
+                                get: { Double(active.tiling) },
+                                set: { stageEnv.updateActivePBRTryOn(tiling: Float($0)) }
+                            ),
+                            in: 1.0...6.0,
+                            step: 0.5
+                        )
+                        Toggle(isOn: Binding(
+                            get: { active.flipNormalY },
+                            set: { stageEnv.updateActivePBRTryOn(flipNormalY: $0) }
+                        )) {
+                            Text("Y-")
+                                .font(.caption2)
+                        }
+                        .toggleStyle(.checkbox)
+                    }
+                    .padding(6)
+                    .background(Color.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                if libraryPBRCandidates.isEmpty {
+                    Text(
+                        libHandle == nil
+                            ? TroveL10n.t("spatial.lookdev.pbr_hint_stage", fallback: "打开任意 PBR 材质束点击「试穿到 3D 模型」即可联动预览")
+                            : TroveL10n.t("spatial.lookdev.pbr_empty", fallback: "当前库未发现可用 PBR 材质束（支持 PBR 纹理组或 .mtlx）")
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 4) {
+                            ForEach(libraryPBRCandidates) { cand in
+                                let isSelected = stageEnv.isActivePBRTryOn(id: cand.id)
+                                Button {
+                                    if let maps = cand.maps {
+                                        stageEnv.setActivePBRTryOn(
+                                            id: cand.id,
+                                            title: cand.title,
+                                            maps: maps,
+                                            tiling: stageEnv.activePBRTryOn?.tiling ?? 1.0,
+                                            flipNormalY: stageEnv.activePBRTryOn?.flipNormalY ?? false
+                                        )
+                                        modelShadingMode = .shaded
+                                        onToast?(
+                                            TroveL10n.f("spatial.lookdev.toast.pbr_equipped", fallback: "已将「%@」设为 3D 模型试穿材质", cand.title),
+                                            .success
+                                        )
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle.hexagongrid")
+                                            .foregroundStyle(isSelected ? .green : .cyan)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(cand.title)
+                                                .font(.caption.weight(.medium))
+                                                .lineLimit(1)
+                                            Text(cand.subtitle)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        isSelected ? Color.cyan.opacity(0.16) : Color.primary.opacity(0.04),
+                                        in: RoundedRectangle(cornerRadius: 6)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 132)
+                }
+            }
+
+            Divider()
+
+            // Section 2: HDRI IBL Environment Picker
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(TroveL10n.t("spatial.lookdev.hdri_section", fallback: "HDRI 环境光 (IBL)"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if stageEnv.activeHDRIPath != nil {
+                        Button(TroveL10n.t("spatial.lookdev.restore_studio_ibl", fallback: "恢复影棚光")) {
+                            stageEnv.clearActiveHDRI()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text(TroveL10n.t("spatial.lookdev.ibl_intensity", fallback: "环境光强度"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Slider(value: $stageEnv.environmentIntensity, in: 0.2...3.0, step: 0.05)
+                    Text(String(format: "%.2f", stageEnv.environmentIntensity))
+                        .font(.caption2.monospacedDigit())
+                        .frame(width: 32, alignment: .trailing)
+                }
+
+                if libraryHDRICandidates.isEmpty {
+                    Text(TroveL10n.t("spatial.lookdev.hdri_empty", fallback: "当前库未发现 .hdr / .exr 环境贴图"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 4) {
+                            ForEach(libraryHDRICandidates) { cand in
+                                let isSelected = stageEnv.isActiveHDRI(path: cand.path)
+                                Button {
+                                    stageEnv.setActiveHDRI(path: cand.path, title: cand.title)
+                                    onToast?(TroveL10n.t("spatial.hdri.toast.set_env", fallback: "已设为 3D 舞台环境光 (IBL)"), .success)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "globe.americas")
+                                            .foregroundStyle(isSelected ? .green : .orange)
+                                        Text(cand.title)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text(cand.subtitle)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        isSelected ? Color.orange.opacity(0.16) : Color.primary.opacity(0.04),
+                                        in: RoundedRectangle(cornerRadius: 6)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 112)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 340)
+    }
+
+    private func loadLookDevLibraryCandidates() {
+        guard let lib = libHandle else { return }
+        isLoadingLookDevLibrary = true
+        let filter = vaultFilter
+        Task.detached(priority: .userInitiated) {
+            let result = Self.scanLibraryLookDevCandidatesOffThread(lib: lib, vaultFilter: filter)
+            await MainActor.run {
+                libraryPBRCandidates = result.pbr
+                libraryHDRICandidates = result.hdri
+                isLoadingLookDevLibrary = false
+            }
+        }
+    }
+
+    nonisolated static func scanLibraryLookDevCandidatesOffThread(
+        lib: TroveLibraryHandle,
+        vaultFilter: StageVaultFilter = .none
+    ) -> (pbr: [LibraryLookDevCandidate], hdri: [LibraryLookDevCandidate]) {
+        var pbrOut: [LibraryLookDevCandidate] = []
+        var hdriOut: [LibraryLookDevCandidate] = []
+        var seenPBR = Set<String>()
+        var seenHDRI = Set<String>()
+
+        // 1. Scan HDRI (.hdr, .exr) with Private Vault exclusion
+        for ext in ["hdr", "exr"] {
+            guard let q = lib.runQueryV2(q: vaultFilter.queryArg, ext: ext, sort: "mtime_desc") else { continue }
+            let count = min(q.total, 24)
+            for pos in 0..<count {
+                guard let idx = q.itemIdx(at: pos) else { continue }
+                let brief = lib.itemBrief(itemIdx: idx)
+                guard vaultFilter.isAllowed(brief: brief),
+                      let path = lib.originalPath(itemIdx: idx),
+                      !path.isEmpty,
+                      !ICloudPlatformService.isDataless(path: path),
+                      FileManager.default.fileExists(atPath: path),
+                      seenHDRI.insert(path).inserted
+                else { continue }
+                let id = lib.itemId(itemIdx: idx) ?? path
+                let title = brief?.name ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                hdriOut.append(LibraryLookDevCandidate(
+                    id: id,
+                    itemIdx: idx,
+                    title: title,
+                    path: path,
+                    subtitle: ext.uppercased(),
+                    maps: nil
+                ))
+            }
+        }
+
+        // 2. Scan PBR materials (compound PBR sets, .mtlx, or texture assets with PBR naming) with Private Vault exclusion
+        if let q = lib.runQueryV2(q: vaultFilter.queryArg, sort: "mtime_desc") {
+            let scanCap = min(q.total, 240)
+            for pos in 0..<scanCap {
+                if pbrOut.count >= 24 { break }
+                guard let idx = q.itemIdx(at: pos),
+                      let brief = lib.itemBrief(itemIdx: idx),
+                      vaultFilter.isAllowed(brief: brief)
+                else { continue }
+                let ext = brief.ext.lowercased()
+                let lowName = brief.name.lowercased()
+                let maybePBR = (ext == "mtlx")
+                    || lowName.contains("pbr")
+                    || lowName.contains("albedo")
+                    || lowName.contains("basecolor")
+                    || lowName.contains("normal")
+                    || lowName.contains("roughness")
+                    || lowName.contains("material")
+                    || lowName.contains("_col")
+                    || lowName.contains("_orm")
+                guard maybePBR || (brief.ext.isEmpty) else { continue }
+                guard let path = lib.originalPath(itemIdx: idx),
+                      !path.isEmpty,
+                      !ICloudPlatformService.isDataless(path: path),
+                      FileManager.default.fileExists(atPath: path)
+                else { continue }
+
+                let detail = lib.itemDetailDict(itemIdx: idx)
+                let members = TroveLibraryHandle.parseMembers(from: detail)
+                let primaryURL = URL(fileURLWithPath: path)
+                var maps: SpatialPBRTextureSet
+                if ext == "mtlx" {
+                    maps = MaterialXParser.inspect(url: primaryURL).resolvedMaps
+                } else {
+                    maps = SpatialPBRTextureSet.from(members: members, primaryURL: primaryURL)
+                }
+                guard maps.hasAnyRenderableTexture else { continue }
+                // Require either multi-map bundle, .mtlx, or explicit PBR naming so ordinary photos aren't listed
+                guard maps.mapCount >= 2 || ext == "mtlx" || lowName.contains("pbr") || lowName.contains("material") || lowName.contains("albedo") else {
+                    continue
+                }
+                let id = lib.itemId(itemIdx: idx) ?? path
+                guard seenPBR.insert(id).inserted else { continue }
+                let subtitle = TroveL10n.f("spatial.lookdev.pbr_maps_count", fallback: "%d 通道贴图", maps.mapCount)
+                pbrOut.append(LibraryLookDevCandidate(
+                    id: id,
+                    itemIdx: idx,
+                    title: brief.name.isEmpty ? primaryURL.deletingPathExtension().lastPathComponent : brief.name,
+                    path: path,
+                    subtitle: subtitle,
+                    maps: maps
+                ))
+            }
+        }
+
+        return (pbrOut, hdriOut)
     }
 
     private func exportPBRPackage(maps: SpatialPBRTextureSet) {
@@ -1561,6 +2147,20 @@ private struct Spatial3DGeometryHUDPill: View, Equatable {
                 hudMetric(
                     label: TroveL10n.t("spatial.hud.anims", fallback: "动画"),
                     value: "\(stats.animationCount)"
+                )
+            }
+            if stats.boneCount > 0 {
+                divider
+                hudMetric(
+                    label: TroveL10n.t("spatial.hud.bones", fallback: "骨骼"),
+                    value: "\(stats.boneCount)"
+                )
+            }
+            if stats.morphTargetCount > 0 {
+                divider
+                hudMetric(
+                    label: TroveL10n.t("spatial.hud.morphs", fallback: "变形"),
+                    value: "\(stats.morphTargetCount)"
                 )
             }
         }

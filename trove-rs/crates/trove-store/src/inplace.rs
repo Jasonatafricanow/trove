@@ -404,7 +404,7 @@ pub fn volume_uuid_for_path(path: &Path) -> Option<String> {
                 attr_list: *mut c_void,
                 attr_buf: *mut c_void,
                 attr_buf_size: libc::size_t,
-                options: libc::c_ulong,
+                options: libc::c_uint,
             ) -> libc::c_int;
         }
 
@@ -1863,7 +1863,10 @@ impl Store {
 
         // Optional initial full scan when caller requested it (default false for explicit control
         // when callers inject a richer trove-core probe via `reconcile_paths_with_probe`).
-        if opts.initial_scan == Some(true) || (is_new && opts.initial_scan == Some(true)) {
+        // Never attempt write-reconciliation when catalog conflict protection locked the store RO.
+        if !store.has_sync_conflict()
+            && (opts.initial_scan == Some(true) || (is_new && opts.initial_scan == Some(true)))
+        {
             let _ = store.reconcile_paths(&[], true)?;
         }
 

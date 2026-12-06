@@ -289,7 +289,7 @@ struct ExportSheet: View {
             Divider()
 
             if targetItemIds.isEmpty {
-                ContentUnavailableView(
+                TroveEmptyStateView(
                     TroveL10n.t("export.empty.title", fallback: "未选中可导出的素材"),
                     systemImage: "square.and.arrow.up",
                     description: Text(TroveL10n.t("export.empty.desc", fallback: "请先在画布中选中一个或多个素材，或向暂存架添加素材后再导出。"))
@@ -345,19 +345,19 @@ struct ExportSheet: View {
                 mode = exportController.activeMode
             }
         }
-        .onChange(of: format) { _, _ in
+        .troveOnChange(of: format) { _, _ in
             unscrubbablePrivacyPolicy = .undecided
         }
-        .onChange(of: stripEXIF) { _, _ in
+        .troveOnChange(of: stripEXIF) { _, _ in
             unscrubbablePrivacyPolicy = .undecided
         }
-        .onChange(of: stripGPS) { _, _ in
+        .troveOnChange(of: stripGPS) { _, _ in
             unscrubbablePrivacyPolicy = .undecided
         }
-        .onChange(of: stripAIPrompt) { _, _ in
+        .troveOnChange(of: stripAIPrompt) { _, _ in
             unscrubbablePrivacyPolicy = .undecided
         }
-        .onChange(of: targetItemIds) { _, _ in
+        .troveOnChange(of: targetItemIds) { _, _ in
             unscrubbablePrivacyPolicy = .undecided
         }
         .sheet(isPresented: $showSavePresetPrompt) {

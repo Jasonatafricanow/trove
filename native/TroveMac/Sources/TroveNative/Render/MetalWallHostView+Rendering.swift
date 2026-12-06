@@ -7,7 +7,7 @@ import QuartzCore
 // MARK: - 120Hz Render Loop, Prefetch & Zero-Frame-Lag GPU Overlay Chrome
 
 extension MetalWallHostView {
-    @objc func onDisplayLink(_ sender: CADisplayLink) {
+    func onDisplayLinkTick() {
         if isOccludedByModalStage {
             syncModalOcclusionState()
             return
@@ -32,10 +32,10 @@ extension MetalWallHostView {
             lastFrameTickTime = 0.0
             #endif
             displayLinkWasPaused = true
-            sender.isPaused = true
+            displayLink?.isPaused = true
             return
         }
-        let targetNow = sender.targetTimestamp > 0 ? sender.targetTimestamp : CACurrentMediaTime()
+        let targetNow = CACurrentMediaTime()
         let stillAnimating = renderFrame(presentationTime: targetNow, synchronousPresent: false)
         needsRender = stillAnimating
         if !stillAnimating {
@@ -46,7 +46,7 @@ extension MetalWallHostView {
             lastFrameTickTime = 0.0
             #endif
             displayLinkWasPaused = true
-            sender.isPaused = true
+            displayLink?.isPaused = true
         }
     }
 
@@ -2051,7 +2051,7 @@ extension MetalWallHostView {
                                 let tgtSY64 = Double(tgtSY)
                                 tgtLay.forEachVisibleRectV4(minY: tgtSY64 - 120.0, maxY: tgtSY64 + Double(visVhF) + 120.0, stamp: &dedupStamp, stampGen: &stampGen) { _, rT in
                                     guard rT.has_thumb != 0, self.pendingDecodePrefetch.count < 140 else { return }
-                                    let desiredB = TextureKey.bucket(forDisplayMaxSide: max(rT.w, rT.h), backingScale: scale)
+                                    let desiredB = TextureKey.bucket(forDisplayMaxSide: max(rT.w, rT.h), backingScale: scale, l0CellPx: pipeline.l0CellPx)
                                     let prefB = min(desiredB, decodeBucketCap)
                                     if lookupByIdx(rT.item_idx, desiredB)?.isExact != true {
                                         let distT = hypotf((rT.x + rT.w * 0.5) - centerX, (Float(rT.y - tgtSY64) + rT.h * 0.5) - centerY)
@@ -2129,7 +2129,7 @@ extension MetalWallHostView {
                             let landMaxY = yLand + visVh64 * 1.5
                             lay.forEachVisibleRectV4(minY: landMinY, maxY: landMaxY, stamp: &dedupStamp, stampGen: &stampGen) { _, rL in
                                 guard rL.has_thumb != 0, self.pendingDecodePrefetch.count < 160 else { return }
-                                let bucket = TextureKey.bucket(forDisplayMaxSide: max(rL.w, rL.h), backingScale: scale)
+                                let bucket = TextureKey.bucket(forDisplayMaxSide: max(rL.w, rL.h), backingScale: scale, l0CellPx: pipeline.l0CellPx)
                                 if lookupByIdx(rL.item_idx, bucket)?.isExact != true {
                                     self.pendingDecodePrefetch.append(
                                         DecodeRequest(
@@ -2150,7 +2150,7 @@ extension MetalWallHostView {
                         if aheadMax > aheadMin {
                             lay.forEachVisibleRectV4(minY: aheadMin, maxY: aheadMax, stamp: &dedupStamp, stampGen: &stampGen) { _, r in
                                 guard r.has_thumb != 0, self.pendingDecodePrefetch.count < maxPrefetch else { return }
-                                let bucket = TextureKey.bucket(forDisplayMaxSide: max(r.w, r.h), backingScale: scale)
+                                let bucket = TextureKey.bucket(forDisplayMaxSide: max(r.w, r.h), backingScale: scale, l0CellPx: pipeline.l0CellPx)
                                 if lookupByIdx(r.item_idx, bucket)?.isExact != true {
                                     self.pendingDecodePrefetch.append(
                                         DecodeRequest(
@@ -2168,7 +2168,7 @@ extension MetalWallHostView {
                         if behindMax > behindMin && self.pendingDecodePrefetch.count < maxPrefetch {
                             lay.forEachVisibleRectV4(minY: behindMin, maxY: behindMax, stamp: &dedupStamp, stampGen: &stampGen) { _, r in
                                 guard r.has_thumb != 0, self.pendingDecodePrefetch.count < maxPrefetch else { return }
-                                let bucket = TextureKey.bucket(forDisplayMaxSide: max(r.w, r.h), backingScale: scale)
+                                let bucket = TextureKey.bucket(forDisplayMaxSide: max(r.w, r.h), backingScale: scale, l0CellPx: pipeline.l0CellPx)
                                 if lookupByIdx(r.item_idx, bucket)?.isExact != true {
                                     self.pendingDecodePrefetch.append(
                                         DecodeRequest(

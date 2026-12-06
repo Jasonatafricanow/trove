@@ -762,7 +762,7 @@ struct InspectorHistogramView: View {
                     ? TroveL10n.t("inspector.histogram.luma_a11y", fallback: "亮度直方图")
                     : TroveL10n.t("inspector.histogram.rgb_a11y", fallback: "RGB 与亮度直方图"))
             }
-            .onChange(of: identityKey) { _, _ in
+            .troveOnChange(of: identityKey) { _, _ in
                 histData = nil
             }
             .task(id: "\(identityKey)|\(image.map { ObjectIdentifier($0).hashValue } ?? 0)") {

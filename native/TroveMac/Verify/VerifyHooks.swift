@@ -68,7 +68,7 @@ extension MetalWallHostView {
             mipmapped: false
         )
         desc.usage = [.renderTarget, .shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: renderer.device)
         guard let target = renderer.device.makeTexture(descriptor: desc) else { return nil }
 
         let pass = MTLRenderPassDescriptor()
@@ -131,6 +131,7 @@ extension MetalWallHostView {
             updateSideEffects: false
         )
         enc.endEncoding()
+        TroveMetalCapabilities.synchronizeForCPUReadback(texture: target, on: cb)
         cb.commit()
         cb.waitUntilCompleted()
 

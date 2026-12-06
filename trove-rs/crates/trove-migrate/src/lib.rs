@@ -37,8 +37,9 @@ use trove_types::{norm_ext, value_to_rgb};
 
 pub use clone_fs::{managed_media_rel_path, CopyOutcome, CopyTreeStats, FileCopyMode};
 pub use convert::{
-    export_trovelib_to_directory, export_trovelib_to_eagle, migrate_inplace_to_trovelib,
-    DirExportOptions, DirExportReport, EagleExportOptions, EagleExportReport,
+    export_library_to_directory, export_trovelib_to_directory, export_trovelib_to_eagle,
+    migrate_inplace_to_trovelib, DirExportOptions, DirExportReport, EagleExportOptions,
+    EagleExportReport,
 };
 pub use eaglepack::{
     import_eaglepack_to_trovelib, inspect_eaglepack, is_eaglepack_file, EaglePackReport,
@@ -1229,6 +1230,7 @@ struct PreparedItem {
     tags: Vec<String>,
     exif: Option<ExifMeta>,
     ai_meta: Option<AiMeta>,
+    domain_meta: Option<trove_store::AssetDomainMetaRow>,
     copy_outcome: Option<CopyOutcome>,
     reused_from_checkpoint: bool,
     thumb_migrated: bool,
@@ -1380,6 +1382,7 @@ fn prepare_single_item(
     let mut content_sha256 = None;
     let mut exif = None;
     let mut ai_meta = None;
+    let mut domain_meta: Option<trove_store::AssetDomainMetaRow> = None;
     let mut copy_outcome = None;
     let mut reused_from_checkpoint = false;
     let mut sha256_verified = false;
@@ -1433,8 +1436,10 @@ fn prepare_single_item(
             disk_bytes = fsize;
         }
 
-        if !src_is_dir {
-            // Single-pass header read (4–64 KiB): prefix SHA-1 + EXIF/AI meta_probe (+ fast SHA-256).
+        if !src_is_dir && !trove_store::is_cloud_evicted_path(src_orig) {
+            // Single-pass header read (4–64 KiB) + streaming 64 KiB SHA-256:
+            // populates `content_prefix_sha1` + `content_sha256` on all local migrated files
+            // without reopening the source file; skips cloud-evicted placeholders.
             if let Ok(mut fh) = File::open(src_orig) {
                 let want_probe = should_probe_meta(&ext_clean);
                 let read_cap = if want_probe || opts.verify_sha256 {
@@ -1452,9 +1457,7 @@ fn prepare_single_item(
                     }
                 }
                 let head = &buf[..filled];
-                if !head.is_empty() {
-                    content_prefix_sha1 = Some(clone_fs::prefix_sha1_from_slice(head));
-                }
+                content_prefix_sha1 = Some(clone_fs::prefix_sha1_from_slice(head));
 
                 let read_whole_file = (filled as u64) >= fsize;
 
@@ -1482,28 +1485,63 @@ fn prepare_single_item(
                     ai_meta = probed.ai;
                 }
 
-                if opts.verify_sha256 {
-                    let src_hash = if read_whole_file {
-                        clone_fs::sha256_from_slice(head)
-                    } else {
-                        match clone_fs::sha256_file(src_orig) {
-                            Ok(h) => h,
+                // Always compute full CAS SHA-256 by continuing from the already-open file handle
+                // in 64 KiB streaming chunks (0 extra open / 64 KiB constant memory).
+                let src_hash_res: std::io::Result<[u8; 32]> = if read_whole_file {
+                    Ok(clone_fs::sha256_from_slice(head))
+                } else {
+                    use sha2::Digest as _;
+                    let mut hasher = sha2::Sha256::new();
+                    hasher.update(head);
+                    let mut stream_buf = [0u8; 65_536];
+                    loop {
+                        match fh.read(&mut stream_buf) {
+                            Ok(0) => break,
+                            Ok(n) => hasher.update(&stream_buf[..n]),
                             Err(e) => return ItemWorkResult::Fatal(MigrationError::Io(e)),
                         }
-                    };
-                    if let Some(ref dst_media) = placed_path {
-                        let dst_hash = match clone_fs::sha256_file(dst_media) {
-                            Ok(h) => h,
-                            Err(e) => return ItemWorkResult::Fatal(MigrationError::Io(e)),
-                        };
-                        if src_hash != dst_hash {
-                            return ItemWorkResult::Fatal(MigrationError::VerificationFailed(
-                                format!("SHA-256 mismatch for item {id} ({rel_path})"),
-                            ));
-                        }
-                        sha256_verified = true;
                     }
-                    content_sha256 = Some(src_hash.to_vec());
+                    let d = hasher.finalize();
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(&d);
+                    Ok(out)
+                };
+                match src_hash_res {
+                    Ok(src_hash) => {
+                        if opts.verify_sha256 {
+                            if let Some(ref dst_media) = placed_path {
+                                let dst_hash = match clone_fs::sha256_file(dst_media) {
+                                    Ok(h) => h,
+                                    Err(e) => return ItemWorkResult::Fatal(MigrationError::Io(e)),
+                                };
+                                if src_hash != dst_hash {
+                                    return ItemWorkResult::Fatal(
+                                        MigrationError::VerificationFailed(format!(
+                                            "SHA-256 mismatch for item {id} ({rel_path})"
+                                        )),
+                                    );
+                                }
+                                sha256_verified = true;
+                            }
+                        }
+                        content_sha256 = Some(src_hash.to_vec());
+                    }
+                    Err(e) if opts.verify_sha256 => {
+                        return ItemWorkResult::Fatal(MigrationError::Io(e));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if matches!(
+                ext_clean.as_str(),
+                "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2"
+            ) {
+                let probe_path = placed_path.as_deref().unwrap_or(src_orig.as_path());
+                let orig_fname = src_orig.file_name().and_then(|s| s.to_str());
+                let v3 = trove_core::meta_probe::probe_file_v3_with_name(probe_path, orig_fname);
+                if let Some(mut dm) = v3.domain_meta {
+                    dm.asset_id = id.clone();
+                    domain_meta = Some(dm);
                 }
             }
         }
@@ -1548,6 +1586,31 @@ fn prepare_single_item(
         }
     }
 
+    // Persist logical source context + original unprefixed stem so post-hoc `compound.reconcile`
+    // can reconstruct RAW+JPG / PBR / image sequences / font families after Eagle migration.
+    let source_stem = orig_path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name.as_str())
+        .to_string();
+    let source_ctx = if folders.is_empty() {
+        "eagle:root".to_string()
+    } else {
+        let mut sorted = folders.clone();
+        sorted.sort();
+        sorted.dedup();
+        format!("eagle:folder:{}", sorted.join(","))
+    };
+    extra
+        .entry(trove_store::EXTRA_KEY_SOURCE_CONTEXT.to_string())
+        .or_insert_with(|| Value::String(source_ctx));
+    extra
+        .entry(trove_store::EXTRA_KEY_SOURCE_STEM.to_string())
+        .or_insert_with(|| Value::String(source_stem));
+
     let extra_json = if extra.is_empty() {
         None
     } else {
@@ -1586,6 +1649,7 @@ fn prepare_single_item(
         tags,
         exif,
         ai_meta,
+        domain_meta,
         copy_outcome,
         reused_from_checkpoint,
         thumb_migrated,
@@ -2164,6 +2228,14 @@ fn run_migration(
                         ai.raw_params_text,
                     ])?;
                 }
+                if let Some(ref dm) = item.domain_meta {
+                    let _ = trove_store::compound_reconcile::upsert_domain_meta_in_tx(
+                        &tx,
+                        &item.id,
+                        dm,
+                        now_ms(),
+                    );
+                }
             }
         }
 
@@ -2263,9 +2335,11 @@ fn run_migration(
         store.checkpoint(true)?;
         let effective_sync_safe = opts
             .sync_safe_mode
-            .unwrap_or_else(|| trove_store::cloud_provider_for_path(dst_trovelib) == Some("icloud"));
+            .unwrap_or_else(|| trove_store::is_cloud_synced_path(dst_trovelib));
         if effective_sync_safe {
             store.set_sync_safe_mode(true)?;
+        } else if opts.sync_safe_mode == Some(false) {
+            store.set_sync_safe_mode(false)?;
         }
         v
     } else {
@@ -3383,8 +3457,8 @@ mod tests {
             "MyAssets_65a90bd25adcb6c0"
         );
         assert_eq!(
-            legacy_fnv64_library_key(Path::new("/Users/demo/Desktop/设计素材库.library")),
-            "设计素材库_56f3ecae688db69a"
+            legacy_fnv64_library_key(Path::new("/Users/rain/Desktop/设计素材库.library")),
+            "设计素材库_aeb7857b70a4452f"
         );
         assert_eq!(
             legacy_fnv64_library_key(Path::new(

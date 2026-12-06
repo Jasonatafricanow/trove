@@ -240,6 +240,12 @@ final class TroveBackgroundScheduler: ObservableObject {
     @Published var autoEnqueueSmartCulling: Bool {
         didSet { UserDefaults.standard.set(autoEnqueueSmartCulling, forKey: Self.keyAutoEnqueueCulling) }
     }
+    @Published var autoEnqueueVideoKeyframes: Bool {
+        didSet { UserDefaults.standard.set(autoEnqueueVideoKeyframes, forKey: Self.keyAutoEnqueueVideoKeyframes) }
+    }
+    @Published var autoEnqueueLocalVLM: Bool {
+        didSet { UserDefaults.standard.set(autoEnqueueLocalVLM, forKey: Self.keyAutoEnqueueLocalVLM) }
+    }
 
     /// Session queue resolver hook wired by Wave M2 (`AppState` / `WorkspaceWindowManager`) so
     /// `enqueuePostIngestWork(appState:itemIds:reason:)` dispatches O(k) work to `appState.backgroundAIQueue`.
@@ -253,6 +259,8 @@ final class TroveBackgroundScheduler: ObservableObject {
     private static let keyAutoEnqueueOCR = "trove.ai.scheduler.autoEnqueueOCR"
     private static let keyAutoEnqueueFace = "trove.ai.scheduler.autoEnqueueFace"
     private static let keyAutoEnqueueCulling = "trove.ai.scheduler.autoEnqueueCulling"
+    private static let keyAutoEnqueueVideoKeyframes = "trove.ai.scheduler.autoEnqueueVideoKeyframes"
+    private static let keyAutoEnqueueLocalVLM = "trove.ai.scheduler.autoEnqueueLocalVLM"
 
     // Legacy `BackgroundAIQueue` keys migrated automatically on first launch.
     private static let legacyBgQueueEnabledKey = "trove.ai.bgQueue.enabled"
@@ -383,6 +391,8 @@ final class TroveBackgroundScheduler: ObservableObject {
             defaultValue: false
         )
         self.autoEnqueueSmartCulling = ud.object(forKey: Self.keyAutoEnqueueCulling) as? Bool ?? false
+        self.autoEnqueueVideoKeyframes = ud.object(forKey: Self.keyAutoEnqueueVideoKeyframes) as? Bool ?? false
+        self.autoEnqueueLocalVLM = ud.object(forKey: Self.keyAutoEnqueueLocalVLM) as? Bool ?? false
 
         syncSharedPolicyState()
         installSystemObservers()
@@ -572,10 +582,43 @@ final class TroveBackgroundScheduler: ObservableObject {
         currentThrottleLevel() == .paused
     }
 
+    /// Returns the architecture-aware base concurrency before dynamic thermal/interaction throttling.
+    /// - On Apple Silicon (`arm64`): preserves caller's `base` unchanged.
+    /// - On Intel (`x86_64`): caps compute-heavy CoreML/Vision concurrency conservatively
+    ///   (`<= 2`, and `<= max(1, cores / 2)`) so Intel MacBooks don't immediately hit `.serious` thermal throttling.
+    nonisolated static func architectureCappedBaseConcurrency(
+        base: Int,
+        kind: BackgroundTaskKind,
+        activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount
+    ) -> Int {
+        let clampedBase = max(1, base)
+        guard kind.isComputeThrottledKind else {
+            return clampedBase
+        }
+        #if arch(x86_64)
+        let cores = max(1, activeProcessorCount)
+        let halfCoreCap = max(1, cores / 2)
+        let intelKindCap: Int
+        switch kind {
+        case .semanticIndex, .faceScan, .ocr, .featurePrint, .smartCulling, .audioTranscribe, .vlmEnrichment, .silentIncremental:
+            // CoreML / Vision / Speech compute on Intel (no ANE): cap to 1 on <= 4-thread Macs, 2 otherwise.
+            intelKindCap = cores <= 4 ? 1 : 2
+        case .l0Bake:
+            // Pure CPU tile rasterization / BC7 encoding scales safely up to half logical cores (max 4).
+            intelKindCap = min(4, halfCoreCap)
+        default:
+            intelKindCap = halfCoreCap
+        }
+        return min(clampedBase, halfCoreCap, intelKindCap)
+        #else
+        return clampedBase
+        #endif
+    }
+
     /// Returns the dynamic concurrency cap given the current thermal, power, and interaction states.
     /// Returns `0` when workers should pause cooperatively due to `.serious`/`.critical` thermal pressure.
     nonisolated func recommendedConcurrency(base: Int, kind: BackgroundTaskKind) -> Int {
-        let clampedBase = max(1, base)
+        let clampedBase = Self.architectureCappedBaseConcurrency(base: base, kind: kind)
         if !kind.isComputeThrottledKind {
             return clampedBase
         }

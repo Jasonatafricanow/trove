@@ -155,7 +155,7 @@ struct TroveGlassTextField: View {
                 .onSubmit {
                     onSubmit?()
                 }
-                .onChange(of: isFocused) { _, focused in
+                .troveOnChange(of: isFocused) { _, focused in
                     onFocusChanged?(focused)
                 }
 
@@ -815,7 +815,7 @@ struct SearchableFolderPicker<Label: View>: View {
                         cachedIndexedFolders = Self.buildIndexedFolders(folders)
                     }
                 }
-                .onChange(of: folders) { _, next in
+                .troveOnChange(of: folders) { _, next in
                     cachedIndexedFolders = Self.buildIndexedFolders(next)
                 }
         }

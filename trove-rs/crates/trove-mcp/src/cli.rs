@@ -1,6 +1,7 @@
 //! Stdio JSON-RPC 2.0 driver and CLI argument parser for `trove-mcp` / `TroveNative --mcp`.
 
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use trove_core::is_valid_library_dir;
@@ -9,54 +10,188 @@ use trove_store::{probe_library, LibraryKind};
 
 use crate::http_transport;
 use crate::semantic_client::{parse_loopback_gui_url, read_discovery};
-use crate::{handle_msg, Session};
+use crate::{handle_msg, Session, Toolset};
 
-/// Drive the stdio JSON-RPC 2.0 loop over arbitrary `BufRead` / `Write` streams.
-pub fn run_mcp_stdio_io<R: BufRead, W: Write>(sess: &mut Session, reader: R, mut writer: W) {
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { break };
+fn is_roots_gated_tool_call(msg: &Value) -> bool {
+    msg.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+        && matches!(
+            msg.get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str()),
+            Some("export_to_root" | "import_from_root")
+        )
+}
+
+fn try_consume_roots_response(
+    sess: &mut Session,
+    msg: &Value,
+    pending_roots_id: &mut Option<String>,
+) -> bool {
+    let Some(obj) = msg.as_object() else {
+        return false;
+    };
+    if obj.contains_key("method") {
+        return false;
+    }
+    let id_matches = pending_roots_id.as_deref().is_some_and(|want| {
+        obj.get("id").and_then(|v| v.as_str()) == Some(want)
+    });
+    if !id_matches {
+        return false;
+    }
+    *pending_roots_id = None;
+    if let Some(res) = obj.get("result") {
+        sess.apply_roots_list_response(res);
+    } else {
+        // Error response to `roots/list` -> fail closed (empty dynamic client roots).
+        sess.set_client_roots(Vec::new());
+    }
+    true
+}
+
+fn emit_roots_list_request<W: Write>(
+    writer: &mut W,
+    roots_seq: &mut u64,
+    pending_roots_id: &mut Option<String>,
+) {
+    *roots_seq += 1;
+    let req_id = format!("trove-roots-{}", *roots_seq);
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "roots/list",
+        "params": {},
+    });
+    if let Ok(s) = serde_json::to_string(&req) {
+        let _ = writer.write_all(s.as_bytes());
+        let _ = writer.write_all(b"\n");
+        let _ = writer.flush();
+        *pending_roots_id = Some(req_id);
+    }
+}
+
+/// Drive the stdio JSON-RPC 2.0 loop over arbitrary `BufRead` / `Write` streams, including
+/// bidirectional MCP `roots/list` requests and dynamic `notifications/roots/list_changed` refresh.
+pub fn run_mcp_stdio_io<R: BufRead, W: Write>(sess: &mut Session, mut reader: R, mut writer: W) {
+    let mut queued: VecDeque<String> = VecDeque::new();
+    let mut pending_roots_id: Option<String> = None;
+    let mut roots_seq: u64 = 0;
+
+    loop {
+        let line = if let Some(q) = queued.pop_front() {
+            q
+        } else {
+            let mut buf = String::new();
+            match reader.read_line(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => buf,
+            }
+        };
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let payload = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_msg(sess, &msg),
-            Err(e) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {"code": -32700, "message": format!("JSON 解析失败：{e}")}
-            })),
+
+        let parsed = match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {"code": -32700, "message": format!("JSON 解析失败：{e}")}
+                });
+                let s = serde_json::to_string(&err).unwrap_or_else(|_| "{}".into());
+                let _ = writer.write_all(s.as_bytes());
+                let _ = writer.write_all(b"\n");
+                let _ = writer.flush();
+                continue;
+            }
         };
+
+        if try_consume_roots_response(sess, &parsed, &mut pending_roots_id) {
+            continue;
+        }
+
+        // If a roots-gated tool is invoked while client roots are dirty, synchronously await the
+        // client's `roots/list` response before executing (buffering any interleaved messages).
+        if is_roots_gated_tool_call(&parsed) && sess.client_supports_roots && sess.roots_dirty {
+            if pending_roots_id.is_none() {
+                emit_roots_list_request(&mut writer, &mut roots_seq, &mut pending_roots_id);
+            }
+            while pending_roots_id.is_some() {
+                let mut wait_line = String::new();
+                match reader.read_line(&mut wait_line) {
+                    Ok(0) | Err(_) => {
+                        pending_roots_id = None;
+                        break;
+                    }
+                    Ok(_) => {
+                        let wt = wait_line.trim();
+                        if wt.is_empty() {
+                            continue;
+                        }
+                        if let Ok(wv) = serde_json::from_str::<Value>(wt) {
+                            if try_consume_roots_response(sess, &wv, &mut pending_roots_id) {
+                                break;
+                            }
+                        }
+                        queued.push_back(wait_line);
+                    }
+                }
+            }
+        }
+
+        let method = parsed
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let payload = handle_msg(sess, &parsed);
         if let Some(resp) = payload {
             let s = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
             let _ = writer.write_all(s.as_bytes());
             let _ = writer.write_all(b"\n");
             let _ = writer.flush();
         }
+
+        // Proactively request `roots/list` once client finishes handshake or notifies roots changed.
+        if matches!(
+            method.as_str(),
+            "notifications/initialized" | "notifications/roots/list_changed"
+        ) && sess.client_supports_roots
+            && sess.roots_dirty
+            && pending_roots_id.is_none()
+        {
+            emit_roots_list_request(&mut writer, &mut roots_seq, &mut pending_roots_id);
+        }
     }
 }
 
 fn mcp_usage() -> &'static str {
     concat!(
-        "trove-mcp — Trove Native MCP 2.0 Server (stdio / Streamable HTTP)\n",
+        "trove-mcp — Trove Native MCP 2.5 Server (stdio / Streamable HTTP)\n",
         "\n",
         "Usage:\n",
         "  trove-mcp [--lib <PATH>] [OPTIONS]\n",
         "  TroveNative --mcp [--lib <PATH>] [OPTIONS]\n",
         "\n",
         "Options:\n",
-        "  --lib <PATH>         Path to .trovelib, In-Place folder, or Eagle .library\n",
-        "                       (optional when TroveNative is running; auto-discovers active library)\n",
-        "  --inplace            Open a plain directory as an In-Place library\n",
-        "  --allow-write        Enable write actions (default: read-only)\n",
-        "  --state-dir <DIR>    Override STATE_DIR (for In-Place libraries & discovery)\n",
-        "  --cache-dir <DIR>    Override index cache directory\n",
-        "  --gui-url <URL>      Loopback TroveNative GUI URL for semantic search bridge\n",
-        "  --gui-token <TOK>    Auth token for the loopback GUI bridge\n",
-        "  --http <ADDR>        Serve Streamable HTTP instead of stdio (e.g. 127.0.0.1:8775)\n",
-        "  --token <SECRET>     Require X-Trove-Token / Bearer secret for --http\n",
-        "  -V, --version        Show version and exit\n",
-        "  -h, --help           Show this help message and exit"
+        "  --lib <PATH>             Path to .trovelib, In-Place folder, or Eagle .library\n",
+        "                           (optional when TroveNative is running; auto-discovers active library)\n",
+        "  --inplace                Open a plain directory as an In-Place library\n",
+        "  --allow-write            Enable write actions (default: read-only)\n",
+        "  --toolset <TIER>         Tool surface tier: core | curate | full (default: full)\n",
+        "  --allow-root <DIR>       Whitelist a host directory for export_to_root / import_from_root\n",
+        "                           (repeatable; complements MCP client roots/list)\n",
+        "  --state-dir <DIR>        Override STATE_DIR (for In-Place libraries & discovery)\n",
+        "  --cache-dir <DIR>        Override index cache directory\n",
+        "  --gui-url <URL>          Loopback TroveNative GUI URL for semantic/collect bridge\n",
+        "  --gui-token <TOK>        Auth token for the loopback GUI bridge\n",
+        "  --http <ADDR>            Serve Streamable HTTP instead of stdio (e.g. 127.0.0.1:8775)\n",
+        "  --token <SECRET>         Require X-Trove-Token / Bearer secret for --http\n",
+        "  -V, --version            Show version and exit\n",
+        "  -h, --help               Show this help message and exit"
     )
 }
 
@@ -88,7 +223,7 @@ fn take_flag_value<'a>(
 }
 
 /// Parse CLI arguments (`argv[0..]` — supports `trove-mcp ...`, `trove mcp ...`, and
-/// `TroveNative --mcp ...`) and run the unified MCP 2.0 server (stdio default, or optional
+/// `TroveNative --mcp ...`) and run the unified MCP 2.5 server (stdio default, or optional
 /// Streamable HTTP via `--http 127.0.0.1:<port>`). Returns exit code (`0` on clean EOF / `--version` / `--help`).
 pub fn run_mcp_stdio_from_args(args: &[String]) -> i32 {
     let mut lib_pos: Option<String> = None;
@@ -102,6 +237,8 @@ pub fn run_mcp_stdio_from_args(args: &[String]) -> i32 {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let mut toolset = Toolset::Full;
+    let mut allow_roots: Vec<PathBuf> = Vec::new();
     let mut inplace = false;
     let mut allow_write = false;
 
@@ -148,6 +285,43 @@ pub fn run_mcp_stdio_from_args(args: &[String]) -> i32 {
                 let t = v.trim();
                 http_token = (!t.is_empty()).then(|| t.to_string());
             });
+            match take_flag_value(args, &mut i, "--toolset") {
+                Ok(Some(v)) => match Toolset::parse(v) {
+                    Ok(ts) => {
+                        toolset = ts;
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("[mcp] {e}\n\n{}", mcp_usage());
+                        return 2;
+                    }
+                },
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[mcp] {e}\n\n{}", mcp_usage());
+                    return 2;
+                }
+            }
+            match take_flag_value(args, &mut i, "--allow-root") {
+                Ok(Some(v)) => {
+                    let raw = PathBuf::from(v.trim());
+                    let abs = if raw.is_absolute() {
+                        raw
+                    } else {
+                        std::env::current_dir()
+                            .map(|c| c.join(&raw))
+                            .unwrap_or(raw)
+                    };
+                    let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+                    allow_roots.push(canon);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[mcp] {e}\n\n{}", mcp_usage());
+                    return 2;
+                }
+            }
 
             if !arg.starts_with('-') && lib_pos.is_none() {
                 lib_pos = Some(arg.to_string());
@@ -205,12 +379,16 @@ pub fn run_mcp_stdio_from_args(args: &[String]) -> i32 {
         allow_write,
         gui_url,
         gui_token,
-    );
+    )
+    .with_toolset(toolset)
+    .with_allow_roots(allow_roots);
     eprintln!(
-        "[mcp] Trove 资源库 {}（{}·{}）",
+        "[mcp] Trove 资源库 {}（{}·{}·toolset={}·roots={}）",
         resolved.display(),
         sess.library_mode_label(),
-        if allow_write { "写操作已启用" } else { "只读" }
+        if allow_write { "写操作已启用" } else { "只读" },
+        sess.toolset.as_str(),
+        sess.allow_roots.len(),
     );
 
     if let Some(bind_addr) = http_bind {

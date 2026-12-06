@@ -262,7 +262,7 @@ struct BookSpreadStageView: View {
             }
             loadDocument()
         }
-        .onChange(of: primaryURL) { _, _ in loadDocument() }
+        .troveOnChange(of: primaryURL) { _, _ in loadDocument() }
         .onReceive(NotificationCenter.default.publisher(for: .troveJumpToBookPage)) { note in
             guard let targetId = note.userInfo?["itemId"] as? String,
                   targetId == context.itemId,
@@ -292,19 +292,19 @@ struct BookSpreadStageView: View {
                 (note.object as? LightboxEscapeConsumeBox)?.consumed = true
             }
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "fF")) { press in
+        .troveOnKeyPress(characters: CharacterSet(charactersIn: "fF")) { press in
             if press.modifiers.contains(.command) && (isPagedVisualBook || resolvedKind == .csv) {
                 isSearchFocused = true
                 return .handled
             }
             return .ignored
         }
-        .onKeyPress(.leftArrow) {
+        .troveOnKeyPress(.leftArrow) {
             guard onConsumeArrowKeys && isPagedVisualBook && totalPages > 0 else { return .ignored }
             stepPage(forward: isRTL)
             return .handled
         }
-        .onKeyPress(.rightArrow) {
+        .troveOnKeyPress(.rightArrow) {
             guard onConsumeArrowKeys && isPagedVisualBook && totalPages > 0 else { return .ignored }
             stepPage(forward: !isRTL)
             return .handled
@@ -380,7 +380,7 @@ struct BookSpreadStageView: View {
                         .focused($isSearchFocused)
                         .frame(width: 124)
                         .onSubmit { runKeywordSearch() }
-                        .onKeyPress(.escape) {
+                        .troveOnKeyPress(.escape) {
                             if !searchQuery.isEmpty || isSearching || searchHitCount > 0 {
                                 clearSearch()
                                 return .handled
@@ -650,14 +650,13 @@ struct BookSpreadStageView: View {
                     height: max(geo.size.height, geo.size.height * zoomScale)
                 )
             }
-            .gesture(
-                MagnifyGesture()
-                    .onChanged { val in
-                        zoomScale = min(3.0, max(0.75, zoomGestureBase * val.magnification))
-                    }
-                    .onEnded { _ in
-                        zoomGestureBase = zoomScale
-                    }
+            .troveMagnifyGesture(
+                onChanged: { magnification in
+                    zoomScale = min(3.0, max(0.75, zoomGestureBase * magnification))
+                },
+                onEnded: { _ in
+                    zoomGestureBase = zoomScale
+                }
             )
         }
     }

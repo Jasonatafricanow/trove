@@ -509,6 +509,7 @@ struct WindowChromeConfigurator: NSViewRepresentable {
     }
 }
 
+#if TROVE_SDK_26
 @available(macOS 26.0, *)
 private final class NonHitTestingGlassEffectView: NSGlassEffectView {
     var isCapsule: Bool = true
@@ -560,9 +561,11 @@ private struct TroveNativeGlassBackdrop: NSViewRepresentable {
             view.cornerRadius = cornerRadius
         }
         view.tintColor = tint.map { NSColor($0) }
+        #if TROVE_SDK_27
         if #available(macOS 27.0, *) {
             view.effectIsInteractive = interactive
         }
+        #endif
         let c = context.coordinator
         c.lastIsCapsule = isCapsule
         c.lastCornerRadius = cornerRadius
@@ -593,12 +596,15 @@ private struct TroveNativeGlassBackdrop: NSViewRepresentable {
         }
         if c.lastInteractive != interactive {
             c.lastInteractive = interactive
+            #if TROVE_SDK_27
             if #available(macOS 27.0, *) {
                 nsView.effectIsInteractive = interactive
             }
+            #endif
         }
     }
 }
+#endif
 
 // MARK: - Specular Rim & Panel Chrome Helpers
 
@@ -724,6 +730,7 @@ extension View {
     /// Floating Liquid Glass filter capsule backed by `NSGlassEffectView` (preserves `LiveUITest` glass detection).
     @ViewBuilder
     func troveFilterBarGlassCapsule(interactive: Bool = false, tint: Color? = nil) -> some View {
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
             self.background(
                 TroveNativeGlassBackdrop(
@@ -734,43 +741,57 @@ extension View {
                 )
             )
         } else {
-            self
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(TroveGlassTokens.specularBorder, lineWidth: 0.75)
-                )
+            self.troveLegacyGlassCapsuleFallback()
         }
+        #else
+        self.troveLegacyGlassCapsuleFallback()
+        #endif
     }
 
     @ViewBuilder
     func troveGlassCapsule(interactive: Bool = false, tint: Color? = nil) -> some View {
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
             let base = interactive ? Glass.regular.interactive(true) : Glass.regular
             let styled = tint.map { base.tint($0) } ?? base
             self.glassEffect(styled, in: .capsule)
         } else {
-            self
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(TroveGlassTokens.specularBorder, lineWidth: 0.75)
-                )
+            self.troveLegacyGlassCapsuleFallback()
         }
+        #else
+        self.troveLegacyGlassCapsuleFallback()
+        #endif
+    }
+
+    private func troveLegacyGlassCapsuleFallback() -> some View {
+        self
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(TroveGlassTokens.specularBorder, lineWidth: 0.75)
+            )
     }
 
     @ViewBuilder
     func troveGlassRoundedRect(cornerRadius: CGFloat = 14, interactive: Bool = false, tint: Color? = nil) -> some View {
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
             let base = interactive ? Glass.regular.interactive(true) : Glass.regular
             let styled = tint.map { base.tint($0) } ?? base
             self.glassEffect(styled, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         } else {
-            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            self
-                .background(.ultraThinMaterial, in: shape)
-                .overlay(shape.strokeBorder(TroveGlassTokens.specularBorder, lineWidth: 0.75))
+            self.troveLegacyGlassRoundedRectFallback(cornerRadius: cornerRadius)
         }
+        #else
+        self.troveLegacyGlassRoundedRectFallback(cornerRadius: cornerRadius)
+        #endif
+    }
+
+    private func troveLegacyGlassRoundedRectFallback(cornerRadius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.strokeBorder(TroveGlassTokens.specularBorder, lineWidth: 0.75))
     }
 
     /// Unified floating Liquid Glass panel chrome for Left Sidebar (`.leading`), Right Inspector (`.trailing`), and Popovers (`.floating`).
@@ -851,7 +872,7 @@ extension View {
 
     /// Suppresses macOS's harsh exterior blue click focus ring while preserving keyboard focusability & VoiceOver.
     func troveNoFocusRing() -> some View {
-        self.focusEffectDisabled(true)
+        self.troveFocusEffectDisabled(true)
     }
 
     /// Renders a calm, restrained 0.75pt hairline focus border only when focused (zero resting border by default).
@@ -873,29 +894,41 @@ extension View {
 
     @ViewBuilder
     func troveGlassID<ID: Hashable & Sendable>(_ id: ID?, in namespace: Namespace.ID) -> some View {
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
             self.glassEffectID(id, in: namespace)
         } else {
             self
         }
+        #else
+        self
+        #endif
     }
 
     @ViewBuilder
     func troveSoftTopScrollEdge() -> some View {
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
             self.scrollEdgeEffectStyle(.soft, for: .top)
         } else {
             self
         }
+        #else
+        self
+        #endif
     }
 
     @ViewBuilder
     func troveSoftVerticalScrollEdges() -> some View {
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
             self.scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
         } else {
             self
         }
+        #else
+        self
+        #endif
     }
 
     /// Automatically honors macOS `accessibilityReduceMotion` and optional `displayOptions.enableAnimations`.
@@ -951,27 +984,37 @@ private struct TroveStageGlassShapeModifier<S: InsettableShape>: ViewModifier {
                         )
                         .allowsHitTesting(false)
                 )
-        } else if #available(macOS 26.0, *) {
-            let base = interactive ? Glass.regular.interactive(true) : Glass.regular
-            let effectiveTint: Color? = tint ?? (isDark ? Color.black.opacity(0.24) : nil)
-            let styled = effectiveTint.map { base.tint($0) } ?? base
-            content
-                .glassEffect(styled, in: shape)
         } else {
-            let fallbackTint = tint ?? (isDark ? Color.black.opacity(0.24) : Color.white.opacity(0.36))
-            content
-                .background(isDark ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(.regularMaterial), in: shape)
-                .background(fallbackTint, in: shape)
-                .overlay(
-                    shape
-                        .strokeBorder(
-                            isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.10),
-                            lineWidth: contrast == .increased ? 1.25 : 0.6
-                        )
-                        .allowsHitTesting(false)
-                )
-                .shadow(color: isDark ? .clear : Color.black.opacity(0.07), radius: shadowRadius, y: shadowY)
+            #if TROVE_SDK_26
+            if #available(macOS 26.0, *) {
+                let base = interactive ? Glass.regular.interactive(true) : Glass.regular
+                let effectiveTint: Color? = tint ?? (isDark ? Color.black.opacity(0.24) : nil)
+                let styled = effectiveTint.map { base.tint($0) } ?? base
+                content
+                    .glassEffect(styled, in: shape)
+            } else {
+                legacyStageGlass(content: content, isDark: isDark)
+            }
+            #else
+            legacyStageGlass(content: content, isDark: isDark)
+            #endif
         }
+    }
+
+    private func legacyStageGlass(content: Content, isDark: Bool) -> some View {
+        let fallbackTint = tint ?? (isDark ? Color.black.opacity(0.24) : Color.white.opacity(0.36))
+        return content
+            .background(isDark ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(.regularMaterial), in: shape)
+            .background(fallbackTint, in: shape)
+            .overlay(
+                shape
+                    .strokeBorder(
+                        isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.10),
+                        lineWidth: contrast == .increased ? 1.25 : 0.6
+                    )
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: isDark ? .clear : Color.black.opacity(0.07), radius: shadowRadius, y: shadowY)
     }
 }
 
@@ -985,6 +1028,7 @@ struct TroveGlassContainer<Content: View>: View {
     }
 
     var body: some View {
+        #if TROVE_SDK_26
         if #available(macOS 26.0, *) {
             GlassEffectContainer(spacing: spacing) {
                 content()
@@ -992,6 +1036,9 @@ struct TroveGlassContainer<Content: View>: View {
         } else {
             content()
         }
+        #else
+        content()
+        #endif
     }
 }
 

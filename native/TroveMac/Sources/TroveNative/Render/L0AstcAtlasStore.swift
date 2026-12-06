@@ -82,18 +82,25 @@ final class L0AstcAtlasStore {
     }
 
     let device: MTLDevice
-    let pageSize: Int = 2048
-    let cellPx: Int = 128
-    let contentMaxPx: Int = 116
-    let borderPx: Int = 6
-    let mipCount: Int = 4
-    let lodMaxClamp: Float = 3.0
-    let astcBlockSize: Int = L0AstcAtlasStore.defaultAstcBlockSize
+    let isBC7Backend: Bool
+    let pixelFormat: MTLPixelFormat
+    let pageSize: Int
+    let cellPx: Int
+    let contentMaxPx: Int
+    let borderPx: Int
+    let mipCount: Int
+    let lodMaxClamp: Float
+    let astcBlockSize: Int
+    var blockSize: Int { astcBlockSize }
     let tilesPerSide: Int
     let tilesPerSlice: Int
     let tileAstcBytes: Int
+    var tileBytes: Int { tileAstcBytes }
     let maxGpuSlices: Int
     var maxGpuSlots: Int { maxGpuSlices * tilesPerSlice }
+    private let activeBinMagic: UInt32
+    private let activeIdxMagic: UInt32
+    let cacheFileSuffix: String
 
     let lock = NSLock()
     private(set) var arrayTexture: MTLTexture?
@@ -157,12 +164,14 @@ final class L0AstcAtlasStore {
     private(set) var gpuPageInCount: Int = 0
     private(set) var gpuEvictionCount: Int = 0
 
-    /// Format v4: Display P3 unified ASTC 8×8 Windowed Paged LRU atlas with Metal top-left row orientation
-    /// (invalidates legacy v1/v2 sRGB and v3 bottom-up ASTC disk caches cleanly).
+    /// Format v4: Display P3 unified ASTC 8×8 (Apple GPU) or BC7 Mode 6 (Intel/AMD GPU) Windowed Paged LRU atlas
+    /// with Metal top-left row orientation (`5,440 B/tile` parity across both backends).
     static let cacheFormatVersion: Int = 4
     static let binMagic: UInt32 = 0x544C3034 // "TL04" (v4 Display P3 ASTC 8x8 top-left)
+    static let bc7BinMagic: UInt32 = 0x544C4234 // "TLB4" (v4 Display P3 BC7 4x4 top-left)
     private static let binHeaderBytes = 16
-    static let idxMagic: UInt32 = 0x54493034 // "TI04" (v4 Display P3 index)
+    static let idxMagic: UInt32 = 0x54493034 // "TI04" (v4 Display P3 ASTC index)
+    static let bc7IdxMagic: UInt32 = 0x54494234 // "TIB4" (v4 Display P3 BC7 index)
     private static let coalescedWriteTargetBytes = 64 * 1024
 
     static func libraryHash(path: String) -> String {
@@ -184,16 +193,67 @@ final class L0AstcAtlasStore {
         return 192
     }
 
+    /// Computes VRAM-aware GPU slice cap bounded by both host RAM and `device.recommendedMaxWorkingSetSize`
+    /// (preserves exact `64/96/192` Apple Silicon tiers while protecting 1.5 GB Intel iGPUs & 2–4 GB AMD dGPUs).
+    static func recommendedMaxGpuSlices(for device: MTLDevice, tileBytes: Int, tilesPerSlice: Int) -> Int {
+        let baseSlices = recommendedMaxGpuSlices()
+        let sliceBytes = max(1, tileBytes * max(1, tilesPerSlice))
+        let budgetBytes = TroveMetalCapabilities.vramBudgetBytes(
+            for: device,
+            physicalFraction: 0.04,
+            vramFraction: 0.10,
+            minBytes: 32 * 1024 * 1024,
+            maxBytes: 268 * 1024 * 1024
+        )
+        let vramSlices = max(16, budgetBytes / sliceBytes)
+        return min(baseSlices, vramSlices)
+    }
+
     init(device: MTLDevice, expectedItemCount: Int, maxGpuSlices: Int? = nil) {
         self.device = device
-        self.tilesPerSide = pageSize / cellPx
-        self.tilesPerSlice = tilesPerSide * tilesPerSide
-        self.tileAstcBytes = AtlasTileRasterizer.expectedTotalAstcBytes(
-            cellPx: cellPx,
-            mipCount: mipCount,
-            blockSize: astcBlockSize
+        let useASTC = TroveMetalCapabilities.supportsASTC(for: device)
+        let useBC7 = !useASTC && TroveMetalCapabilities.supportsBC7(for: device)
+        self.isBC7Backend = useBC7
+
+        if useBC7 {
+            self.pixelFormat = .bc7_rgbaUnorm_srgb
+            self.pageSize = 1024
+            self.cellPx = 64
+            self.contentMaxPx = 56
+            self.borderPx = 4
+            self.mipCount = 4
+            self.lodMaxClamp = 3.0
+            self.astcBlockSize = 4
+            self.activeBinMagic = Self.bc7BinMagic
+            self.activeIdxMagic = Self.bc7IdxMagic
+            self.cacheFileSuffix = "64v\(Self.cacheFormatVersion)_bc7_p3"
+            self.tilesPerSide = 1024 / 64
+            self.tilesPerSlice = self.tilesPerSide * self.tilesPerSide
+            self.tileAstcBytes = AtlasTileRasterizer.expectedTotalBC7Bytes(cellPx: 64, mipCount: 4)
+        } else {
+            let blk = Self.defaultAstcBlockSize
+            self.pixelFormat = (blk == 8) ? .astc_8x8_srgb : .astc_4x4_srgb
+            self.pageSize = 2048
+            self.cellPx = 128
+            self.contentMaxPx = 116
+            self.borderPx = 6
+            self.mipCount = 4
+            self.lodMaxClamp = 3.0
+            self.astcBlockSize = blk
+            self.activeBinMagic = Self.binMagic
+            self.activeIdxMagic = Self.idxMagic
+            self.cacheFileSuffix = (blk == 8) ? "128v\(Self.cacheFormatVersion)_8x8_p3" : "128v\(Self.cacheFormatVersion)_p3"
+            self.tilesPerSide = 2048 / 128
+            self.tilesPerSlice = self.tilesPerSide * self.tilesPerSide
+            self.tileAstcBytes = AtlasTileRasterizer.expectedTotalAstcBytes(cellPx: 128, mipCount: 4, blockSize: blk)
+        }
+
+        let defaultMaxSlices = Self.recommendedMaxGpuSlices(
+            for: device,
+            tileBytes: self.tileAstcBytes,
+            tilesPerSlice: self.tilesPerSlice
         )
-        self.maxGpuSlices = max(4, min(256, maxGpuSlices ?? Self.recommendedMaxGpuSlices()))
+        self.maxGpuSlices = max(4, min(256, maxGpuSlices ?? defaultMaxSlices))
         self.diskQueue.setSpecific(key: self.diskQueueKey, value: 1)
 
         let q = OperationQueue()
@@ -277,7 +337,7 @@ final class L0AstcAtlasStore {
     private func makeArrayTexture(slices: Int) -> MTLTexture? {
         let desc = MTLTextureDescriptor()
         desc.textureType = .type2DArray
-        desc.pixelFormat = (astcBlockSize == 8) ? .astc_8x8_srgb : .astc_4x4_srgb
+        desc.pixelFormat = pixelFormat
         desc.width = pageSize
         desc.height = pageSize
         desc.arrayLength = max(1, slices)
@@ -285,8 +345,26 @@ final class L0AstcAtlasStore {
         desc.storageMode = .private
         desc.usage = [.shaderRead]
         let tex = device.makeTexture(descriptor: desc)
-        tex?.label = "L0_ASTC\(astcBlockSize)x\(astcBlockSize)_\(cellPx)_\(slices)slices"
+        let tag = isBC7Backend ? "BC7" : "ASTC\(astcBlockSize)x\(astcBlockSize)"
+        tex?.label = "L0_\(tag)_\(cellPx)_\(slices)slices"
         return tex
+    }
+
+    private func encodeCompressedMipChain(bgra: [UInt8]) -> Data? {
+        if isBC7Backend {
+            return AtlasTileRasterizer.encodeBC7MipChain(
+                bgra: bgra,
+                cellPx: cellPx,
+                mipCount: mipCount
+            )
+        }
+        return AtlasTileRasterizer.encodeASTCMipChain(
+            bgra: bgra,
+            cellPx: cellPx,
+            mipCount: mipCount,
+            blockSize: astcBlockSize,
+            colorSpace: AtlasTileRasterizer.displayP3Space
+        )
     }
 
     private func growGpuSlotTableLocked(toSlices newSlices: Int) {
@@ -625,14 +703,14 @@ final class L0AstcAtlasStore {
                 fputs("[L0AstcAtlasStore] createDirectory failed: \(error.localizedDescription)\n", stderr)
             }
             let hash = Self.libraryHash(path: libraryPath)
-            let suffix = (astcBlockSize == 8) ? "128v\(Self.cacheFormatVersion)_8x8_p3" : "\(cellPx)v\(Self.cacheFormatVersion)_p3"
+            let suffix = cacheFileSuffix
             let bURL = dir.appendingPathComponent("l0_\(hash)_\(suffix).bin")
             let iURL = dir.appendingPathComponent("l0_\(hash)_\(suffix).idx")
             self.binURL = bURL
             self.idxURL = iURL
 
             // Remove obsolete disk caches (v1/v2 sRGB and v3 bottom-up ASTC) for this library so they never linger or get misread.
-            for legacySuffix in ["\(cellPx)v1", "\(cellPx)v2", "128v2_8x8", "\(cellPx)v3_p3", "128v3_8x8_p3"] where legacySuffix != suffix {
+            for legacySuffix in ["128v1", "128v2", "128v2_8x8", "128v3_p3", "128v3_8x8_p3"] where legacySuffix != suffix {
                 let legacyBin = dir.appendingPathComponent("l0_\(hash)_\(legacySuffix).bin")
                 let legacyIdx = dir.appendingPathComponent("l0_\(hash)_\(legacySuffix).idx")
                 if FileManager.default.fileExists(atPath: legacyBin.path) {
@@ -677,7 +755,7 @@ final class L0AstcAtlasStore {
                     let savedStride = hdr.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt32.self) }
                     let savedBlock = hdr.withUnsafeBytes { $0.load(fromByteOffset: 12, as: UInt32.self) }
                     if rd == Self.binHeaderBytes,
-                       magic == Self.binMagic,
+                       magic == activeBinMagic,
                        Int(savedCell) == cellPx,
                        Int(savedMip) == mipCount,
                        Int(savedStride) == tileAstcBytes,
@@ -836,7 +914,7 @@ final class L0AstcAtlasStore {
         }
         var hdr = Data(count: Self.binHeaderBytes)
         hdr.withUnsafeMutableBytes { raw in
-            raw.storeBytes(of: Self.binMagic, toByteOffset: 0, as: UInt32.self)
+            raw.storeBytes(of: activeBinMagic, toByteOffset: 0, as: UInt32.self)
             raw.storeBytes(of: UInt16(cellPx), toByteOffset: 4, as: UInt16.self)
             raw.storeBytes(of: UInt16(mipCount), toByteOffset: 6, as: UInt16.self)
             raw.storeBytes(of: UInt32(tileAstcBytes), toByteOffset: 8, as: UInt32.self)
@@ -856,7 +934,7 @@ final class L0AstcAtlasStore {
         var rawCount = 0
         guard data.count >= 4 else { return (out, 0) }
         let magic = data.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
-        guard magic == Self.idxMagic else { return (out, 0) }
+        guard magic == activeIdxMagic else { return (out, 0) }
         var pos = 4
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
@@ -919,7 +997,7 @@ final class L0AstcAtlasStore {
 
         var ist = stat()
         if fstat(idxFd, &ist) == 0 && ist.st_size < 4 {
-            var m = Self.idxMagic
+            var m = activeIdxMagic
             withUnsafeBytes(of: &m) { raw in
                 let w = pwrite(idxFd, raw.baseAddress, 4, 0)
                 if w != 4 {
@@ -1039,7 +1117,7 @@ final class L0AstcAtlasStore {
         guard idxTotalWrittenRecords > threshold else { return }
 
         var compacted = Data(capacity: 4 + liveSnapshot.count * 44)
-        var magic = Self.idxMagic
+        var magic = activeIdxMagic
         withUnsafeBytes(of: &magic) { compacted.append(contentsOf: $0) }
         for (iid, info) in liveSnapshot {
             appendIndexRecordBytes(itemId: iid, info: info, into: &compacted)
@@ -1122,13 +1200,7 @@ final class L0AstcAtlasStore {
             contentMaxPx: contentMaxPx,
             useDisplayP3: true
         ),
-              let astc = AtlasTileRasterizer.encodeASTCMipChain(
-                bgra: raster.bgra,
-                cellPx: cellPx,
-                mipCount: mipCount,
-                blockSize: astcBlockSize,
-                colorSpace: AtlasTileRasterizer.displayP3Space
-              )
+              let astc = encodeCompressedMipChain(bgra: raster.bgra)
         else { return }
 
         var diskEntry: (String, L0SlotInfo, Data)?
@@ -1387,13 +1459,7 @@ final class L0AstcAtlasStore {
             )
         }
         guard let r = raster,
-              let astc = AtlasTileRasterizer.encodeASTCMipChain(
-                bgra: r.bgra,
-                cellPx: cellPx,
-                mipCount: mipCount,
-                blockSize: astcBlockSize,
-                colorSpace: AtlasTileRasterizer.displayP3Space
-              )
+              let astc = encodeCompressedMipChain(bgra: r.bgra)
         else { return nil }
         return (astc, r.contentW, r.contentH, r.boxX, r.boxY, r.hasAlpha)
     }

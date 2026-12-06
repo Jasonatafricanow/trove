@@ -741,6 +741,7 @@ pub fn import_eaglepack_to_trovelib(
     let total_items = ordered_items.len();
     let now = now_ms();
     let mut upserts: Vec<AssetUpsert> = Vec::with_capacity(total_items);
+    let mut v3_enrichments: Vec<trove_store::compound_reconcile::V3ProbeEnrichment> = Vec::new();
     let mut missing_files = 0usize;
     let mut total_bytes = 0u64;
     let mut distinct_tags: HashSet<String> = HashSet::new();
@@ -782,6 +783,11 @@ pub fn import_eaglepack_to_trovelib(
         let (mut dominant_rgb, mut palettes_json) = clean_palettes(obj.get("palettes"));
         let mut exif_row: Option<AssetExifRow> = None;
         let mut ai_row: Option<AssetAiMetaRow> = None;
+        let mut fs_dev: Option<i64> = None;
+        let mut fs_ino: Option<i64> = None;
+        let mut file_mtime_ns: i64 = 0;
+        let mut content_prefix_sha1: Option<Vec<u8>> = None;
+        let mut content_sha256: Option<Vec<u8>> = None;
         let is_missing: bool;
 
         if let Some(ref src_file) = asset_src {
@@ -800,9 +806,45 @@ pub fn import_eaglepack_to_trovelib(
             if let Some(parent) = dst_media.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let copied = fs::copy(src_file, &dst_media)?;
+            // Single-pass 64 KiB streaming copy + prefix SHA-1 + full SHA-256 (0 extra reads).
+            let (copied, pref_sha1, full_sha256) = {
+                use sha1::Digest as _;
+                use std::io::Write as _;
+                let mut reader = File::open(src_file)?;
+                let mut writer = File::create(&dst_media)?;
+                let mut prefix_hasher = sha1::Sha1::new();
+                let mut sha256_hasher = sha2::Sha256::new();
+                let mut prefix_rem = trove_store::CAS_PREFIX_BYTES;
+                let mut buf = [0u8; 65_536];
+                let mut written = 0u64;
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&buf[..n])?;
+                    if prefix_rem > 0 {
+                        let take = n.min(prefix_rem);
+                        prefix_hasher.update(&buf[..take]);
+                        prefix_rem -= take;
+                    }
+                    sha256_hasher.update(&buf[..n]);
+                    written = written.saturating_add(n as u64);
+                }
+                (
+                    written,
+                    prefix_hasher.finalize().to_vec(),
+                    sha256_hasher.finalize().to_vec(),
+                )
+            };
             total_bytes = total_bytes.saturating_add(copied);
             size_bytes = copied as i64;
+            content_prefix_sha1 = Some(pref_sha1);
+            content_sha256 = Some(full_sha256);
+            let (dev, ino, mt_ns) = trove_store::stat_dev_ino_mtime_ns(&dst_media);
+            fs_dev = dev;
+            fs_ino = ino;
+            file_mtime_ns = mt_ns;
             is_missing = false;
 
             if width.unwrap_or(0.0) <= 0.0 || height.unwrap_or(0.0) <= 0.0 || palettes_json.is_none() {
@@ -871,6 +913,35 @@ pub fn import_eaglepack_to_trovelib(
                     raw_params_text: ai.raw_params_text,
                 });
             }
+            if matches!(
+                eff_ext.as_str(),
+                "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2"
+            ) {
+                let orig_fname = src_file.file_name().and_then(|s| s.to_str());
+                let v3 = trove_core::meta_probe::probe_file_v3_with_name(&dst_media, orig_fname);
+                if let Some(mut dm) = v3.domain_meta {
+                    dm.asset_id = id.clone();
+                    v3_enrichments.push(trove_store::compound_reconcile::V3ProbeEnrichment {
+                        asset_id: id.clone(),
+                        domain: v3.domain as u8,
+                        subtype: v3.subtype as u8,
+                        card_grammar: v3.card_grammar as u8,
+                        traits: v3.traits,
+                        frame_count: v3.base.frame_count.max(1),
+                        width: v3.width.map(|w| w as f64),
+                        height: v3.height.map(|h| h as f64),
+                        duration_sec: v3.duration_sec,
+                        raw_preview_offset: v3.base.raw_preview_offset.map(|v| v as i64),
+                        raw_preview_len: v3.base.raw_preview_len.map(|v| v as i64),
+                        color_profile: v3.base.color_profile.clone(),
+                        domain_meta: Some(dm),
+                        audio_waveform: None,
+                        extracted_text: v3.extracted_text.clone(),
+                        text_source_kind: v3.text_source_kind.clone(),
+                        text_segments: v3.text_segments.clone(),
+                    });
+                }
+            }
         } else {
             is_missing = !eff_ext.is_empty();
             if is_missing {
@@ -910,25 +981,47 @@ pub fn import_eaglepack_to_trovelib(
             }
         }
 
+        let source_stem = asset_src
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name.as_str())
+            .to_string();
+        let source_ctx = if mapped_folders.is_empty() {
+            "eaglepack:root".to_string()
+        } else {
+            let mut sorted = mapped_folders.clone();
+            sorted.sort();
+            sorted.dedup();
+            format!("eaglepack:folder:{}", sorted.join(","))
+        };
+        let extra_json = trove_store::merge_source_context_into_extra_json(
+            None,
+            Some(&source_ctx),
+            Some(&source_stem),
+        );
+
         upserts.push(AssetUpsert {
             asset: AssetRow {
                 id,
                 root_id: "managed".into(),
                 rel_path,
-                fs_dev: None,
-                fs_ino: None,
-                content_prefix_sha1: None,
-                content_sha256: None,
+                fs_dev,
+                fs_ino,
+                content_prefix_sha1,
+                content_sha256,
                 name,
+                mime: trove_store::guess_mime_from_ext(&eff_ext),
                 ext: eff_ext,
-                mime: None,
                 width,
                 height,
                 size_bytes,
                 duration_sec,
                 btime_ms,
                 mtime_ms,
-                file_mtime_ns: 0,
+                file_mtime_ns,
                 star,
                 triage: 0,
                 is_deleted,
@@ -941,7 +1034,7 @@ pub fn import_eaglepack_to_trovelib(
                 thumb_rel_path: None,
                 thumb_max_dim: 0,
                 ai_privacy: 0,
-                extra_json: None,
+                extra_json,
             },
             folder_ids: mapped_folders,
             tags,
@@ -956,6 +1049,9 @@ pub fn import_eaglepack_to_trovelib(
     let imported_items = upserts.len();
     if !upserts.is_empty() {
         store.upsert_assets_batch(&upserts, "import eaglepack")?;
+    }
+    if !v3_enrichments.is_empty() {
+        let _ = store.apply_v3_import_enrichments("managed", &v3_enrichments, &[]);
     }
     store.checkpoint(true)?;
     drop(store);
@@ -1321,6 +1417,51 @@ mod tests {
                 "unexpected dry_run error for {case_name}: {dry_err}"
             );
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave2_eaglepack_import_populates_cas_hashes_and_source_context() {
+        let base = temp_dir("w2_cas_ctx");
+        let pack = base.join("cas_pack.eaglepack");
+        let dst_lib = base.join("CasPack.trovelib");
+        let img_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x05\x00\x01\x0d\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
+        let pack_json = serde_json::json!({
+            "images": [{
+                "id": "EP01",
+                "name": "brick_albedo",
+                "ext": "png",
+                "width": 1,
+                "height": 1,
+                "size": img_bytes.len()
+            }]
+        })
+        .to_string();
+        let zip_bytes = build_zip(&[
+            ("pack.json", pack_json.as_bytes(), 0),
+            ("images/EP01.info/brick_albedo.png", img_bytes, 0),
+        ]);
+        fs::write(&pack, &zip_bytes).unwrap();
+
+        let rep = import_eaglepack_to_trovelib(&pack, &dst_lib, MigrationOptions::default()).unwrap();
+        assert_eq!(rep.imported_items, 1);
+
+        let st = Store::open_managed(&dst_lib).unwrap();
+        let hashes = st.load_asset_cas_hashes(0).unwrap();
+        let cas = hashes.get("EP01").expect("eaglepack import must write CAS hashes");
+        assert_eq!(
+            cas.sha256.as_deref(),
+            Some(trove_store::sha256_bytes(img_bytes).as_slice())
+        );
+        assert!(cas.prefix_sha1.as_ref().is_some_and(|p| p.len() == 20));
+        let extra: Option<String> = st
+            .conn()
+            .query_row("SELECT extra_json FROM assets WHERE id = 'EP01'", [], |r| r.get(0))
+            .unwrap();
+        let (ctx, stem) = trove_store::parse_source_context_from_extra(extra.as_deref());
+        assert!(ctx.is_some(), "eaglepack import must persist sourceContext: {extra:?}");
+        assert_eq!(stem.as_deref(), Some("brick_albedo"));
 
         let _ = fs::remove_dir_all(&base);
     }

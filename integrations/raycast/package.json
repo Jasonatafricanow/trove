@@ -1,0 +1,101 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "trove",
+  "title": "Trove",
+  "description": "Instant visual & semantic asset search, one-click URL/prompt collection, and quick capture for Trove Native DAM on Apple Silicon.",
+  "icon": "icon.png",
+  "author": "trove",
+  "categories": [
+    "Media",
+    "Productivity",
+    "Design Tools"
+  ],
+  "license": "MIT",
+  "platforms": [
+    "macOS"
+  ],
+  "commands": [
+    {
+      "name": "search-assets",
+      "title": "Search Assets",
+      "subtitle": "Trove",
+      "description": "Search Trove assets by keyword, DSL v3, or local ANE semantic AI with thumbnails and one-click reveal/copy.",
+      "mode": "view"
+    },
+    {
+      "name": "collect-url",
+      "title": "Collect URL or Text",
+      "subtitle": "Trove",
+      "description": "Collect a clipboard URL, web bookmark, or prompt/text clip into Trove via local loopback or trove://.",
+      "mode": "view"
+    },
+    {
+      "name": "quick-capture",
+      "title": "Quick Capture & Actions",
+      "subtitle": "Trove",
+      "description": "Trigger screenshot capture, clipboard paste, or instant search in Trove via trove:// deep links.",
+      "mode": "view"
+    }
+  ],
+  "preferences": [
+    {
+      "name": "troveCliPath",
+      "title": "Trove CLI Path (Optional)",
+      "description": "Override path to the `trove` binary. Leave empty to auto-discover bundled Trove.app / TroveNative.app CLI or PATH.",
+      "type": "textfield",
+      "required": false,
+      "placeholder": "/Applications/Trove.app/Contents/MacOS/trove"
+    },
+    {
+      "name": "libraryPath",
+      "title": "Library Path (Optional)",
+      "description": "Optional override for `.trovelib`, In-Place folder, or Eagle `.library`. Defaults to active/recent library auto-discovery.",
+      "type": "textfield",
+      "required": false,
+      "placeholder": "/Users/you/Pictures/Design.trovelib"
+    },
+    {
+      "name": "stateDir",
+      "title": "State Directory (Optional)",
+      "description": "Override TROVE_STATE_DIR (defaults to ~/Library/Application Support/Trove).",
+      "type": "textfield",
+      "required": false,
+      "placeholder": "~/Library/Application Support/Trove"
+    },
+    {
+      "name": "defaultViewMode",
+      "title": "Search Layout",
+      "description": "Display search results as a visual thumbnail grid or a compact metadata list.",
+      "type": "dropdown",
+      "required": false,
+      "default": "grid",
+      "data": [
+        {
+          "title": "Visual Thumbnail Grid",
+          "value": "grid"
+        },
+        {
+          "title": "Compact List",
+          "value": "list"
+        }
+      ]
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^1.86.0"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^1.0.8",
+    "@types/node": "^22.0.0",
+    "@types/react": "^18.3.0",
+    "eslint": "^8.57.0",
+    "typescript": "^5.6.0"
+  },
+  "scripts": {
+    "build": "ray build -e dist",
+    "dev": "ray develop",
+    "fix-lint": "ray lint --fix",
+    "lint": "ray lint",
+    "publish": "npx @raycast/api@latest publish"
+  }
+}

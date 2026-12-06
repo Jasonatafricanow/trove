@@ -156,7 +156,7 @@ struct VideoContactPeekSheet: View {
     @ViewBuilder
     private var contentBody: some View {
         if isDataless {
-            ContentUnavailableView {
+            TroveEmptyStateView {
                 Label(
                     TroveL10n.t("video.peek.dataless.title", fallback: "视频仅保存在 iCloud 云端"),
                     systemImage: "icloud.and.arrow.down"
@@ -177,7 +177,7 @@ struct VideoContactPeekSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if isMissing {
-            ContentUnavailableView {
+            TroveEmptyStateView {
                 Label(
                     TroveL10n.t("video.peek.missing.title", fallback: "无法读取视频原文件"),
                     systemImage: "exclamationmark.triangle"
@@ -190,7 +190,7 @@ struct VideoContactPeekSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if !isLoading && frames.isEmpty {
-            ContentUnavailableView {
+            TroveEmptyStateView {
                 Label(
                     TroveL10n.t("video.peek.decode_failed.title", fallback: "无法生成视频接触表"),
                     systemImage: "film"

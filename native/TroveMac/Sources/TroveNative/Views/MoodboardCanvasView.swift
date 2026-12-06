@@ -9,6 +9,9 @@ extension Notification.Name {
     static let troveJumpToBookPage = Notification.Name("com.trove.jumpToBookPage")
     /// Posted by `FloatingMoodboardWindow` right before mutating a board so `MoodboardCanvasView` captures an Undo snapshot.
     static let troveMoodboardWillMutateFromFloating = Notification.Name("com.trove.moodboardWillMutateFromFloating")
+    /// Routed from main Edit -> Undo / Redo menu while Moodboard scope is active so menu clicks never leak to SQLite Undo.
+    static let troveMoodboardUndoRequested = Notification.Name("com.trove.moodboardUndoRequested")
+    static let troveMoodboardRedoRequested = Notification.Name("com.trove.moodboardRedoRequested")
 }
 
 // MARK: - Moodboard Node Connectors Store (Library-External STATE_DIR, Zero Library Pollution)
@@ -910,6 +913,8 @@ struct MoodboardCanvasView: View {
     @ViewState private var cachedPathsLibKey: String = ""
     @ViewState private var cachedBoardKey: BoardCacheKey? = nil
     @ViewState private var colorArrangeTask: Task<Void, Never>? = nil
+    @ViewState private var semanticWorkbenchTask: Task<Void, Never>? = nil
+    @ViewState private var isSemanticWorkbenchBusy: Bool = false
     @ViewState private var isExportingBoard: Bool = false
 
     // Board management prompts
@@ -1203,31 +1208,31 @@ struct MoodboardCanvasView: View {
                     }
                 }
                 .coordinateSpace(name: MoodboardCoordinateSpace.viewport)
-                .simultaneousGesture(
-                    MagnifyGesture()
-                        .onChanged { val in
-                            if pinchStartOffset == nil {
-                                pinchStartOffset = canvasOffset
-                                scaleBase = canvasScale
-                            }
-                            let startScale = max(0.25, scaleBase)
-                            let startOffset = pinchStartOffset ?? canvasOffset
-                            let clamped = min(3.0, max(0.25, startScale * val.magnification))
-                            let ratio = clamped / startScale
-                            let vx = geo.size.width * 0.5
-                            let vy = geo.size.height * 0.5
-                            canvasScale = clamped
-                            canvasOffset = CGSize(
-                                width: vx - (vx - startOffset.width) * ratio,
-                                height: vy - (vy - startOffset.height) * ratio
-                            )
-                        }
-                        .onEnded { _ in
+                .troveMagnifyGesture(
+                    simultaneous: true,
+                    onChanged: { mag in
+                        if pinchStartOffset == nil {
+                            pinchStartOffset = canvasOffset
                             scaleBase = canvasScale
-                            settledCanvasScale = canvasScale
-                            dragStartOffset = canvasOffset
-                            pinchStartOffset = nil
                         }
+                        let startScale = max(0.25, scaleBase)
+                        let startOffset = pinchStartOffset ?? canvasOffset
+                        let clamped = min(3.0, max(0.25, startScale * mag))
+                        let ratio = clamped / startScale
+                        let vx = geo.size.width * 0.5
+                        let vy = geo.size.height * 0.5
+                        canvasScale = clamped
+                        canvasOffset = CGSize(
+                            width: vx - (vx - startOffset.width) * ratio,
+                            height: vy - (vy - startOffset.height) * ratio
+                        )
+                    },
+                    onEnded: { _ in
+                        scaleBase = canvasScale
+                        settledCanvasScale = canvasScale
+                        dragStartOffset = canvasOffset
+                        pinchStartOffset = nil
+                    }
                 )
                 .clipped()
                 .onAppear {
@@ -1235,7 +1240,7 @@ struct MoodboardCanvasView: View {
                         viewportSize = geo.size
                     }
                 }
-                .onChange(of: geo.size) { _, nextSize in
+                .troveOnChange(of: geo.size) { _, nextSize in
                     if nextSize.width > 10 && nextSize.height > 10 {
                         viewportSize = nextSize
                     }
@@ -1285,12 +1290,15 @@ struct MoodboardCanvasView: View {
             installKeyMonitor()
             installScrollWheelMonitor()
         }
-        .onChange(of: boardCacheKey) { _, nextKey in
+        .troveOnChange(of: boardCacheKey) { _, nextKey in
             refreshBoardCache(for: nextKey, board: activeBoard)
         }
-        .onChange(of: appState.libraryPath) { _, _ in
+        .troveOnChange(of: appState.libraryPath) { _, _ in
             colorArrangeTask?.cancel()
             colorArrangeTask = nil
+            semanticWorkbenchTask?.cancel()
+            semanticWorkbenchTask = nil
+            isSemanticWorkbenchBusy = false
             undoStack.removeAll()
             redoStack.removeAll()
             selectedNodeIds.removeAll()
@@ -1303,9 +1311,28 @@ struct MoodboardCanvasView: View {
                 ?? TroveL10n.t("moodboard.undo.floating_edit", fallback: "悬浮参考板编辑")
             pushUndoSnapshot(label: label)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .troveMoodboardUndoRequested)) { note in
+            if let targetWin = note.object as? NSWindow, let ownWin = hostWindowRef.window, targetWin !== ownWin {
+                return
+            }
+            if !undoStack.isEmpty {
+                performLocalUndo()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .troveMoodboardRedoRequested)) { note in
+            if let targetWin = note.object as? NSWindow, let ownWin = hostWindowRef.window, targetWin !== ownWin {
+                return
+            }
+            if !redoStack.isEmpty {
+                performLocalRedo()
+            }
+        }
         .onDisappear {
             colorArrangeTask?.cancel()
             colorArrangeTask = nil
+            semanticWorkbenchTask?.cancel()
+            semanticWorkbenchTask = nil
+            isSemanticWorkbenchBusy = false
             removeKeyMonitor()
             removeScrollWheelMonitor()
         }
@@ -1593,6 +1620,46 @@ struct MoodboardCanvasView: View {
                         .help(appState.isWritable ? TroveL10n.t("moodboard.s2.toolbar.arrange_color_help", fallback: "按色相与明度无重叠自动排布画板图片") : appState.readOnlyReasonMessage)
                         .accessibilityLabel(TroveL10n.t("moodboard.s2.toolbar.arrange_color_a11y", fallback: "按色调自动排布"))
 
+                        Button {
+                            clusterBoardBySemantics(board: board)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isSemanticWorkbenchBusy {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "sparkles.rectangle.stack")
+                                }
+                                Text(TroveL10n.t("moodboard.v095.toolbar.semantic_cluster", fallback: "语义聚簇"))
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle((board.items.count < 2 || !appState.isWritable || isSemanticWorkbenchBusy) ? Color.secondary.opacity(0.5) : Color.purple)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(board.items.count < 2 || !appState.isWritable || isSemanticWorkbenchBusy)
+                        .help(
+                            appState.isWritable
+                                ? TroveL10n.t("moodboard.v095.toolbar.semantic_cluster_help", fallback: "按 SigLIP 2 视觉语义自动聚簇并生成 Frame 画框（支持 ⌘Z 撤销）")
+                                : appState.readOnlyReasonMessage
+                        )
+                        .accessibilityLabel(TroveL10n.t("moodboard.v095.toolbar.semantic_cluster_a11y", fallback: "SigLIP 2 语义自动聚簇成 Frame"))
+
+                        Button {
+                            findSimilarFromBoardCentroid(board: board, selectedOnly: false)
+                        } label: {
+                            Label(TroveL10n.t("moodboard.v095.toolbar.centroid_search", fallback: "质心反查"), systemImage: "sparkle.magnifyingglass")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle((board.items.isEmpty || isSemanticWorkbenchBusy) ? Color.secondary.opacity(0.5) : Color.accentColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(board.items.isEmpty || isSemanticWorkbenchBusy)
+                        .help(TroveL10n.t("moodboard.v095.toolbar.centroid_search_help", fallback: "以当前画板视觉质心反查全库相似素材"))
+                        .accessibilityLabel(TroveL10n.t("moodboard.v095.toolbar.centroid_search_a11y", fallback: "以画板质心反查全库同类"))
+
                         Divider().frame(height: 14)
 
                         Menu {
@@ -1871,6 +1938,24 @@ struct MoodboardCanvasView: View {
                 }
             }
 
+            if sel.contains(where: { !$0.itemId.isEmpty && ($0.kind == .image || $0.kind == .pageExcerpt) }) {
+                Divider().frame(height: 14)
+
+                Button {
+                    findSimilarFromBoardCentroid(board: board, selectedOnly: true)
+                } label: {
+                    Label(TroveL10n.t("moodboard.v095.hud.centroid_similar", fallback: "选区反查同类"), systemImage: "sparkle.magnifyingglass")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .frame(height: 22)
+                }
+                .buttonStyle(.plain)
+                .disabled(isSemanticWorkbenchBusy)
+                .help(TroveL10n.t("moodboard.v095.hud.centroid_similar_help", fallback: "以当前框选素材的视觉质心反查全库同类素材"))
+                .accessibilityLabel(TroveL10n.t("moodboard.v095.hud.centroid_similar_a11y", fallback: "以框选区质心反查全库同类"))
+            }
+
             Divider().frame(height: 14)
 
             Button(role: .destructive) {
@@ -1895,7 +1980,7 @@ struct MoodboardCanvasView: View {
 
     private func emptyBoardView(board: MoodboardDoc, size: CGSize) -> some View {
         let candidateCount = appState.moodboardCandidateSelectionCount
-        return ContentUnavailableView {
+        return TroveEmptyStateView {
             Label(TroveL10n.t("moodboard.s2.empty.title", fallback: "情绪板暂无素材"), systemImage: "rectangle.3.group")
         } description: {
             Text(TroveL10n.t("moodboard.s2.empty.desc", fallback: "拖入 Finder 文件、按 ⌘V 粘贴已复制素材、插入便签与分组框，或在图库选中后点按「添加已选」。"))
@@ -2917,12 +3002,18 @@ struct MoodboardCanvasView: View {
             }
             let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
-            if flags == [.command, .shift] && chars == "z", !redoStack.isEmpty {
-                performLocalRedo()
+            // Unconditionally consume ⌘Z / ⇧⌘Z when Moodboard is active so an empty local stack
+            // never leaks through to the main menu and silently triggers SQLite catalog Undo/Redo.
+            if flags == [.command, .shift] && chars == "z" {
+                if !redoStack.isEmpty {
+                    performLocalRedo()
+                }
                 return nil
             }
-            if flags == .command && chars == "z", !undoStack.isEmpty {
-                performLocalUndo()
+            if flags == .command && chars == "z" {
+                if !undoStack.isEmpty {
+                    performLocalUndo()
+                }
                 return nil
             }
             if flags == .command && chars == "a" {
@@ -3138,6 +3229,398 @@ struct MoodboardCanvasView: View {
                         NSWorkspace.shared.activateFileViewerSelecting([destURL])
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - Moodboard 2.0 SigLIP 2 Visual Engine (Semantic Auto-Cluster into Frames & Centroid Reverse Search)
+
+    private nonisolated static func openExistingSemanticVecIndex(libraryPath: String) -> TroveVecIndexHandle? {
+        guard !libraryPath.isEmpty else { return nil }
+        let dir = SemanticSearchEngine.cacheDirectory(for: URL(fileURLWithPath: libraryPath))
+        let indexJSONURL = dir.appendingPathComponent("index.json")
+        let headerURL = dir.appendingPathComponent("header.bin")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: indexJSONURL.path),
+              fm.fileExists(atPath: headerURL.path),
+              let data = try? Data(contentsOf: indexJSONURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let dimNum = obj["dim"] as? NSNumber
+        else { return nil }
+        let dim = dimNum.intValue
+        guard dim > 0, let vec = TroveVecIndexHandle(indexDir: dir.path, dim: UInt32(dim)) else {
+            return nil
+        }
+        guard (vec.stats()?.aliveCount ?? 0) > 0 else { return nil }
+        return vec
+    }
+
+    private func clusterBoardBySemantics(board: MoodboardDoc) {
+        guard guardWritableForMoodboard() else { return }
+        guard let lib = appState.libHandle, !appState.libraryPath.isEmpty else { return }
+
+        let visibleNodes = MoodboardNodeCacheBuilder.sortedVisibleNodes(for: board, appState: appState)
+        let visualNodes = visibleNodes.filter {
+            ($0.kind == .image || $0.kind == .pageExcerpt) && !$0.itemId.isEmpty && !$0.locked
+        }
+        guard visualNodes.count >= 2 else {
+            appState.showToast(
+                TroveL10n.t("moodboard.v095.cluster.need_two", fallback: "画板中至少需要 2 张未锁定的图片素材才能进行语义聚簇"),
+                severity: .info
+            )
+            return
+        }
+
+        var itemIdxByUid: [UInt64: UInt32] = [:]
+        var uniqueUids: [UInt64] = []
+        var seenUids = Set<UInt64>()
+        for n in visualNodes {
+            let uid = TroveLibraryHandle.itemUid(forId: n.itemId)
+            if let idx = appState.itemIndex(forItemId: n.itemId) {
+                itemIdxByUid[uid] = idx
+            }
+            if seenUids.insert(uid).inserted {
+                uniqueUids.append(uid)
+            }
+        }
+
+        let libPath = appState.libraryPath
+        let boardId = board.id
+        let capturedIdxByUid = itemIdxByUid
+
+        isSemanticWorkbenchBusy = true
+        semanticWorkbenchTask?.cancel()
+        semanticWorkbenchTask = Task.detached(priority: .userInitiated) {
+            guard let vec = Self.openExistingSemanticVecIndex(libraryPath: libPath) else {
+                await MainActor.run {
+                    self.isSemanticWorkbenchBusy = false
+                    self.appState.showToast(
+                        TroveL10n.t("moodboard.v095.semantic.index_missing", fallback: "尚未构建 SigLIP 2 语义索引，请先在「智能中心」更新语义索引"),
+                        severity: .warning,
+                        viewActionTitle: TroveL10n.t("quickjump.cmd.aistudio", fallback: "智能中心")
+                    ) {
+                        self.appState.openAIStudio(tab: .overview)
+                    }
+                }
+                return
+            }
+
+            if Task.isCancelled { return }
+            let clusterRes = vec.clusterUids(uniqueUids, threshold: 0.68, maxClusters: 10)
+            if Task.isCancelled { return }
+
+            // Resolve centroid item names / primary tags off-main for meaningful Frame titles
+            var centroidLabelByUid: [UInt64: String] = [:]
+            for c in clusterRes.clusters {
+                if let idx = capturedIdxByUid[c.centroidUid],
+                   let brief = lib.itemBrief(itemIdx: idx)
+                {
+                    if let firstTag = brief.tags.first, !firstTag.isEmpty {
+                        centroidLabelByUid[c.centroidUid] = "#\(firstTag)"
+                    } else if !brief.name.isEmpty {
+                        centroidLabelByUid[c.centroidUid] = String(brief.name.prefix(16))
+                    }
+                }
+            }
+            let resolvedLabels = centroidLabelByUid
+
+            await MainActor.run {
+                self.isSemanticWorkbenchBusy = false
+                guard !Task.isCancelled, self.appState.libHandle === lib, self.appState.isWritable else { return }
+                guard var updated = self.appState.extendedMeta.doc.moodboards.first(where: { $0.id == boardId }) else {
+                    return
+                }
+                guard !clusterRes.clusters.isEmpty else {
+                    self.appState.showToast(
+                        TroveL10n.t("moodboard.v095.cluster.no_groups", fallback: "当前画板素材语义差异较大或尚未全部完成语义编码，未形成 2 项以上的语义分组"),
+                        severity: .info
+                    )
+                    return
+                }
+
+                self.pushUndoSnapshot(label: TroveL10n.t("moodboard.v095.undo.semantic_cluster", fallback: "SigLIP 2 语义自动聚簇"))
+
+                // Remove prior auto-generated semantic frames before creating fresh ones
+                updated.items.removeAll { $0.kind == .frame && $0.id.hasPrefix("sem_frame_") }
+
+                let framePalette = ["#BAE6FD", "#DDD6FE", "#A7F3D0", "#FDE68A", "#FECDD3", "#FED7AA", "#C7D2FE", "#99F6E4"]
+                let cardW: Double = 208.0
+                let gap: Double = 16.0
+                let padX: Double = 20.0
+                let headerH: Double = 46.0
+                let padBottom: Double = 20.0
+                let maxColsPerFrame = 3
+                let frameGapX: Double = 36.0
+                let frameGapY: Double = 36.0
+                let framesPerRow = 2
+
+                // Index movable visual nodes by itemId -> [indices in updated.items]
+                var indicesByUid: [UInt64: [Int]] = [:]
+                var placedIndices = Set<Int>()
+                for i in updated.items.indices {
+                    let n = updated.items[i]
+                    guard (n.kind == .image || n.kind == .pageExcerpt),
+                          !n.itemId.isEmpty,
+                          !n.locked,
+                          !self.appState.isItemHiddenInLockedVault(itemId: n.itemId)
+                    else { continue }
+                    let uid = TroveLibraryHandle.itemUid(forId: n.itemId)
+                    indicesByUid[uid, default: []].append(i)
+                }
+
+                var newFrameNodes: [MoodboardNode] = []
+                var frameCursorX: Double = 48.0
+                var frameCursorY: Double = 48.0
+                var rowMaxFrameH: Double = 0.0
+                var colInFrameRow = 0
+                var nextNodeZ = 100
+
+                for (cIdx, cluster) in clusterRes.clusters.enumerated() {
+                    var memberItemIndices: [Int] = []
+                    for uid in cluster.uids {
+                        if let list = indicesByUid[uid] {
+                            for idx in list where placedIndices.insert(idx).inserted {
+                                memberItemIndices.append(idx)
+                            }
+                        }
+                    }
+                    guard !memberItemIndices.isEmpty else { continue }
+
+                    let cols = min(maxColsPerFrame, memberItemIndices.count)
+                    var colHeights = Array(repeating: headerH, count: cols)
+                    var localPlacements: [(idx: Int, lx: Double, ly: Double, w: Double, h: Double)] = []
+                    localPlacements.reserveCapacity(memberItemIndices.count)
+
+                    for mIdx in memberItemIndices {
+                        let node = updated.items[mIdx]
+                        let aspect = max(0.55, min(2.0, node.w / max(1.0, node.h)))
+                        let targetH = max(116.0, min(260.0, cardW / aspect))
+                        let col = colHeights.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0
+                        let lx = padX + Double(col) * (cardW + gap)
+                        let ly = colHeights[col]
+                        localPlacements.append((mIdx, lx, ly, cardW, targetH))
+                        colHeights[col] = ly + targetH + gap
+                    }
+
+                    let frameW = padX * 2.0 + Double(cols) * cardW + Double(max(0, cols - 1)) * gap
+                    let frameH = (colHeights.max() ?? (headerH + 160.0)) - gap + padBottom
+
+                    let hint = resolvedLabels[cluster.centroidUid] ?? ""
+                    let pct = Int((min(1.0, max(0.0, Double(cluster.avgScore))) * 100.0).rounded())
+                    let frameTitle: String = {
+                        if !hint.isEmpty {
+                            return TroveL10n.f("moodboard.v095.cluster.frame_title_hint", fallback: "语义聚簇 %d · %@ (%d · %d%%)", cIdx + 1, hint, memberItemIndices.count, pct)
+                        }
+                        return TroveL10n.f("moodboard.v095.cluster.frame_title", fallback: "语义聚簇 %d (%d 项 · %d%%)", cIdx + 1, memberItemIndices.count, pct)
+                    }()
+
+                    let frameNode = MoodboardNode(
+                        id: "sem_frame_\(UUID().uuidString.prefix(8))",
+                        itemId: "",
+                        x: frameCursorX,
+                        y: frameCursorY,
+                        w: frameW,
+                        h: frameH,
+                        zIndex: 1 + cIdx,
+                        note: "",
+                        kind: .frame,
+                        colorHex: framePalette[cIdx % framePalette.count],
+                        title: frameTitle
+                    )
+                    newFrameNodes.append(frameNode)
+
+                    for p in localPlacements {
+                        updated.items[p.idx].x = frameCursorX + p.lx
+                        updated.items[p.idx].y = frameCursorY + p.ly
+                        updated.items[p.idx].w = p.w
+                        updated.items[p.idx].h = p.h
+                        updated.items[p.idx].rotation = 0
+                        updated.items[p.idx].zIndex = nextNodeZ
+                        nextNodeZ += 1
+                    }
+
+                    rowMaxFrameH = max(rowMaxFrameH, frameH)
+                    colInFrameRow += 1
+                    if colInFrameRow >= framesPerRow {
+                        colInFrameRow = 0
+                        frameCursorX = 48.0
+                        frameCursorY += rowMaxFrameH + frameGapY
+                        rowMaxFrameH = 0.0
+                    } else {
+                        frameCursorX += frameW + frameGapX
+                    }
+                }
+
+                // Place unclustered movable image nodes neatly in a trailing row below the frames
+                let trailingY = frameCursorY + (rowMaxFrameH > 0 ? (rowMaxFrameH + frameGapY) : 0)
+                var unclusteredX: Double = 48.0
+                var unclusteredY: Double = trailingY
+                var unclusteredRowMaxH: Double = 0.0
+                var unclusteredCol = 0
+                for i in updated.items.indices {
+                    guard !placedIndices.contains(i) else { continue }
+                    let n = updated.items[i]
+                    guard (n.kind == .image || n.kind == .pageExcerpt),
+                          !n.itemId.isEmpty,
+                          !n.locked,
+                          !self.appState.isItemHiddenInLockedVault(itemId: n.itemId)
+                    else { continue }
+                    let aspect = max(0.55, min(2.0, n.w / max(1.0, n.h)))
+                    let targetH = max(116.0, min(260.0, cardW / aspect))
+                    updated.items[i].x = unclusteredX
+                    updated.items[i].y = unclusteredY
+                    updated.items[i].w = cardW
+                    updated.items[i].h = targetH
+                    updated.items[i].rotation = 0
+                    updated.items[i].zIndex = nextNodeZ
+                    nextNodeZ += 1
+                    unclusteredRowMaxH = max(unclusteredRowMaxH, targetH)
+                    unclusteredCol += 1
+                    if unclusteredCol >= 5 {
+                        unclusteredCol = 0
+                        unclusteredX = 48.0
+                        unclusteredY += unclusteredRowMaxH + gap
+                        unclusteredRowMaxH = 0.0
+                    } else {
+                        unclusteredX += cardW + gap
+                    }
+                }
+
+                updated.items.insert(contentsOf: newFrameNodes, at: 0)
+                _ = self.appState.extendedMeta.upsertMoodboard(updated)
+                self.selectedNodeIds.removeAll()
+                self.canvasOffset = .zero
+                self.dragStartOffset = .zero
+
+                self.appState.showToast(
+                    TroveL10n.f("moodboard.v095.cluster.done_toast", fallback: "已按 SigLIP 2 语义聚簇生成 %d 个 Frame 分组", newFrameNodes.count),
+                    severity: .success
+                )
+            }
+        }
+    }
+
+    private func findSimilarFromBoardCentroid(board: MoodboardDoc, selectedOnly: Bool) {
+        guard let lib = appState.libHandle, !appState.libraryPath.isEmpty else { return }
+
+        let sourceNodes: [MoodboardNode] = selectedOnly
+            ? selectedNodes
+            : MoodboardNodeCacheBuilder.sortedVisibleNodes(for: board, appState: appState)
+        let visualIds: [String] = sourceNodes.compactMap { node in
+            guard (node.kind == .image || node.kind == .pageExcerpt),
+                  !node.itemId.isEmpty,
+                  !appState.isItemHiddenInLockedVault(itemId: node.itemId)
+            else { return nil }
+            return node.itemId
+        }
+        var uniqueIds: [String] = []
+        var seen = Set<String>()
+        for id in visualIds where seen.insert(id).inserted {
+            uniqueIds.append(id)
+        }
+        guard !uniqueIds.isEmpty else {
+            appState.showToast(
+                TroveL10n.t("moodboard.v095.centroid.no_items", fallback: "未找到可用于质心反查的图片素材"),
+                severity: .info
+            )
+            return
+        }
+
+        let terms: [TroveVecRecipeTerm] = uniqueIds.map {
+            TroveVecRecipeTerm(itemUid: TroveLibraryHandle.itemUid(forId: $0), weight: 1.0)
+        }
+        let libPath = appState.libraryPath
+        let boardName = board.name
+        let refCount = uniqueIds.count
+
+        isSemanticWorkbenchBusy = true
+        semanticWorkbenchTask?.cancel()
+        semanticWorkbenchTask = Task.detached(priority: .userInitiated) {
+            guard let vec = Self.openExistingSemanticVecIndex(libraryPath: libPath) else {
+                await MainActor.run {
+                    self.isSemanticWorkbenchBusy = false
+                    self.appState.showToast(
+                        TroveL10n.t("moodboard.v095.semantic.index_missing", fallback: "尚未构建 SigLIP 2 语义索引，请先在「智能中心」更新语义索引"),
+                        severity: .warning,
+                        viewActionTitle: TroveL10n.t("quickjump.cmd.aistudio", fallback: "智能中心")
+                    ) {
+                        self.appState.openAIStudio(tab: .overview)
+                    }
+                }
+                return
+            }
+
+            if Task.isCancelled { return }
+            let searchRes = vec.recipeSearch(
+                terms: terms,
+                textVec: nil,
+                textWeight: 0.0,
+                excludeTermUids: true,
+                topK: 80
+            )
+            if Task.isCancelled { return }
+
+            guard !searchRes.hits.isEmpty else {
+                await MainActor.run {
+                    self.isSemanticWorkbenchBusy = false
+                    self.appState.showToast(
+                        TroveL10n.t("moodboard.v095.centroid.no_hits", fallback: "未检索到与当前画板语义相近的其他素材（请确认这些素材已完成语义索引）"),
+                        severity: .info
+                    )
+                }
+                return
+            }
+
+            // Map hit UIDs -> itemId off-main
+            let allIds = lib.allItemIds()
+            let targetUids = Set(searchRes.hits.map(\.itemUid))
+            var uidToId: [UInt64: String] = [:]
+            uidToId.reserveCapacity(targetUids.count)
+            for iid in allIds {
+                let u = TroveLibraryHandle.itemUid(forId: iid)
+                if targetUids.contains(u) {
+                    uidToId[u] = iid
+                    if uidToId.count == targetUids.count { break }
+                }
+            }
+            let resolvedHits: [(id: String, score: Float)] = searchRes.hits.compactMap { hit in
+                guard let iid = uidToId[hit.itemUid] else { return nil }
+                return (iid, hit.score)
+            }
+
+            await MainActor.run {
+                self.isSemanticWorkbenchBusy = false
+                guard !Task.isCancelled, self.appState.libHandle === lib else { return }
+
+                // Strictly filter locked Private Vault items while preserving SigLIP 2 similarity rank order
+                var scoreMap: [String: Float] = [:]
+                var whitelist: [String] = []
+                var seenIds = Set<String>()
+                for entry in resolvedHits {
+                    if self.appState.isItemHiddenInLockedVault(itemId: entry.id) { continue }
+                    scoreMap[entry.id] = entry.score
+                    if seenIds.insert(entry.id).inserted {
+                        whitelist.append(entry.id)
+                    }
+                }
+
+                guard !whitelist.isEmpty else {
+                    self.appState.showToast(
+                        TroveL10n.t("moodboard.v095.centroid.no_hits", fallback: "未检索到与当前画板语义相近的其他素材"),
+                        severity: .info
+                    )
+                    return
+                }
+
+                self.appState.semanticScoreById = scoreMap
+                self.appState.activeWhitelistIds = whitelist
+                self.appState.activeSimilarityBanner = selectedOnly
+                    ? TroveL10n.f("moodboard.v095.centroid.banner_selection", fallback: "画板选区质心反查（%d 项参考 → %d 项全库同类）", refCount, whitelist.count)
+                    : TroveL10n.f("moodboard.v095.centroid.banner_board", fallback: "情绪板「%@」质心反查（%d 项全库同类）", boardName, whitelist.count)
+                self.appState.activateRelevanceSort()
+                self.appState.setScope(.all, pushHistory: true)
+                self.appState.runQueryAndLayout()
+                self.appState.recordNavigationStateSnapshot(captureScrollAnchor: true)
             }
         }
     }

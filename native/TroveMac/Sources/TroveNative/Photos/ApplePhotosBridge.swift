@@ -1500,7 +1500,7 @@ final class ApplePhotosBridge: NSObject, PHPhotoLibraryChangeObserver, @unchecke
             }
             let targetURL = Self.uniqueDestinationURL(in: destDir, stem: stem, ext: "mov")
             do {
-                try await session.export(to: targetURL, as: .mov)
+                try await session.troveExport(to: targetURL, as: .mov)
                 return .success(targetURL)
             } catch {
                 try? FileManager.default.removeItem(at: targetURL)

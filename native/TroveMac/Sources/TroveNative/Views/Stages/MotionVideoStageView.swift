@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreGraphics
+import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -349,6 +350,17 @@ private final class MotionMetalPreviewNSView: NSView {
     }
     """
 
+    private struct LiveTextureSlot {
+        let cvTexture: CVMetalTexture
+        let mtlTexture: MTLTexture
+    }
+
+    private enum HDROutputTier: Int {
+        case rgba64Half = 0
+        case ycbcr10BiPlanar = 1
+        case bgra32 = 2
+    }
+
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
     private var shaderLibrary: MTLLibrary?
@@ -363,6 +375,16 @@ private final class MotionMetalPreviewNSView: NSView {
     private var currentSourceTex: MTLTexture? = nil
     private var currentSourceSize: SIMD2<Float> = SIMD2<Float>(16, 9)
     private var lastUploadedCGImageId: ObjectIdentifier? = nil
+    /// Retain 3 in-flight `CVMetalTexture` slots so GPU command buffers finish before
+    /// CoreVideo recycles the backing IOSurface (prevents tearing on discrete AMD GPUs).
+    private var liveTextureRing: [LiveTextureSlot] = []
+    private var hdrOutputTier: HDROutputTier = .rgba64Half
+    private var hasReceivedVideoFrame: Bool = false
+    private var hdrEmptyPumpTicks: Int = 0
+    private var hdrFallbackCIContext: CIContext? = nil
+    private var ciFallbackTextures: [MTLTexture] = []
+    private var ciFallbackCursor: Int = 0
+    private var ciFallbackSpec: (width: Int, height: Int, pixelFormat: MTLPixelFormat) = (0, 0, .rgba16Float)
 
     private weak var attachedPlayer: AVPlayer? = nil
     private var attachedItem: AVPlayerItem? = nil
@@ -397,7 +419,7 @@ private final class MotionMetalPreviewNSView: NSView {
     }
 
     override init(frame frameRect: NSRect) {
-        let dev = MTLCreateSystemDefaultDevice()
+        let dev = TroveMetalCapabilities.sharedDevice
         self.device = dev
         if let dev {
             let cached = MotionMetalPipelineCache.shared.bundle(for: dev, mslSource: Self.mslSource)
@@ -523,7 +545,7 @@ private final class MotionMetalPreviewNSView: NSView {
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: desc) else { return }
         rgba.withUnsafeBytes { ptr in
             if let base = ptr.baseAddress {
@@ -533,6 +555,15 @@ private final class MotionMetalPreviewNSView: NSView {
         currentSourceTex = tex
         currentSourceSize = SIMD2<Float>(Float(w), Float(h))
         renderNow()
+    }
+
+    private var prefersSingle64RGBAHalfHDR: Bool {
+        if #available(macOS 14.0, *) {
+            if let device, !TroveMetalCapabilities.simulateNonAppleGPU && device.supportsFamily(.apple1) {
+                return true
+            }
+        }
+        return false
     }
 
     func attachPlayer(_ player: AVPlayer?, forceReattachOutput: Bool = false) {
@@ -546,12 +577,41 @@ private final class MotionMetalPreviewNSView: NSView {
             syncRenderTimerForPlaybackState()
             return
         }
+        let isNewItem = (attachedItem !== nextItem)
         detachPlayerOutput()
+        if isNewItem || !isHDR {
+            hdrOutputTier = .rgba64Half
+        }
         guard let player, let item = nextItem else { return }
 
-        let pixelFmt: OSType = isHDR ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA
+        let pixelFormatAttr: Any
+        if isHDR {
+            switch hdrOutputTier {
+            case .rgba64Half:
+                if prefersSingle64RGBAHalfHDR {
+                    pixelFormatAttr = kCVPixelFormatType_64RGBAHalf
+                } else {
+                    // Intel / AMD / macOS 13: request 64RGBAHalf with ordered VideoToolbox fallbacks
+                    // when direct 64RGBAHalf output is unsupported by the hardware decoder.
+                    pixelFormatAttr = [
+                        NSNumber(value: kCVPixelFormatType_64RGBAHalf),
+                        NSNumber(value: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+                        NSNumber(value: kCVPixelFormatType_32BGRA),
+                    ]
+                }
+            case .ycbcr10BiPlanar:
+                pixelFormatAttr = [
+                    NSNumber(value: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+                    NSNumber(value: kCVPixelFormatType_32BGRA),
+                ]
+            case .bgra32:
+                pixelFormatAttr = kCVPixelFormatType_32BGRA
+            }
+        } else {
+            pixelFormatAttr = kCVPixelFormatType_32BGRA
+        }
         let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: pixelFmt,
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormatAttr,
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attrs)
@@ -630,6 +690,77 @@ private final class MotionMetalPreviewNSView: NSView {
         videoOutput = nil
         attachedItem = nil
         attachedPlayer = nil
+        liveTextureRing.removeAll(keepingCapacity: false)
+        ciFallbackTextures.removeAll(keepingCapacity: false)
+        ciFallbackCursor = 0
+        ciFallbackSpec = (0, 0, .rgba16Float)
+        hasReceivedVideoFrame = false
+        hdrEmptyPumpTicks = 0
+    }
+
+    private func advanceHDROutputFallbackTier() {
+        guard let player = attachedPlayer else { return }
+        switch hdrOutputTier {
+        case .rgba64Half:
+            hdrOutputTier = .ycbcr10BiPlanar
+        case .ycbcr10BiPlanar:
+            hdrOutputTier = .bgra32
+        case .bgra32:
+            return
+        }
+        hdrEmptyPumpTicks = 0
+        attachPlayer(player, forceReattachOutput: true)
+    }
+
+    private func convertFallbackPixelBufferToMetal(_ pb: CVPixelBuffer, width w: Int, height h: Int) -> MTLTexture? {
+        guard let device, let commandQueue else { return nil }
+        let ciCtx: CIContext
+        if let existing = hdrFallbackCIContext {
+            ciCtx = existing
+        } else {
+            let created = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+            hdrFallbackCIContext = created
+            ciCtx = created
+        }
+        let targetFmt: MTLPixelFormat = (isHDR && metalLayer?.pixelFormat == .rgba16Float)
+            ? .rgba16Float
+            : .bgra8Unorm
+        if ciFallbackSpec.width != w || ciFallbackSpec.height != h || ciFallbackSpec.pixelFormat != targetFmt {
+            ciFallbackTextures.removeAll(keepingCapacity: false)
+            ciFallbackCursor = 0
+            ciFallbackSpec = (w, h, targetFmt)
+        }
+        let targetTex: MTLTexture
+        if ciFallbackTextures.count < 3 {
+            let td = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: targetFmt,
+                width: w,
+                height: h,
+                mipmapped: false
+            )
+            td.usage = [.shaderRead, .shaderWrite]
+            td.storageMode = .private
+            guard let created = device.makeTexture(descriptor: td) else { return nil }
+            ciFallbackTextures.append(created)
+            targetTex = created
+        } else {
+            ciFallbackCursor = (ciFallbackCursor + 1) % ciFallbackTextures.count
+            targetTex = ciFallbackTextures[ciFallbackCursor]
+        }
+        guard let cmdBuf = commandQueue.makeCommandBuffer() else { return nil }
+        let ciImage = CIImage(cvPixelBuffer: pb)
+        let dest = CIRenderDestination(mtlTexture: targetTex, commandBuffer: cmdBuf)
+        dest.isFlipped = true
+        if targetFmt == .rgba16Float {
+            dest.colorSpace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+                ?? CGColorSpace(name: CGColorSpace.extendedSRGB)
+        } else {
+            dest.colorSpace = CGColorSpace(name: CGColorSpace.displayP3)
+                ?? CGColorSpace(name: CGColorSpace.sRGB)
+        }
+        guard (try? ciCtx.startTask(toRender: ciImage, to: dest)) != nil else { return nil }
+        cmdBuf.commit()
+        return targetTex
     }
 
     private func pumpVideoFrame() {
@@ -639,14 +770,37 @@ private final class MotionMetalPreviewNSView: NSView {
         if !itemTime.isValid, let cur = attachedPlayer?.currentTime(), cur.isValid {
             itemTime = cur
         }
-        if output.hasNewPixelBuffer(forItemTime: itemTime),
-           let pb = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil)
-        {
-            let w = CVPixelBufferGetWidth(pb)
-            let h = CVPixelBufferGetHeight(pb)
-            let fmt: MTLPixelFormat = (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_64RGBAHalf)
-                ? .rgba16Float
-                : .bgra8Unorm
+        guard output.hasNewPixelBuffer(forItemTime: itemTime),
+              let pb = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil)
+        else {
+            if isHDR,
+               !hasReceivedVideoFrame,
+               let player = attachedPlayer,
+               (abs(player.rate) > 0.001 || player.timeControlStatus == .playing),
+               hdrOutputTier != .bgra32
+            {
+                hdrEmptyPumpTicks += 1
+                if hdrEmptyPumpTicks >= 24 {
+                    advanceHDROutputFallbackTier()
+                }
+            }
+            return
+        }
+
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
+        guard w > 0, h > 0 else { return }
+        let pbFmt = CVPixelBufferGetPixelFormatType(pb)
+
+        if pbFmt == kCVPixelFormatType_64RGBAHalf || pbFmt == kCVPixelFormatType_32BGRA {
+            let fmt: MTLPixelFormat
+            if pbFmt == kCVPixelFormatType_64RGBAHalf {
+                fmt = .rgba16Float
+            } else if isHDR && metalLayer?.pixelFormat == .rgba16Float {
+                fmt = .bgra8Unorm_srgb
+            } else {
+                fmt = .bgra8Unorm
+            }
             var cvTex: CVMetalTexture?
             let status = CVMetalTextureCacheCreateTextureFromImage(
                 kCFAllocatorDefault,
@@ -660,10 +814,33 @@ private final class MotionMetalPreviewNSView: NSView {
                 &cvTex
             )
             if status == kCVReturnSuccess, let cvTex, let mtlTex = CVMetalTextureGetTexture(cvTex) {
+                hasReceivedVideoFrame = true
+                hdrEmptyPumpTicks = 0
+                liveTextureRing.append(LiveTextureSlot(cvTexture: cvTex, mtlTexture: mtlTex))
+                // Retain 3 frames in flight so GPU command buffers finish before IOSurface is recycled.
+                if liveTextureRing.count > 3 {
+                    liveTextureRing.removeFirst(liveTextureRing.count - 3)
+                }
                 currentSourceTex = mtlTex
                 currentSourceSize = SIMD2<Float>(Float(w), Float(h))
                 renderNow()
+                return
             }
+            if pbFmt == kCVPixelFormatType_64RGBAHalf, isHDR {
+                advanceHDROutputFallbackTier()
+                return
+            }
+        }
+
+        // Bi-planar 10-bit YCbCr fallback (`kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange`, etc.)
+        if let converted = convertFallbackPixelBufferToMetal(pb, width: w, height: h) {
+            hasReceivedVideoFrame = true
+            hdrEmptyPumpTicks = 0
+            currentSourceTex = converted
+            currentSourceSize = SIMD2<Float>(Float(w), Float(h))
+            renderNow()
+        } else if isHDR, hdrOutputTier != .bgra32 {
+            advanceHDROutputFallbackTier()
         }
     }
 
@@ -1095,6 +1272,12 @@ struct MotionVideoStageView: View {
     @ViewState private var isSavingFrameQuick: Bool = false
     @ViewState private var showContactPeekSheet: Bool = false
 
+    // Pure-Swift Matroska/WebM EBML + VideoToolbox hardware preview state
+    @ViewState private var mkvPreviewResult: MatroskaWebMDecoder.PreviewResult? = nil
+    @ViewState private var mkvSelectedFrameIdx: Int = 0
+    @ViewState private var mkvIsDecoding: Bool = false
+    @ViewState private var mkvDecodedPath: String = ""
+
     private var isImageSequence: Bool {
         context.compoundKind == .imageSequence
             || context.traits.contains(.imageSequence)
@@ -1168,10 +1351,10 @@ struct MotionVideoStageView: View {
         .onAppear {
             configureInitialTools()
         }
-        .onChange(of: context.itemId) { _, _ in
+        .troveOnChange(of: context.itemId) { _, _ in
             configureInitialTools()
         }
-        .onChange(of: videoController.hasAlphaChannel) { _, hasAlpha in
+        .troveOnChange(of: videoController.hasAlphaChannel) { _, hasAlpha in
             if hasAlpha && !didUserChangeBackdrop {
                 vfxBackdrop = .checkerboard
             }
@@ -1465,7 +1648,7 @@ struct MotionVideoStageView: View {
         .onAppear {
             seqController.configure(members: context.members, fallbackPrimaryURL: primaryURL)
         }
-        .onChange(of: context.itemId) { _, _ in
+        .troveOnChange(of: context.itemId) { _, _ in
             seqController.configure(members: context.members, fallbackPrimaryURL: primaryURL)
         }
     }
@@ -1572,7 +1755,7 @@ struct MotionVideoStageView: View {
             .troveDarkStageGlassPill(interactive: false)
         }
         .onAppear { loadLivePhotoAssets() }
-        .onChange(of: context.itemId) { _, _ in loadLivePhotoAssets() }
+        .troveOnChange(of: context.itemId) { _, _ in loadLivePhotoAssets() }
     }
 
     private func loadLivePhotoAssets() {
@@ -1679,7 +1862,13 @@ struct MotionVideoStageView: View {
                     itemId: context.itemId,
                     primaryURL: primaryURL,
                     controller: videoController,
-                    timecodeMode: $timecodeMode
+                    timecodeMode: $timecodeMode,
+                    libHandle: appState?.libHandle,
+                    itemIdx: context.itemIdx,
+                    assetTitle: context.name,
+                    searchQuery: appState?.searchText ?? "",
+                    highlightReel: appState?.highlightReel,
+                    onToast: onToast
                 )
 
                 proVideoTransportBar
@@ -1688,10 +1877,10 @@ struct MotionVideoStageView: View {
         .onAppear {
             loadCurrentVideoAsset()
         }
-        .onChange(of: primaryURL) { _, _ in
+        .troveOnChange(of: primaryURL) { _, _ in
             loadCurrentVideoAsset()
         }
-        .onChange(of: context.itemId) { _, _ in
+        .troveOnChange(of: context.itemId) { _, _ in
             loadCurrentVideoAsset()
         }
     }
@@ -2381,58 +2570,253 @@ struct MotionVideoStageView: View {
     }
 
     private var videoPlaybackFailureView: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "film.stack")
-                .font(.system(size: 38, weight: .light))
-                .foregroundStyle(.secondary)
+        let isMatroska = MatroskaWebMDecoder.isMatroskaOrWebM(path: primaryURL.path)
+        return Group {
+            if isMatroska, let preview = mkvPreviewResult, !preview.keyframes.isEmpty, mkvDecodedPath == primaryURL.path {
+                mkvVideoToolboxPreviewView(preview: preview)
+            } else {
+                VStack(spacing: 14) {
+                    if isMatroska && mkvIsDecoding {
+                        ProgressView()
+                            .controlSize(.regular)
+                        Text(TroveL10n.t("video.mkv.vt_decoding", fallback: "正在通过 VideoToolbox 硬解 MKV/WebM 关键帧…"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: "film.stack")
+                            .font(.system(size: 38, weight: .light))
+                            .foregroundStyle(.secondary)
 
-            if let ext = videoController.unsupportedContainerExt, !ext.isEmpty {
-                Text(ext)
-                    .font(.caption.monospaced().weight(.bold))
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 3)
-                    .background(Color.orange.opacity(0.16), in: Capsule())
-            }
+                        if let ext = videoController.unsupportedContainerExt, !ext.isEmpty {
+                            Text(ext)
+                                .font(.caption.monospaced().weight(.bold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.16), in: Capsule())
+                        }
 
-            Text(
-                videoController.failureReason
-                    ?? TroveL10n.t("video.error.decode_failed", fallback: "系统 AVFoundation 无法播放该视频编码，可尝试 QuickLook 或默认应用打开。")
-            )
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 420)
+                        Text(
+                            videoController.failureReason
+                                ?? TroveL10n.t("video.error.decode_failed", fallback: "系统 AVFoundation 无法播放该视频编码，可尝试 QuickLook 或默认应用打开。")
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    }
 
-            HStack(spacing: 10) {
-                Button {
-                    onOpenQuickLook()
-                } label: {
-                    Label(TroveL10n.t("video.outbound.quicklook", fallback: "系统 QuickLook 预览"), systemImage: "eye")
+                    HStack(spacing: 10) {
+                        Button {
+                            onOpenQuickLook()
+                        } label: {
+                            Label(TroveL10n.t("video.outbound.quicklook", fallback: "系统 QuickLook 预览"), systemImage: "eye")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button {
+                            onOpenDefaultApp()
+                        } label: {
+                            Label(TroveL10n.t("video.outbound.open_default", fallback: "使用默认应用打开"), systemImage: "arrow.up.forward.app")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([primaryURL])
+                        } label: {
+                            Label(TroveL10n.t("video.outbound.reveal_finder", fallback: "在 Finder 中显示"), systemImage: "folder")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                Button {
-                    onOpenDefaultApp()
-                } label: {
-                    Label(TroveL10n.t("video.outbound.open_default", fallback: "使用默认应用打开"), systemImage: "arrow.up.forward.app")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([primaryURL])
-                } label: {
-                    Label(TroveL10n.t("video.outbound.reveal_finder", fallback: "在 Finder 中显示"), systemImage: "folder")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.35))
             }
         }
-        .padding(24)
+        .task(id: "\(primaryURL.path)|\(videoController.playbackFailed)") {
+            guard videoController.playbackFailed,
+                  MatroskaWebMDecoder.isMatroskaOrWebM(path: primaryURL.path)
+            else { return }
+            if mkvDecodedPath == primaryURL.path && mkvPreviewResult != nil {
+                return
+            }
+            let targetPath = primaryURL.path
+            mkvIsDecoding = true
+            mkvPreviewResult = nil
+            mkvSelectedFrameIdx = 0
+            let decoded = await Task.detached(priority: .userInitiated) {
+                MatroskaWebMDecoder.probeAndDecodePreview(
+                    atPath: targetPath,
+                    maxKeyframes: 6,
+                    maxPixelSize: 2048
+                )
+            }.value
+            guard !Task.isCancelled, targetPath == primaryURL.path else { return }
+            mkvDecodedPath = targetPath
+            mkvPreviewResult = decoded
+            mkvSelectedFrameIdx = 0
+            mkvIsDecoding = false
+        }
+    }
+
+    @ViewBuilder
+    private func mkvVideoToolboxPreviewView(preview: MatroskaWebMDecoder.PreviewResult) -> some View {
+        let clampedIdx = max(0, min(preview.keyframes.count - 1, mkvSelectedFrameIdx))
+        let activeFrame = preview.keyframes[clampedIdx]
+        let containerLabel = primaryURL.pathExtension.isEmpty ? "MKV" : primaryURL.pathExtension.uppercased()
+        let activeNSImage = NSImage(
+            cgImage: activeFrame.image,
+            size: NSSize(width: activeFrame.image.width, height: activeFrame.image.height)
+        )
+
+        VStack(spacing: 10) {
+            ZStack {
+                Color.black.opacity(0.88)
+
+                Image(nsImage: activeNSImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 6) {
+                    Text(TroveL10n.t("video.mkv.vt_badge", fallback: "VideoToolbox 硬解预览"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.88), in: Capsule())
+
+                    Text("\(containerLabel) · \(preview.codecName)")
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.66), in: Capsule())
+
+                    if preview.pixelWidth > 0 && preview.pixelHeight > 0 {
+                        Text("\(preview.pixelWidth)×\(preview.pixelHeight)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.66), in: Capsule())
+                    }
+
+                    if let dur = preview.durationSeconds, dur > 0.05 {
+                        Text(formatMKVTimestamp(dur))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.66), in: Capsule())
+                    }
+
+                    if preview.isHDR {
+                        Text("HDR")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.yellow)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.yellow.opacity(0.20), in: Capsule())
+                    }
+                }
+                .padding(10)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                HStack(spacing: 8) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.writeObjects([activeNSImage])
+                        onToast(TroveL10n.t("video.mkv.frame_copied", fallback: "已复制当前硬解关键帧到剪贴板"), .success)
+                    } label: {
+                        Label(TroveL10n.t("video.mkv.copy_frame", fallback: "复制帧"), systemImage: "doc.on.doc")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        onOpenQuickLook()
+                    } label: {
+                        Label(TroveL10n.t("video.outbound.quicklook", fallback: "系统 QuickLook 预览"), systemImage: "eye")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        onOpenDefaultApp()
+                    } label: {
+                        Label(TroveL10n.t("video.outbound.open_default", fallback: "使用默认应用打开"), systemImage: "arrow.up.forward.app")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(10)
+            }
+
+            if preview.keyframes.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(preview.keyframes.enumerated()), id: \.offset) { idx, kf in
+                            let selected = (idx == clampedIdx)
+                            let thumb = NSImage(
+                                cgImage: kf.image,
+                                size: NSSize(width: kf.image.width, height: kf.image.height)
+                            )
+                            Button {
+                                mkvSelectedFrameIdx = idx
+                            } label: {
+                                VStack(spacing: 3) {
+                                    Image(nsImage: thumb)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                        .frame(width: 88, height: 50)
+                                        .clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .strokeBorder(selected ? Color.accentColor : Color.white.opacity(0.18), lineWidth: selected ? 2 : 0.75)
+                                        )
+                                    Text(formatMKVTimestamp(kf.timestampSeconds))
+                                        .font(.system(size: 9.5, weight: selected ? .semibold : .regular).monospacedDigit())
+                                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+                .frame(height: 68)
+                .padding(.vertical, 4)
+                .troveDarkStageGlassCard(cornerRadius: 8, interactive: false)
+            }
+        }
+        .padding(8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.opacity(0.35))
+        .background(Color.black.opacity(0.32))
+    }
+
+    private func formatMKVTimestamp(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "00:00" }
+        let total = Int(seconds.rounded())
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
     }
 
     // MARK: - Unified Pro Video Transport Bar
@@ -2721,25 +3105,25 @@ private struct HighlightReelStageOverlay: View {
         .onAppear {
             syncToCurrentEntry(allowCrossItemSwitch: true, forceSeek: false)
         }
-        .onChange(of: highlightReel.isActive) { _, active in
+        .troveOnChange(of: highlightReel.isActive) { _, active in
             appliedEntryKey = ""
             lastAdvancedEntryKey = ""
             if active {
                 syncToCurrentEntry(allowCrossItemSwitch: true, forceSeek: true)
             }
         }
-        .onChange(of: highlightReel.currentIndex) { _, _ in
+        .troveOnChange(of: highlightReel.currentIndex) { _, _ in
             appliedEntryKey = ""
             lastAdvancedEntryKey = ""
             syncToCurrentEntry(allowCrossItemSwitch: true, forceSeek: true)
         }
-        .onChange(of: videoController.currentItemId) { _, _ in
+        .troveOnChange(of: videoController.currentItemId) { _, _ in
             syncToCurrentEntry(allowCrossItemSwitch: false, forceSeek: false)
         }
-        .onChange(of: videoController.currentTimeSeconds) { _, nowSec in
+        .troveOnChange(of: videoController.currentTimeSeconds) { _, nowSec in
             checkAutoAdvance(currentTime: nowSec)
         }
-        .onChange(of: videoController.isPlaying) { _, playing in
+        .troveOnChange(of: videoController.isPlaying) { _, playing in
             if !playing {
                 checkEndOfClipFallback()
             }

@@ -451,7 +451,7 @@ struct VirtualPayloadStageView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .onChange(of: context.itemId) { _, _ in
+        .troveOnChange(of: context.itemId) { _, _ in
             isEditingPayload = false
             editDraft = ""
         }

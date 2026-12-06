@@ -768,7 +768,38 @@ pub fn run_action_with_lib_ex(
         }
         "library.health_check" => {
             require_store(def.name)?;
-            crate::store_ops::library_health_check_managed(lib, effective_lib)
+            let verify_sha256 = kw
+                .get("verify_sha256")
+                .or_else(|| kw.get("verifySha256"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sample_limit = kw
+                .get("sample_limit")
+                .or_else(|| kw.get("sampleLimit"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let after_asset_id = kw
+                .get("after_asset_id")
+                .or_else(|| kw.get("afterAssetId"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let max_bytes = kw
+                .get("max_bytes")
+                .or_else(|| kw.get("maxBytes"))
+                .and_then(|v| v.as_u64());
+            let opts = if verify_sha256 {
+                Some(trove_store::BitRotCheckOptions {
+                    verify_sha256: true,
+                    sample_limit,
+                    after_asset_id,
+                    max_bytes,
+                })
+            } else {
+                None
+            };
+            crate::store_ops::library_health_check_managed_ex(lib, effective_lib, opts.as_ref())
         }
         "library.compact" => {
             require_store(def.name)?;

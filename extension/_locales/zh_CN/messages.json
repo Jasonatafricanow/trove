@@ -4,7 +4,7 @@
     "description": "Extension name"
   },
   "extDescription": {
-    "message": "把网页图片、视频、截图、书签、离线网页归档、色板与文本/代码/Prompt 摘录收入本地 Trove 库（14 创作站原图适配 + 离线队列）",
+    "message": "把网页图片、MSE 视频高清截帧与时间戳、滚屏全页与区域截图、Reader 纯净 Markdown、高保真离线归档、色板与摘录收入本地 Trove 库（21 创作站适配 + 离线队列）",
     "description": "Extension description"
   },
   "actionDefaultTitle": {
@@ -328,7 +328,7 @@
     "description": "Bookmark button tooltip"
   },
   "btnArchivePageTitle": {
-    "message": "网页离线归档（剥离脚本，上限 12 MiB）",
+    "message": "网页离线归档（内联背景图/安全字体、剥离脚本，上限 12 MiB）",
     "description": "Web archive button tooltip"
   },
   "btnExtractPaletteTitle": {
@@ -360,7 +360,7 @@
     "description": "Popup footer drag label"
   },
   "footDragBody": {
-    "message": "：按住图片/视频/SVG 拖动即入库（画布应用自动豁免，支持单站停用），已内置 14 创作站原图适配与离线队列。",
+    "message": "：按住图片/视频/SVG 拖动即入库（画布应用自动豁免，支持单站停用），已内置 21 创作站原图适配与离线队列。",
     "description": "Popup footer drag description"
   },
   "queueLabel": {
@@ -914,5 +914,169 @@
   "toastNoDownloadableImages": {
     "message": "没有可下载的图片",
     "description": "Batch modal opened with zero items"
+  },
+  "menuCaptureFullPage": {
+    "message": "滚屏全页长截图",
+    "description": "Context menu: full-page scroll capture"
+  },
+  "menuCaptureVideoFrame": {
+    "message": "截取视频当前帧 + 时间戳书签",
+    "description": "Context menu: capture MSE video frame with timestamp"
+  },
+  "menuReaderMarkdown": {
+    "message": "纯净正文摘录（Reader Markdown）",
+    "description": "Context menu: extract clean Reader Markdown"
+  },
+  "btnCapFullPage": {
+    "message": "滚屏长图",
+    "description": "Popup button: full-page scroll screenshot"
+  },
+  "btnCapFullPageTitle": {
+    "message": "自动滚屏拼接整页长截图（fixed/sticky 防重影）",
+    "description": "Popup button tooltip: full-page scroll screenshot"
+  },
+  "btnCapVideoFrame": {
+    "message": "视频截帧",
+    "description": "Popup button: capture current HD video frame + timestamp"
+  },
+  "btnCapVideoFrameTitle": {
+    "message": "抽取当前视频高清画面并附带时间戳深链书签",
+    "description": "Popup button tooltip: video frame capture"
+  },
+  "btnReaderMarkdown": {
+    "message": "纯净摘录",
+    "description": "Popup button: extract clean Reader Markdown"
+  },
+  "btnReaderMarkdownTitle": {
+    "message": "提取纯净正文 Markdown，直入 FTS5/AI 检索",
+    "description": "Popup button tooltip: Reader Markdown"
+  },
+  "tagFullPage": {
+    "message": "长截图",
+    "description": "Auto tag for full-page scroll screenshots"
+  },
+  "tagVideoFrame": {
+    "message": "视频截帧",
+    "description": "Auto tag for video frame captures"
+  },
+  "tagTimestamp": {
+    "message": "时间戳",
+    "description": "Auto tag for timestamped video bookmarks"
+  },
+  "tagReader": {
+    "message": "纯净摘录",
+    "description": "Auto tag for Reader Clean Markdown clips"
+  },
+  "fullPageTitlePrefix": {
+    "message": "全页截图_",
+    "description": "Full-page screenshot filename prefix"
+  },
+  "errCaptureModuleMissing": {
+    "message": "截图模块未加载",
+    "description": "Capture module missing error"
+  },
+  "errFullPageCanvas": {
+    "message": "无法分配长截图画布内存",
+    "description": "Full-page canvas allocation error"
+  },
+  "errFullPageEncode": {
+    "message": "全页长截图编码失败",
+    "description": "Full-page canvas encoding error"
+  },
+  "errFullPageTooLarge": {
+    "message": "全页长截图超过 16 MiB 直传上限",
+    "description": "Full-page upload size limit error"
+  },
+  "errFullPageCannotRun": {
+    "message": "当前页面无法执行全页长截图（请刷新页面后重试）",
+    "description": "Full-page capture unreachable error"
+  },
+  "toastFullPageBusy": {
+    "message": "滚屏全页长截图正在进行中（按 Esc 可取消）",
+    "description": "Toast when full-page capture already running"
+  },
+  "toastFullPageCancelled": {
+    "message": "已取消全页长截图",
+    "description": "Toast when user cancels full-page capture"
+  },
+  "toastUploadingFullPage": {
+    "message": "正在拼接并上传全页长截图（共 $1 段）…",
+    "description": "Toast while uploading stitched full-page screenshot"
+  },
+  "toastFullPageSaved": {
+    "message": "已保存全页长截图（$1 段，$2×$3）",
+    "description": "Toast after full-page screenshot saved"
+  },
+  "toastFullPageSavedCapped": {
+    "message": "已保存全页长截图（$1 段，已按安全高度上限截断）",
+    "description": "Toast after height-capped full-page screenshot saved"
+  },
+  "toastFullPageFailed": {
+    "message": "全页长截图失败：$1",
+    "description": "Toast when full-page screenshot fails"
+  },
+  "errVideoModuleMissing": {
+    "message": "视频截帧模块未加载",
+    "description": "Video frame module missing error"
+  },
+  "errVideoInternal": {
+    "message": "浏览器内置页面不支持视频截帧",
+    "description": "Video capture blocked on internal page"
+  },
+  "errVideoCannotRun": {
+    "message": "当前页面无法截取视频帧（请刷新页面后重试）",
+    "description": "Video capture script unreachable error"
+  },
+  "errNoVideoFound": {
+    "message": "当前页面未检测到可截取的视频元素",
+    "description": "No video element found on page"
+  },
+  "errVideoNotVisible": {
+    "message": "视频跨域受限且未出现在当前可视区域内",
+    "description": "Cross-origin video offscreen fallback error"
+  },
+  "errVideoFrameEncode": {
+    "message": "视频截帧编码失败",
+    "description": "Video frame encoding error"
+  },
+  "toastVideoFrameSaved": {
+    "message": "已截取视频帧 @ $1 并附带时间戳书签",
+    "description": "Toast after video frame captured and saved"
+  },
+  "toastVideoFrameFailed": {
+    "message": "视频截帧失败：$1",
+    "description": "Toast when video frame capture fails"
+  },
+  "errReaderModuleMissing": {
+    "message": "Reader Markdown 模块未加载",
+    "description": "Reader module missing error"
+  },
+  "errReaderHttpOnly": {
+    "message": "仅支持对 http/https 网页执行纯净 Markdown 摘录",
+    "description": "Reader non-HTTP page error"
+  },
+  "errReaderCannotRun": {
+    "message": "当前页面无法执行纯净 Markdown 摘录（请刷新页面后重试）",
+    "description": "Reader script unreachable error"
+  },
+  "errReaderNoResponse": {
+    "message": "纯净 Markdown 摘录无响应",
+    "description": "Reader no response error"
+  },
+  "errReaderEmpty": {
+    "message": "未能从当前页面提取到有效正文内容",
+    "description": "Reader found no readable content"
+  },
+  "errReaderSendFailed": {
+    "message": "纯净 Markdown 摘录发送失败",
+    "description": "Fallback Reader submit error"
+  },
+  "toastReaderSaved": {
+    "message": "已保存纯净 Markdown 摘录（约 $1 字）",
+    "description": "Toast after Reader Markdown saved"
+  },
+  "toastReaderFailed": {
+    "message": "纯净 Markdown 摘录失败：$1",
+    "description": "Toast when Reader Markdown fails"
   }
 }

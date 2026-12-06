@@ -151,7 +151,14 @@ fn ensure_writable_for_lib(lib: &Path, loaded_lib: Option<&Library>, force: bool
             }
         }
     } else {
-        let conflicts = trove_store::scan_sync_conflict_files(lib);
+        let lib_canon = fs::canonicalize(lib).unwrap_or_else(|_| lib.to_path_buf());
+        let (scan_dirs, _) = resolve_conflict_scan_targets(&lib_canon, None);
+        let mut conflicts = Vec::new();
+        for d in &scan_dirs {
+            conflicts.extend(trove_store::scan_sync_conflict_files(d));
+        }
+        conflicts.sort();
+        conflicts.dedup();
         if !conflicts.is_empty() {
             return Err(WriteError::Refused(format!(
                 "拒绝写入：检测到云同步冲突副本（{}），当前库处于只读保护态，请先手工核对并清理冲突副本",
@@ -356,6 +363,15 @@ fn build_managed_asset_upsert_inner(
     overrides: Option<&Map<String, Value>>,
 ) -> (AssetUpsert, Option<ProbedV2MediaExt>) {
     let (fs_dev, fs_ino, file_mtime_ns) = stat_dev_ino_mtime_ns(dst_abs);
+    let (content_prefix_sha1, content_sha256) = if !dst_abs.is_dir() {
+        trove_store::compute_cas_hashes_streaming(dst_abs)
+            .ok()
+            .flatten()
+            .map(|(p, s)| (Some(p), Some(s)))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
     let mut dominant_rgb = dominant_rgb_from_palettes(&palettes);
     let mut palettes_json = if palettes.is_empty() {
         None
@@ -563,8 +579,8 @@ fn build_managed_asset_upsert_inner(
             rel_path: rel_path.to_string(),
             fs_dev,
             fs_ino,
-            content_prefix_sha1: None,
-            content_sha256: None,
+            content_prefix_sha1,
+            content_sha256,
             name: final_name,
             ext: ext.to_string(),
             mime: guess_mime_from_ext(ext),
@@ -1303,6 +1319,12 @@ pub fn folder_delete_managed(
         let (name, stripped, rep) = store
             .delete_folder_tree(fid, recursive, "删除文件夹")
             .map_err(map_store_err)?;
+        let tombs: Vec<(&str, &str)> = rep
+            .touched_folder_ids
+            .iter()
+            .map(|id| ("folder", id.as_str()))
+            .collect();
+        let _ = store.record_sync_tombstones(&tombs, now_ms());
         Ok(store_op_result(
             rep.touched_asset_ids.len(),
             rep.touched_asset_ids,
@@ -1570,6 +1592,7 @@ pub fn smartfolder_delete_managed(
                 "删除智能文件夹",
             )
             .map_err(map_store_err)?;
+        let _ = store.record_sync_tombstones(&[("smart_folder", sfid)], now_ms());
         Ok(store_op_result(
             0,
             vec![],
@@ -1747,6 +1770,8 @@ pub fn tag_delete_managed(
                 &format!("删除标签 #{nm}"),
             )
             .map_err(map_store_err)?;
+        let low = nm.to_lowercase();
+        let _ = store.record_sync_tombstones(&[("tag", low.as_str())], now_ms());
         let cnt = rep.touched_asset_ids.len();
         Ok(store_op_result(
             cnt,
@@ -2096,6 +2121,7 @@ pub fn savedfilter_delete_managed(
                 "删除已存筛选",
             )
             .map_err(map_store_err)?;
+        let _ = store.record_sync_tombstones(&[("saved_filter", fid)], now_ms());
         Ok(store_op_result(
             1,
             vec![fid.to_string()],
@@ -2724,6 +2750,8 @@ pub fn trash_empty_managed_with_jdir(
         let (removed, rep) = store
             .quarantine_delete_assets(&target_ids, &qdir, &format!("清空回收站 ({})", target_ids.len()))
             .map_err(map_store_err)?;
+        let tombs: Vec<(&str, &str)> = removed.iter().map(|id| ("asset", id.as_str())).collect();
+        let _ = store.record_sync_tombstones(&tombs, now_ms());
 
         let manifest_path = qdir.join("manifest.json");
         atomic_write_json(
@@ -2864,6 +2892,12 @@ pub fn trash_remove_catalog_managed(
         let rep = store
             .remove_assets_from_catalog(&clean, &format!("移除索引记录 ({})", clean.len()))
             .map_err(map_store_err)?;
+        let tombs: Vec<(&str, &str)> = rep
+            .touched_asset_ids
+            .iter()
+            .map(|id| ("asset", id.as_str()))
+            .collect();
+        let _ = store.record_sync_tombstones(&tombs, now_ms());
         Ok(json!({
             "removed": rep.touched_asset_ids.len(),
             "ids": rep.touched_asset_ids,
@@ -2952,12 +2986,22 @@ pub fn missing_relink_managed(
                         fs::create_dir_all(parent).map_err(|e| WriteError::Io(e.to_string()))?;
                     }
                     copy_entry_fast(&cand_canon, &dst_abs)?;
+                    let relink_cas = trove_store::compute_cas_hashes_streaming(&dst_abs)
+                        .ok()
+                        .flatten();
                     match store.relink_missing_asset(
                         id,
                         &chosen_rel,
                         &format!("重定位缺失文件 {id}"),
                     ) {
                         Ok(rep) => {
+                            if let Some((ref pref, ref sha)) = relink_cas {
+                                let _ = store.update_asset_cas_hashes(
+                                    id,
+                                    Some(pref.as_slice()),
+                                    Some(sha.as_slice()),
+                                );
+                            }
                             return Ok(json!({
                                 "id": id,
                                 "path": dst_abs.to_string_lossy().into_owned(),
@@ -2982,6 +3026,19 @@ pub fn missing_relink_managed(
         let rep = store
             .relink_missing_asset(id, p, &format!("重定位缺失文件 {id}"))
             .map_err(map_store_err)?;
+        if let Ok(rows) = store.load_assets_by_ids(&[id.to_string()]) {
+            if let Some(row) = rows.first() {
+                if let Ok(abs) = store.resolve_asset_abs_path(&row.root_id, &row.rel_path) {
+                    if let Ok(Some((pref, sha))) = trove_store::compute_cas_hashes_streaming(&abs) {
+                        let _ = store.update_asset_cas_hashes(
+                            id,
+                            Some(pref.as_slice()),
+                            Some(sha.as_slice()),
+                        );
+                    }
+                }
+            }
+        }
         Ok(json!({
             "id": id,
             "path": p,
@@ -3143,9 +3200,17 @@ pub fn library_health_check_managed(
     lib: &Path,
     loaded_lib: Option<&Library>,
 ) -> WResult<Value> {
+    library_health_check_managed_ex(lib, loaded_lib, None)
+}
+
+pub fn library_health_check_managed_ex(
+    lib: &Path,
+    loaded_lib: Option<&Library>,
+    bit_rot: Option<&trove_store::BitRotCheckOptions>,
+) -> WResult<Value> {
     let lib_canon = fs::canonicalize(lib).unwrap_or_else(|_| lib.to_path_buf());
     with_managed_store(&lib_canon, loaded_lib, |store| {
-        let rep = store.health_check().map_err(map_store_err)?;
+        let rep = store.health_check_ex(bit_rot).map_err(map_store_err)?;
         serde_json::to_value(rep).map_err(|e| WriteError::Io(e.to_string()))
     })
 }
@@ -3185,30 +3250,46 @@ fn resolve_conflict_scan_targets(
             let guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
             let root_dir = guard.root_dir().to_path_buf();
             primary_db = guard.db_path().to_path_buf();
-            dirs.push(root_dir.clone());
-            if let Some(db_parent) = primary_db.parent() {
-                if db_parent != root_dir.as_path() {
+            if guard.mode() == trove_store::StoreMode::InPlace {
+                // In-Place iron law: ONLY scan/resolve inside `STATE_DIR/inplace/<id>/`,
+                // NEVER touch the user's mounted original directory (`root_dir`).
+                if let Some(db_parent) = primary_db.parent() {
                     dirs.push(db_parent.to_path_buf());
+                }
+            } else {
+                dirs.push(root_dir.clone());
+                if let Some(db_parent) = primary_db.parent() {
+                    if db_parent != root_dir.as_path() {
+                        dirs.push(db_parent.to_path_buf());
+                    }
+                }
+            }
+            return (dirs, primary_db);
+        }
+        if l.mode == LibraryMode::InPlace {
+            if let Some(ref cat) = l.catalog_path {
+                primary_db = cat.clone();
+                if let Some(cp) = cat.parent() {
+                    dirs.push(cp.to_path_buf());
                 }
             }
             return (dirs, primary_db);
         }
     }
-    dirs.push(lib_canon.to_path_buf());
-    if !primary_db.is_file() {
-        let sdir = loaded_lib
-            .and_then(|l| l.state_dir.clone())
-            .unwrap_or_else(|| state_dir_default(None));
-        let reg = trove_store::load_inplace_registry(&sdir);
-        if let Some(entry) = trove_store::find_inplace_registry_entry(&reg, lib_canon) {
-            let cat = trove_store::inplace_catalog_path(&sdir, &entry.library_id);
-            if let Some(cp) = cat.parent() {
-                if cp != lib_canon {
-                    dirs.push(cp.to_path_buf());
-                }
-            }
-            primary_db = cat;
+    if primary_db.is_file() || lib_canon.join("metadata.json").is_file() {
+        dirs.push(lib_canon.to_path_buf());
+        return (dirs, primary_db);
+    }
+    let sdir = loaded_lib
+        .and_then(|l| l.state_dir.clone())
+        .unwrap_or_else(|| state_dir_default(None));
+    let reg = trove_store::load_inplace_registry(&sdir);
+    if let Some(entry) = trove_store::find_inplace_registry_entry(&reg, lib_canon) {
+        let cat = trove_store::inplace_catalog_path(&sdir, &entry.library_id);
+        if let Some(cp) = cat.parent() {
+            dirs.push(cp.to_path_buf());
         }
+        primary_db = cat;
     }
     (dirs, primary_db)
 }
@@ -3311,20 +3392,56 @@ fn collect_existing_asset_ids(
     Ok(rows.filter_map(Result::ok).collect())
 }
 
-fn probe_video_v3_and_collect_enrichment(
+fn should_probe_v3_on_import(ext: &str) -> bool {
+    let e = trove_types::norm_ext(ext);
+    trove_core::nfo_probe::is_nfo_eligible_video_ext(&e)
+        || matches!(
+            e.as_str(),
+            "ttf"
+                | "otf"
+                | "ttc"
+                | "otc"
+                | "woff"
+                | "woff2"
+                | "gltf"
+                | "glb"
+                | "obj"
+                | "mtl"
+                | "mtlx"
+                | "usd"
+                | "usda"
+                | "usdc"
+                | "usdz"
+                | "fbx"
+                | "json"
+                | "plist"
+                | "mp3"
+                | "wav"
+                | "flac"
+                | "aiff"
+                | "aif"
+                | "m4a"
+                | "ogg"
+                | "opus"
+        )
+}
+
+fn probe_v3_and_collect_enrichment(
     iid: &str,
     src: &Path,
     dst: &Path,
     ext: &str,
     v3_enrichments: &mut Vec<trove_store::compound_reconcile::V3ProbeEnrichment>,
 ) -> Option<trove_core::meta_probe::MediaMetaProbeV3> {
-    if !trove_core::nfo_probe::is_nfo_eligible_video_ext(ext) {
+    if !should_probe_v3_on_import(ext) {
         return None;
     }
     let orig_fname = src.file_name().and_then(|s| s.to_str());
     let mut v3 = trove_core::meta_probe::probe_file_v3_with_name(dst, orig_fname);
-    trove_core::meta_probe::attach_nfo_from_source_path(src, &mut v3);
-    if v3.domain_meta.is_some() {
+    if trove_core::nfo_probe::is_nfo_eligible_video_ext(ext) {
+        trove_core::meta_probe::attach_nfo_from_source_path(src, &mut v3);
+    }
+    if v3.domain_meta.is_some() || v3.extracted_text.is_some() || !v3.text_segments.is_empty() {
         let mut dm = v3.domain_meta.clone();
         if let Some(ref mut row) = dm {
             row.asset_id = iid.to_string();
@@ -3509,7 +3626,7 @@ pub fn import_files_managed(
             let size = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
             let ov = overrides.and_then(|m| m.get(raw_src)).and_then(|v| v.as_object());
             let v3_opt =
-                probe_video_v3_and_collect_enrichment(&iid, &src, &dst, &ext, &mut v3_enrichments);
+                probe_v3_and_collect_enrichment(&iid, &src, &dst, &ext, &mut v3_enrichments);
             let (mut up, v2_ext) = build_managed_asset_upsert_from_v3(
                 &iid,
                 &dst,
@@ -3525,6 +3642,16 @@ pub fn import_files_managed(
                 v3_opt.as_ref(),
             );
             up.asset.root_id = primary_root_id.clone();
+            if !is_inplace {
+                let src_ctx = src
+                    .parent()
+                    .map(trove_store::managed_source_context_for_dir);
+                up.asset.extra_json = trove_store::merge_source_context_into_extra_json(
+                    up.asset.extra_json.as_deref(),
+                    src_ctx.as_deref(),
+                    Some(&name),
+                );
+            }
             upserts.push(up);
             if let Some(ext_row) = v2_ext {
                 v2_exts.push(ext_row);
@@ -3769,14 +3896,14 @@ pub fn import_tree_managed(
                     continue;
                 }
                 let size = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
-                let v3_opt = probe_video_v3_and_collect_enrichment(
+                let v3_opt = probe_v3_and_collect_enrichment(
                     &iid,
                     &src,
                     &dst,
                     &ext,
                     &mut v3_enrichments,
                 );
-                let (up, v2_ext) = build_managed_asset_upsert_from_v3(
+                let (mut up, v2_ext) = build_managed_asset_upsert_from_v3(
                     &iid,
                     &dst,
                     &rel_path,
@@ -3789,6 +3916,14 @@ pub fn import_tree_managed(
                     t,
                     None,
                     v3_opt.as_ref(),
+                );
+                let src_ctx = src
+                    .parent()
+                    .map(trove_store::managed_source_context_for_dir);
+                up.asset.extra_json = trove_store::merge_source_context_into_extra_json(
+                    up.asset.extra_json.as_deref(),
+                    src_ctx.as_deref(),
+                    Some(&name),
                 );
                 upserts.push(up);
                 if let Some(ext_row) = v2_ext {
@@ -4138,7 +4273,7 @@ mod icloud_conflict_store_ops_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn inplace_conflict_inspect_and_resolve_scan_both_root_and_catalog_dirs() {
+    fn inplace_conflict_inspect_and_resolve_never_scan_or_mutate_user_root() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let base = std::env::temp_dir().join(format!(
             "trove_inplace_conflict_ops_{}_{nanos}",
@@ -4155,8 +4290,21 @@ mod icloud_conflict_store_ops_tests {
         let db_parent = st.db_path().parent().unwrap().to_path_buf();
         drop(st);
 
-        // Place a conflict file inside `root` (NOT in `db_parent`) AND a conflict DB inside `db_parent`!
-        fs::write(root.join("a.sync-conflict-20261201.jpg"), b"dup").unwrap();
+        // 1. User files with conflict-like names inside `root` MUST NOT lock In-Place read-only!
+        let user_sync_file = root.join("a.sync-conflict-20261201.jpg");
+        let user_conflicted_copy = root.join("design (Mac's conflicted copy).psd");
+        fs::write(&user_sync_file, b"user-bytes-1").unwrap();
+        fs::write(&user_conflicted_copy, b"user-bytes-2").unwrap();
+
+        let lib_clean = Library::open_inplace(&root, &state, &opts).unwrap();
+        assert!(!lib_clean.has_sync_conflict, "In-Place must ignore conflict-like files in user root");
+        assert!(lib_clean.is_writable_state());
+        let inspected_clean = conflict_inspect_managed_ex(&root, Some(&lib_clean), &[]).unwrap();
+        assert_eq!(inspected_clean["hasConflict"], json!(false));
+        drop(lib_clean);
+
+        // 2. An actual conflict DB inside `STATE_DIR/inplace/<id>/` IS detected and resolved
+        //    without EVER touching or moving user files inside `root`!
         fs::copy(db_parent.join("catalog.sqlite"), db_parent.join("catalog 2.sqlite")).unwrap();
 
         let lib = Library::open_inplace(&root, &state, &opts).unwrap();
@@ -4170,15 +4318,16 @@ mod icloud_conflict_store_ops_tests {
             .iter()
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
-        assert!(files.iter().any(|f| f.contains("a.sync-conflict-20261201.jpg")));
-        assert!(files.iter().any(|f| f == "catalog 2.sqlite"));
+        assert_eq!(files, vec!["catalog 2.sqlite"]);
 
-        // Resolving via live Library handle suspends Store, resolves BOTH dirs, and resumes cleanly!
+        // Resolving via live Library handle suspends Store, resolves ONLY catalog dir, and resumes cleanly!
         let resolved =
             conflict_resolve_managed_ex(&root, Some(&lib), "keep_primary", None, &[]).unwrap();
         assert!(resolved["remainingConflicts"].as_array().unwrap().is_empty());
-        assert!(!root.join("a.sync-conflict-20261201.jpg").exists());
         assert!(!db_parent.join("catalog 2.sqlite").exists());
+        // Iron Law: user files in In-Place `root` MUST remain 100% untouched on disk!
+        assert_eq!(fs::read(&user_sync_file).unwrap(), b"user-bytes-1");
+        assert_eq!(fs::read(&user_conflicted_copy).unwrap(), b"user-bytes-2");
         // Live store resumed cleanly & is writable again!
         if let Some(ref mtx) = lib.store {
             let guard = mtx.lock().unwrap();

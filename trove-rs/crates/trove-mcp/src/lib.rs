@@ -1,26 +1,28 @@
-//! Unified Native Rust MCP 2.0 server (JSON-RPC 2.0, protocols `2025-03-26` / `2025-06-18` /
+//! Unified Native Rust MCP 2.5 server (JSON-RPC 2.0, protocols `2025-03-26` / `2025-06-18` /
 //! `2024-11-05`) exposed as a library for in-process `TroveNative.app --mcp` execution as well as
 //! the standalone `trove-mcp` / `trove mcp` CLI binary.
 //!
 //! Features:
-//! - Default stdio transport + optional `--http 127.0.0.1:<port>` Streamable HTTP transport
-//! - Multimodal `type: "image"` (`<= 512 px` Base64) thumbnails for vision Agents
-//! - MCP Resources (3 static + 5 templates: `summary`, `moodboards`, `prompts`,
-//!   `item/{id}/{thumb,workflow_json,payload,members,transcript}`) & 3 Curation Prompts
-//! - Unified 3-tier `semantic_search` (direct read-only `VecIndex`/`SwiftSemanticMatrix` + RRF,
-//!   live loopback `TroveNative.app` ANE SigLIP 2 bridge, graceful FTS5/OCR lexical fallback)
-//! - Full DAM toolset (19 read-only tools / 59 tools with `--allow-write`): `ocr_search`,
-//!   `text_search`, `prompt_render`, `compound_members`, `archive_inspect`, `workflow_query`,
-//!   `color_similar` (alias `color_search`), `people_list` (alias `list_people`), `search_items`,
-//!   `item_get`, `item_thumbnail`, `library_health_check`, unified `item_update`,
-//!   `moodboard_create`, `stack_create`, plus 37 derived write actions (12 restricted actions blocked)
+//! - Default stdio transport (with bidirectional `roots/list` & `notifications/roots/list_changed`)
+//!   + optional `--http 127.0.0.1:<port>` Streamable HTTP transport (`Mcp-Session-Id`)
+//! - `--toolset core|curate|full` token-budget tiers & repeatable `--allow-root <DIR>`
+//! - Multimodal `type: "image"` (`<= 512 px` Base64) thumbnails & 4×4 `#1..#N` contact sheets
+//! - Multi-library discovery (`list_libraries`) & safe hot switching (`switch_library`)
+//! - Controlled host delivery & ingest (`export_to_root`, `import_from_root`, `collect_url`)
+//!   with zero `ureq` dependency, strict `roots` whitelist, `realpath` + `path_is_inside`,
+//!   and `NO_MCP` fail-closed privacy isolation
+//! - MCP Resources (3 static + 7 templates: `summary`, `moodboards`, `prompts`,
+//!   `item/{id}/{thumb,workflow_json,payload,members,transcript,text,bookmarks}`),
+//!   3 Curation Prompts & `completion/complete`
 //! - Incremental SQLite `PRAGMA data_version` concurrent sync (replaces `sess.forget()`)
 //! - Strict fail-closed `NO_MCP` privacy isolation with zero existence oracle across every surface.
 
 mod cli;
+pub mod contact_sheet;
 pub mod http_transport;
 mod privacy;
 mod resources;
+pub mod roots;
 mod schema;
 pub mod semantic;
 pub mod semantic_client;
@@ -44,24 +46,59 @@ use crate::privacy::{
     guard_item_update_folder_params, guard_mcp_undo_redo, sanitize_mcp_undo_redo_response,
 };
 use crate::resources::{
-    build_prompts_list, build_resource_templates_list, build_resources_list, get_prompt,
-    read_resource,
+    build_prompts_list, build_resource_templates_list, build_resources_list, complete_argument,
+    get_prompt, read_resource,
 };
-use crate::schema::cached_derived_action;
+use crate::roots::{effective_allowed_roots, parse_roots_list_result};
+use crate::schema::{build_tools_for_toolset, cached_derived_action};
 use crate::semantic::SemanticBridgeConfig;
 use crate::tools_read::{
     build_library_summary_value, run_color_query, run_library_health_check, run_people_query,
-    tool_actions, tool_archive_inspect, tool_compound_members, tool_duplicates, tool_item_get,
-    tool_item_thumbnail, tool_list_folders, tool_list_tags, tool_ocr_search, tool_prompt_render,
-    tool_search_items, tool_text_search, tool_workflow_query,
+    tool_actions, tool_archive_inspect, tool_compound_members, tool_duplicates,
+    tool_item_contact_sheet, tool_item_get, tool_item_reveal_in_gui, tool_item_thumbnail,
+    tool_list_folders, tool_list_libraries, tool_list_tags, tool_ocr_search, tool_prompt_render,
+    tool_search_items, tool_switch_library, tool_text_search, tool_video_bookmarks_get,
+    tool_workflow_query,
 };
 use crate::tools_write::{
-    ensure_write_enabled, run_moodboard_create, run_stack_create, tool_item_update,
+    ensure_write_enabled, run_moodboard_create, run_moodboard_update, run_stack_create,
+    run_stack_dissolve, run_stack_update, run_video_bookmarks_mutate, tool_collect_url,
+    tool_export_to_root, tool_import_from_root, tool_item_update,
 };
 
 pub use cli::{run_mcp_stdio_from_args, run_mcp_stdio_io};
 pub use privacy::is_mcp_restricted_action;
 pub use schema::build_tools;
+
+/// Tool surface tier controlled via `--toolset core|curate|full` (default `full`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Toolset {
+    Core,
+    Curate,
+    #[default]
+    Full,
+}
+
+impl Toolset {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "core" => Ok(Self::Core),
+            "curate" => Ok(Self::Curate),
+            "full" => Ok(Self::Full),
+            other => Err(format!(
+                "--toolset 仅支持 core | curate | full（收到 {other:?}）"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Curate => "curate",
+            Self::Full => "full",
+        }
+    }
+}
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2025-06-18", "2024-11-05"];
@@ -151,9 +188,15 @@ pub struct Session {
     pub allow_write: bool,
     pub gui_url: Option<String>,
     pub gui_token: Option<String>,
+    pub toolset: Toolset,
+    pub allow_roots: Vec<PathBuf>,
+    pub client_roots: Vec<PathBuf>,
+    pub client_supports_roots: bool,
+    pub roots_dirty: bool,
     pub lib: Option<Library>,
     sync_cursor: Option<StoreSyncCursor>,
     incremental_sync_count: usize,
+    pub(crate) reveal_hook: Option<fn(&str) -> Result<(), String>>,
 }
 
 impl Session {
@@ -174,10 +217,63 @@ impl Session {
             allow_write,
             gui_url,
             gui_token,
+            toolset: Toolset::Full,
+            allow_roots: Vec::new(),
+            client_roots: Vec::new(),
+            client_supports_roots: false,
+            roots_dirty: false,
             lib: None,
             sync_cursor: None,
             incremental_sync_count: 0,
+            reveal_hook: None,
         }
+    }
+
+    pub fn with_toolset(mut self, toolset: Toolset) -> Self {
+        self.toolset = toolset;
+        self
+    }
+
+    pub fn with_allow_roots(mut self, allow_roots: Vec<PathBuf>) -> Self {
+        self.allow_roots = allow_roots;
+        self
+    }
+
+    pub fn set_client_roots(&mut self, roots: Vec<PathBuf>) {
+        self.client_roots = roots;
+        self.roots_dirty = false;
+    }
+
+    pub fn apply_roots_list_response(&mut self, val: &Value) -> usize {
+        let parsed = parse_roots_list_result(val);
+        let n = parsed.len();
+        self.set_client_roots(parsed);
+        n
+    }
+
+    pub fn effective_allowed_roots(&self) -> Vec<PathBuf> {
+        let sdir = self.effective_state_dir();
+        effective_allowed_roots(&self.allow_roots, &self.client_roots, &self.path, &sdir)
+    }
+
+    /// Transactionally open and bind a new library path (leaving current session untouched on error).
+    pub fn switch_library(&mut self, new_path: PathBuf, inplace: bool) -> Result<(), String> {
+        let idx_dir = self.cache_dir.as_ref().map(|d| d.join("libindex"));
+        let sdir = self.effective_state_dir();
+        let mut l = if inplace && !is_valid_library_dir(&new_path) {
+            Library::open_inplace(&new_path, &sdir, &InPlaceOpenOptions::default())?
+        } else {
+            Library::open_auto(&new_path, Some(&sdir), idx_dir.as_deref())?
+        };
+        if !l.cache_hit {
+            let _ = l.write_index_cache();
+        }
+        let cursor = Self::read_store_cursor(&l);
+        self.path = l.path.clone();
+        self.inplace = l.mode == LibraryMode::InPlace;
+        self.sync_cursor = cursor;
+        self.lib = Some(l);
+        Ok(())
     }
 
     pub(crate) fn effective_state_dir(&self) -> PathBuf {
@@ -377,6 +473,8 @@ pub fn call_tool_ex(
     args: &Map<String, Value>,
 ) -> Result<ToolOutput, String> {
     match name {
+        "list_libraries" => tool_list_libraries(sess),
+        "switch_library" => tool_switch_library(sess, args),
         "library_info" => Ok(ToolOutput::json(build_library_summary_value(
             sess.lib_mut()?,
         ))),
@@ -387,6 +485,8 @@ pub fn call_tool_ex(
         "search_items" => tool_search_items(sess, args),
         "item_get" => tool_item_get(sess, args),
         "item_thumbnail" => tool_item_thumbnail(sess, args),
+        "item_contact_sheet" => tool_item_contact_sheet(sess, args),
+        "item_reveal_in_gui" => tool_item_reveal_in_gui(sess, args),
         "ocr_search" => Ok(ToolOutput::json(tool_ocr_search(sess, args)?)),
         "prompt_render" => Ok(ToolOutput::json(tool_prompt_render(sess, args)?)),
         "text_search" => Ok(ToolOutput::json(tool_text_search(sess, args)?)),
@@ -418,9 +518,17 @@ pub fn call_tool_ex(
         "list_tags" => tool_list_tags(sess),
         "duplicates" => tool_duplicates(sess, args),
         "actions" => Ok(tool_actions(sess)),
+        "video_bookmarks_get" => Ok(ToolOutput::json(tool_video_bookmarks_get(sess, args)?)),
         "item_update" => Ok(ToolOutput::json(tool_item_update(sess, args)?)),
         "moodboard_create" => Ok(ToolOutput::json(run_moodboard_create(sess, args)?)),
+        "moodboard_update" => Ok(ToolOutput::json(run_moodboard_update(sess, args)?)),
         "stack_create" => Ok(ToolOutput::json(run_stack_create(sess, args)?)),
+        "stack_update" => Ok(ToolOutput::json(run_stack_update(sess, args)?)),
+        "stack_dissolve" => Ok(ToolOutput::json(run_stack_dissolve(sess, args)?)),
+        "video_bookmarks_mutate" => Ok(ToolOutput::json(run_video_bookmarks_mutate(sess, args)?)),
+        "export_to_root" => Ok(ToolOutput::json(tool_export_to_root(sess, args)?)),
+        "import_from_root" => Ok(ToolOutput::json(tool_import_from_root(sess, args)?)),
+        "collect_url" => Ok(ToolOutput::json(tool_collect_url(sess, args)?)),
         _ => {
             let Some(a) = cached_derived_action(name) else {
                 return Err(format!("没有这个工具：{name:?}"));
@@ -491,6 +599,16 @@ pub fn handle_msg(sess: &mut Session, msg: &Value) -> Option<Value> {
             "error": {"code": -32600, "message": "不是 JSON-RPC 对象"}
         }));
     };
+    // Handle client-to-server JSON-RPC response (e.g. response to server's `roots/list` request).
+    if !obj.contains_key("method") && obj.contains_key("id") {
+        if let Some(res) = obj.get("result") {
+            if res.get("roots").is_some() {
+                sess.apply_roots_list_response(res);
+            }
+        }
+        return None;
+    }
+
     let mid = obj.get("id").cloned().unwrap_or(Value::Null);
     let has_id = obj.contains_key("id");
     let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -502,11 +620,23 @@ pub fn handle_msg(sess: &mut Session, msg: &Value) -> Option<Value> {
 
     let resp = match method {
         "initialize" => {
+            if let Some(caps) = params.get("capabilities").and_then(|v| v.as_object()) {
+                if let Some(roots_cap) = caps.get("roots") {
+                    if !roots_cap.is_null() && roots_cap.as_bool() != Some(false) {
+                        sess.client_supports_roots = true;
+                        sess.roots_dirty = true;
+                    }
+                }
+            }
+            if params.get("roots").is_some() {
+                sess.apply_roots_list_response(&Value::Object(params.clone()));
+            }
             let negotiated = negotiate_protocol_version(
                 params.get("protocolVersion").and_then(|v| v.as_str()),
             );
             let rw = if sess.allow_write { "可写" } else { "只读" };
             let kind = sess.library_mode_label();
+            let tier = sess.toolset.as_str();
             json!({
                 "jsonrpc": "2.0",
                 "id": mid,
@@ -516,6 +646,7 @@ pub fn handle_msg(sess: &mut Session, msg: &Value) -> Option<Value> {
                         "tools": {"listChanged": false},
                         "resources": {"subscribe": false, "listChanged": false},
                         "prompts": {"listChanged": false},
+                        "completions": {},
                     },
                     "serverInfo": {
                         "name": "trove",
@@ -523,19 +654,27 @@ pub fn handle_msg(sess: &mut Session, msg: &Value) -> Option<Value> {
                         "version": env!("CARGO_PKG_VERSION"),
                     },
                     "instructions": format!(
-                        "Trove 资源库（{kind} 模式·{rw}）的原生 Rust MCP 2.0 服务：支持多模态缩略图、三层语义检索（VecIndex / 实时 GUI SigLIP 2 / FTS5-OCR）、OKLab 色彩检索、OCR/人物/审片工作流、Resources 与策展 Prompts，严格执行 NO_MCP 零泄漏隔离与写前 dry_run 预览。"
+                        "Trove 资源库（{kind} 模式·{rw}·toolset={tier}）的原生 Rust MCP 2.5 服务：支持多库发现与热切换、4×4 缩略图拼板、GUI 高亮定位、受控 roots 导出/导入与 URL 采集、三层语义检索、OKLab 色彩检索、OCR/全文/书签 Resources、参数补全与策展 Prompts，严格执行 NO_MCP 零泄漏隔离与写前 dry_run 预览。"
                     ),
                 }
             })
         }
-        "notifications/initialized"
-        | "notifications/cancelled"
-        | "notifications/roots/list_changed" => return None,
+        "notifications/initialized" | "notifications/cancelled" => return None,
+        "notifications/roots/list_changed" => {
+            if params.get("roots").is_some() {
+                sess.apply_roots_list_response(&Value::Object(params));
+            } else {
+                // Fail-closed: clear stale client roots immediately and mark dirty for `roots/list` refresh.
+                sess.client_roots.clear();
+                sess.roots_dirty = true;
+            }
+            return None;
+        }
         "ping" => json!({"jsonrpc": "2.0", "id": mid, "result": {}}),
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": mid,
-            "result": {"tools": build_tools(sess.allow_write)}
+            "result": {"tools": build_tools_for_toolset(sess.allow_write, sess.toolset)}
         }),
         "tools/call" => {
             let tname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -605,6 +744,14 @@ pub fn handle_msg(sess: &mut Session, msg: &Value) -> Option<Value> {
                 }),
             }
         }
+        "completion/complete" => match complete_argument(sess, &params) {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": mid, "result": result}),
+            Err((code, message)) => json!({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": code, "message": message}
+            }),
+        },
         _ => json!({
             "jsonrpc": "2.0",
             "id": mid,

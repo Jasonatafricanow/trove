@@ -46,12 +46,20 @@ struct CollapsibleFilterGlassBar: View {
             && TroveFormat.colorFromName(customHex) != nil
     }
 
+    private var isVideoLensFilterEffective: Bool {
+        appState.lensState.resolvedLens == .videoWall && appState.videoLensState.isAnyFilterActive
+    }
+
+    private var isFontLensFilterEffective: Bool {
+        appState.lensState.resolvedLens == .fontTryoutWall && appState.fontLensState.hasActiveFontFilters
+    }
+
     private var hasAnyActiveFilter: Bool {
         appState.filters.isActive
             || appState.cloudFilterMode != .all
             || activeDomainSearchTokenCount > 0
-            || appState.videoLensState.isAnyFilterActive
-            || appState.fontLensState.hasActiveFontFilters
+            || isVideoLensFilterEffective
+            || isFontLensFilterEffective
     }
 
     private var showInlinePalette: Bool {
@@ -184,16 +192,16 @@ struct CollapsibleFilterGlassBar: View {
         .onAppear {
             syncTextDraftsFromFilters()
         }
-        .onChange(of: appState.filters.cameraFilter) { _, next in
+        .troveOnChange(of: appState.filters.cameraFilter) { _, next in
             if cameraDraft != next { cameraDraft = next }
         }
-        .onChange(of: appState.filters.lensFilter) { _, next in
+        .troveOnChange(of: appState.filters.lensFilter) { _, next in
             if lensDraft != next { lensDraft = next }
         }
-        .onChange(of: appState.filters.aiModel) { _, next in
+        .troveOnChange(of: appState.filters.aiModel) { _, next in
             if aiModelDraft != next { aiModelDraft = next }
         }
-        .onChange(of: appState.filters.aiLora) { _, next in
+        .troveOnChange(of: appState.filters.aiLora) { _, next in
             if aiLoraDraft != next { aiLoraDraft = next }
         }
         .onDisappear {
@@ -440,12 +448,6 @@ struct CollapsibleFilterGlassBar: View {
         if activeDomainSearchTokenCount > 0 {
             labels.append(TroveL10n.t("filterbar.smart.unsup_dsl", fallback: "搜索栏域语法词"))
         }
-        if appState.videoLensState.isAnyFilterActive {
-            labels.append(TroveL10n.t("lens.video_wall", fallback: "视频审片墙"))
-        }
-        if appState.fontLensState.hasActiveFontFilters {
-            labels.append(TroveL10n.t("lens.font_wall", fallback: "字体试字墙"))
-        }
         return labels
     }
 
@@ -458,7 +460,10 @@ struct CollapsibleFilterGlassBar: View {
             }
         }()
         let clearTitle: String? = (density == .iconOnly) ? nil : TroveL10n.t("action.clear", fallback: "清除")
-        let canSaveConditions = (appState.filters.buildExpandedSmartFolderConditionsJSON() != nil)
+        let canSaveConditions = (appState.filters.buildExpandedSmartFolderConditionsJSON(
+            activeVideoLens: isVideoLensFilterEffective ? appState.videoLensState : nil,
+            activeFontLens: isFontLensFilterEffective ? appState.fontLensState : nil
+        ) != nil)
         let unsupportedCriteria = unsupportedSmartFolderCriteriaLabels
         let unsupportedSummary = unsupportedCriteria.joined(separator: TroveL10n.t("filterbar.list_sep", fallback: "、"))
         let saveDisabled = !appState.isWritable || !canSaveConditions
@@ -558,7 +563,9 @@ struct CollapsibleFilterGlassBar: View {
         "bpm", "key", "ucs", "lufs",
         "fps", "log", "codec", "ratio", "res", "bitrate", "hasaudio", "silent", "mute", "markers", "duration",
         "lang", "pages", "site",
-        "has", "trait",
+        "has", "trait", "is",
+        "aesthetic", "sharp", "blur", "vlm", "style", "lighting", "mood",
+        "link", "revs", "rev", "revisions", "c2pa", "cam", "comments",
     ]
 
     static func isDomainFilterSearchToken(_ raw: String) -> Bool {
@@ -673,7 +680,7 @@ struct CollapsibleFilterGlassBar: View {
                     onSubmit: { commitTextDraftsNow() }
                 )
                 .frame(width: 96)
-                .onChange(of: cameraDraft) { _, _ in scheduleTextDraftsCommit() }
+                .troveOnChange(of: cameraDraft) { _, _ in scheduleTextDraftsCommit() }
 
                 TroveGlassTextField(
                     placeholder: TroveL10n.t("filterbar.lens", fallback: "镜头"),
@@ -685,7 +692,7 @@ struct CollapsibleFilterGlassBar: View {
                     onSubmit: { commitTextDraftsNow() }
                 )
                 .frame(width: 96)
-                .onChange(of: lensDraft) { _, _ in scheduleTextDraftsCommit() }
+                .troveOnChange(of: lensDraft) { _, _ in scheduleTextDraftsCommit() }
             }
 
             HStack(spacing: 5) {
@@ -788,7 +795,7 @@ struct CollapsibleFilterGlassBar: View {
                     onSubmit: { commitTextDraftsNow() }
                 )
                 .frame(width: 112)
-                .onChange(of: aiModelDraft) { _, _ in scheduleTextDraftsCommit() }
+                .troveOnChange(of: aiModelDraft) { _, _ in scheduleTextDraftsCommit() }
 
                 TroveGlassTextField(
                     placeholder: TroveL10n.t("filterbar.ai_lora", fallback: "LoRA/关键词"),
@@ -800,7 +807,7 @@ struct CollapsibleFilterGlassBar: View {
                     onSubmit: { commitTextDraftsNow() }
                 )
                 .frame(width: 96)
-                .onChange(of: aiLoraDraft) { _, _ in scheduleTextDraftsCommit() }
+                .troveOnChange(of: aiLoraDraft) { _, _ in scheduleTextDraftsCommit() }
 
                 Toggle(TroveL10n.t("filterbar.has_prompt", fallback: "含 Prompt"), isOn: Binding(
                     get: { appState.filters.hasAIPromptOnly },
@@ -2143,10 +2150,16 @@ private struct FilterColorSwatchButton: View {
 // MARK: - Expanded Smart Folder Condition Serialization (Preserves Triage, Taxonomy, EXIF, AI & Exclusions)
 
 extension ActiveFilters {
-    /// Serializes ALL Rust-supported `ActiveFilters` criteria into a canonical `trove-conditions` JSON array,
-    /// extending `buildConditionsJSON()` with triage, domain, representation, traits, person, camera, lens,
-    /// AI generator/model/LoRA/prompt, and excluded tags/extensions so saving a Smart Folder never silently drops them.
-    func buildExpandedSmartFolderConditionsJSON(extraSmartFolderConditions: [[String: Any]]? = nil) -> String? {
+    /// Serializes ALL Rust-supported `ActiveFilters` criteria (plus active Video/Font Workspace Lens filters)
+    /// into a canonical `trove-conditions` JSON array, extending `buildConditionsJSON()` with triage, domain,
+    /// representation, traits, person, camera, lens, AI generator/model/LoRA/prompt, excluded tags/extensions,
+    /// and Video/Font lens rules so saving a Smart Folder never silently drops them.
+    @MainActor
+    func buildExpandedSmartFolderConditionsJSON(
+        extraSmartFolderConditions: [[String: Any]]? = nil,
+        activeVideoLens: VideoLensState? = nil,
+        activeFontLens: FontLensState? = nil
+    ) -> String? {
         var groups: [[String: Any]] = []
         if let baseStr = buildConditionsJSON(extraSmartFolderConditions: extraSmartFolderConditions),
            let baseData = baseStr.data(using: .utf8),
@@ -2158,6 +2171,10 @@ extension ActiveFilters {
         }
 
         var extraRules: [[String: Any]] = []
+        var mergedTraits = requiredTraits
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var effectiveDomain = (domain != nil && domain != .unknown) ? domain : nil
 
         if let tf = triageFilter {
             let val: String = {
@@ -2174,7 +2191,104 @@ extension ActiveFilters {
             ])
         }
 
-        if let dom = domain, dom != .unknown {
+        if let vl = activeVideoLens, vl.isAnyFilterActive {
+            if effectiveDomain == nil {
+                effectiveDomain = .motionVideo
+            }
+            if vl.aspectRatio != .all {
+                extraRules.append([
+                    "property": "aspectRatio",
+                    "method": "equal",
+                    "value": vl.aspectRatio.rawValue,
+                ])
+            }
+            switch vl.duration {
+            case .all: break
+            case .micro:
+                extraRules.append(["property": "duration", "method": "<", "value": [5, 0], "unit": "s"])
+            case .short:
+                extraRules.append(["property": "duration", "method": "between", "value": [5, 15], "unit": "s"])
+            case .medium:
+                extraRules.append(["property": "duration", "method": "between", "value": [15, 60], "unit": "s"])
+            case .long:
+                extraRules.append(["property": "duration", "method": "between", "value": [60, 300], "unit": "s"])
+            case .extended:
+                extraRules.append(["property": "duration", "method": ">=", "value": [300, 0], "unit": "s"])
+            }
+            switch vl.fps {
+            case .all: break
+            case .cinema24:
+                extraRules.append(["property": "fps", "method": "between", "value": [23.5, 24.5]])
+            case .pal25:
+                extraRules.append(["property": "fps", "method": "between", "value": [24.5, 25.5]])
+            case .ntsc30:
+                extraRules.append(["property": "fps", "method": "between", "value": [29.5, 30.5]])
+            case .smooth50_60:
+                extraRules.append(["property": "fps", "method": "between", "value": [49.5, 60.5]])
+            case .highFrame120Plus:
+                extraRules.append(["property": "fps", "method": ">=", "value": [119, 0]])
+            }
+            switch vl.resolution {
+            case .all: break
+            case .uhd8k, .uhd4k, .qhd2k, .fhd1080p:
+                extraRules.append(["property": "resolutionTier", "method": "equal", "value": vl.resolution.rawValue])
+            case .hd720OrLess:
+                extraRules.append(["property": "height", "method": "<=", "value": [720, 0]])
+            }
+            if vl.codec != .all {
+                extraRules.append(["property": "videoCodec", "method": "contain", "value": vl.codec.rawValue])
+            }
+            switch vl.audioPresence {
+            case .all: break
+            case .withAudio:
+                extraRules.append(["property": "hasAudio", "method": "equal", "value": "true"])
+            case .silent:
+                extraRules.append(["property": "hasAudio", "method": "equal", "value": "false"])
+            }
+            switch vl.watchStatus {
+            case .all: break
+            case .unwatched:
+                extraRules.append(["property": "playCount", "method": "=", "value": [0, 0]])
+            case .watched:
+                extraRules.append(["property": "playCount", "method": ">=", "value": [1, 0]])
+            case .frequent:
+                extraRules.append(["property": "playCount", "method": ">=", "value": [3, 0]])
+            case .stale30d:
+                extraRules.append(["property": "lastViewedDays", "method": ">=", "value": [30, 0]])
+            }
+            if vl.requireHDR && !mergedTraits.contains("hdr") {
+                mergedTraits.append("hdr")
+            }
+            if vl.requireAlpha && !mergedTraits.contains("has_alpha") {
+                mergedTraits.append("has_alpha")
+            }
+            if vl.requireTranscript && !mergedTraits.contains("has_transcript") {
+                mergedTraits.append("has_transcript")
+            }
+            if vl.requireLog {
+                extraRules.append(["property": "logProfile", "method": "not-empty"])
+            }
+            if vl.requireBookmarks {
+                extraRules.append(["property": "videoBookmarks", "method": ">=", "value": [1, 0]])
+            }
+        }
+
+        if let fl = activeFontLens, fl.hasActiveFontFilters {
+            if effectiveDomain == nil {
+                effectiveDomain = .typography
+            }
+            if fl.cjkFilter != .all {
+                extraRules.append(["property": "fontCjk", "method": "equal", "value": fl.cjkFilter.rawValue])
+            }
+            if fl.commercialOnly {
+                extraRules.append(["property": "fontLicense", "method": "contain", "value": "commercial"])
+            }
+            if fl.styleFilter != .all {
+                extraRules.append(["property": "fontStyle", "method": "equal", "value": fl.styleFilter.rawValue])
+            }
+        }
+
+        if let dom = effectiveDomain, dom != .unknown {
             extraRules.append([
                 "property": "domain",
                 "method": "equal",
@@ -2190,12 +2304,11 @@ extension ActiveFilters {
             ])
         }
 
-        let cleanTraits = requiredTraits.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        if !cleanTraits.isEmpty {
+        if !mergedTraits.isEmpty {
             extraRules.append([
                 "property": "traits",
                 "method": "intersection",
-                "value": cleanTraits,
+                "value": mergedTraits,
             ])
         }
 
@@ -2298,7 +2411,16 @@ extension AppState {
         guard guardWritableForLibraryMutation() else { return }
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { return }
-        guard let condStr = filters.buildExpandedSmartFolderConditionsJSON(),
+        let activeVideoLens: VideoLensState? = (lensState.resolvedLens == .videoWall && videoLensState.isAnyFilterActive)
+            ? videoLensState
+            : nil
+        let activeFontLens: FontLensState? = (lensState.resolvedLens == .fontTryoutWall && fontLensState.hasActiveFontFilters)
+            ? fontLensState
+            : nil
+        guard let condStr = filters.buildExpandedSmartFolderConditionsJSON(
+            activeVideoLens: activeVideoLens,
+            activeFontLens: activeFontLens
+        ),
               let data = condStr.data(using: .utf8),
               let conds = try? JSONSerialization.jsonObject(with: data)
         else {

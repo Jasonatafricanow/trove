@@ -11,7 +11,7 @@ let rustReleaseDir = packageRoot
 
 let package = Package(
     name: "TroveMac",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS(.v13)],
     products: [
         .executable(name: "TroveNative", targets: ["TroveNative"])
     ],
@@ -29,7 +29,7 @@ let package = Package(
                 .swiftLanguageMode(.v5)
             ],
             linkerSettings: [
-                .unsafeFlags(["-L\(rustReleaseDir)", "-ltrove_ffi", "-lsqlite3", "-liconv"]),
+                .unsafeFlags(["-L\(rustReleaseDir)", "-ltrove_ffi", "-lsqlite3", "-liconv", "-lcompression"]),
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Metal"),
@@ -41,6 +41,8 @@ let package = Package(
                 .linkedFramework("AVKit"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreImage"),
+                .linkedFramework("CoreVideo"),
                 .linkedFramework("CoreText"),
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("Security"),
@@ -52,6 +54,14 @@ let package = Package(
                 .linkedFramework("PDFKit"),
                 .linkedFramework("SceneKit"),
                 .linkedFramework("ModelIO"),
+                .linkedFramework("WebKit"),
+                .linkedFramework("Speech"),
+                .linkedFramework("SoundAnalysis"),
+                .linkedFramework("LocalAuthentication"),
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("Photos"),
+                .linkedFramework("CoreSpotlight"),
+                .linkedFramework("Carbon"),
             ]
         ),
     ]

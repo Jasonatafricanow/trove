@@ -202,7 +202,7 @@ struct LibrarySetupWizardSheet: View {
             )
         }
         .frame(width: 620, height: 480)
-        .onChange(of: activeTab) { _, nextTab in
+        .troveOnChange(of: activeTab) { _, nextTab in
             if nextTab == .migrate && libraryOps.hasActiveOrFinishedEagleMigration {
                 migrateStep = .progressAndSummary
             }
@@ -210,7 +210,7 @@ struct LibrarySetupWizardSheet: View {
                 mountValidation = AppState.validateInPlaceMountPath(mountSelectedPath)
             }
         }
-        .onChange(of: createParentDir) { _, nextDir in
+        .troveOnChange(of: createParentDir) { _, nextDir in
             refreshSuggestedCreateName(for: nextDir)
         }
         .onAppear {
@@ -286,7 +286,12 @@ struct LibrarySetupWizardSheet: View {
             }
         case .mountInPlace:
             activeTab = .mountInPlace
-            if !libraryOps.mountingInPlacePath.isEmpty {
+            if let pendingPath = WorkspaceWindowManager.shared.consumePendingInPlaceMountPath(), !pendingPath.isEmpty {
+                mountSelectedPath = pendingPath
+                mountValidation = AppState.validateInPlaceMountPath(pendingPath)
+                let folderName = URL(fileURLWithPath: pendingPath).lastPathComponent
+                mountDisplayName = folderName.isEmpty ? pendingPath : folderName
+            } else if !libraryOps.mountingInPlacePath.isEmpty {
                 mountSelectedPath = libraryOps.mountingInPlacePath
                 mountValidation = AppState.validateInPlaceMountPath(libraryOps.mountingInPlacePath)
                 mountDisplayName = libraryOps.mountingInPlaceName
@@ -386,7 +391,7 @@ struct LibrarySetupWizardSheet: View {
                                     .frame(width: 82, alignment: .leading)
                                 TextField(TroveL10n.t("wizard.create.name_placeholder", fallback: "例如：我的设计素材库"), text: $createName)
                                     .textFieldStyle(.roundedBorder)
-                                    .onChange(of: createName) { _, nextValue in
+                                    .troveOnChange(of: createName) { _, nextValue in
                                         if nextValue != lastSuggestedCreateName {
                                             createNameUserEdited = true
                                         }

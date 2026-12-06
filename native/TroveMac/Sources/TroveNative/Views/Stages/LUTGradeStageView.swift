@@ -17,7 +17,11 @@ private struct LUTStageUniformsGPU {
     var splitPosition: Float
     var splitEnabled: Int32
     var bypass: Int32
-    var _pad: Int32 = 0
+    var interpMode: Int32                // 0 = tetrahedral, 1 = trilinear
+    var inputSpace: Int32                // LUTInputColorSpace.rawValue
+    var logDirection: Int32              // LUTLogPipelineDirection.rawValue
+    var _pad0: Int32 = 0
+    var _pad1: Int32 = 0
 }
 
 private final class LUTGradePipelineCache: @unchecked Sendable {
@@ -85,10 +89,15 @@ private final class LUTGradeMetalNSView: NSView {
         float  splitPosition;
         int    splitEnabled;
         int    bypass;
-        int    _pad;
+        int    interpMode;
+        int    inputSpace;
+        int    logDirection;
+        int    _pad0;
+        int    _pad1;
     };
 
     \(TroveStageMetalHelpers.fullscreenQuadVertexMSL)
+    \(LutWallRenderer.tetrahedralAndLogMSL)
 
     fragment float4 lut_fs(
         TroveStageQuadVSOut in [[stage_in]],
@@ -115,14 +124,16 @@ private final class LUTGradeMetalNSView: NSView {
 
         float3 color = orig.rgb;
         if (!showOriginal && u.domainMaxSize.w >= 2.0) {
-            float3 domMin = u.domainMinIntensity.xyz;
-            float3 domMax = u.domainMaxSize.xyz;
-            float lutSz = u.domainMaxSize.w;
-            float3 span = max(domMax - domMin, float3(0.0001));
-            float3 normRGB = clamp((orig.rgb - domMin) / span, 0.0, 1.0);
-            float halfTexel = 0.5 / lutSz;
-            float3 lutCoord = normRGB * ((lutSz - 1.0) / lutSz) + halfTexel;
-            float3 graded = lutTex.sample(samp, lutCoord).rgb;
+            float3 lutIn = prepareLUTInput(orig.rgb, u.inputSpace, u.logDirection);
+            float3 graded = evaluateManagedLUT(
+                lutTex,
+                samp,
+                lutIn,
+                u.domainMinIntensity.xyz,
+                u.domainMaxSize.xyz,
+                u.domainMaxSize.w,
+                u.interpMode
+            );
             color = mix(orig.rgb, graded, clamp(u.domainMinIntensity.w, 0.0, 1.0));
         }
 
@@ -154,6 +165,9 @@ private final class LUTGradeMetalNSView: NSView {
     private var splitPosition: Float = 0.5
     private var splitEnabled: Bool = true
     private var bypass: Bool = false
+    private var interpMode: LUTInterpolationMode = .tetrahedral
+    private var inputSpace: LUTInputColorSpace = .sRGB
+    private var logDirection: LUTLogPipelineDirection = .encodeRefToLog
     private var needsRender: Bool = false
     private var renderScheduled: Bool = false
     private var lastReportedSourceSize: CGSize = .zero
@@ -163,7 +177,7 @@ private final class LUTGradeMetalNSView: NSView {
     private let refDecodeQueue = DispatchQueue(label: "com.trove.lut.stage.ref.decode", qos: .userInitiated)
 
     init(frame frameRect: NSRect, sharedRenderer: LutWallRenderer?) {
-        let resolvedDevice = sharedRenderer?.device ?? MTLCreateSystemDefaultDevice()
+        let resolvedDevice = sharedRenderer?.device ?? TroveMetalCapabilities.sharedDevice
         self.device = resolvedDevice
         if let resolvedDevice {
             let cached = LUTGradePipelineCache.shared.bundle(for: resolvedDevice, mslSource: Self.mslSource)
@@ -238,7 +252,10 @@ private final class LUTGradeMetalNSView: NSView {
         intensity: Float,
         splitPosition: Float,
         splitEnabled: Bool,
-        bypass: Bool
+        bypass: Bool,
+        interpMode: LUTInterpolationMode,
+        inputSpace: LUTInputColorSpace,
+        logDirection: LUTLogPipelineDirection
     ) {
         var changed = false
 
@@ -256,6 +273,18 @@ private final class LUTGradeMetalNSView: NSView {
         }
         if self.bypass != bypass {
             self.bypass = bypass
+            changed = true
+        }
+        if self.interpMode != interpMode {
+            self.interpMode = interpMode
+            changed = true
+        }
+        if self.inputSpace != inputSpace {
+            self.inputSpace = inputSpace
+            changed = true
+        }
+        if self.logDirection != logDirection {
+            self.logDirection = logDirection
             changed = true
         }
 
@@ -423,7 +452,10 @@ private final class LUTGradeMetalNSView: NSView {
             domainMaxSize: SIMD4<Float>(dMax.x, dMax.y, dMax.z, Float(lutEntry.asset.size)),
             splitPosition: splitPosition,
             splitEnabled: splitEnabled ? 1 : 0,
-            bypass: bypass ? 1 : 0
+            bypass: bypass ? 1 : 0,
+            interpMode: interpMode.rawValue,
+            inputSpace: inputSpace.rawValue,
+            logDirection: logDirection.rawValue
         )
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<LUTStageUniformsGPU>.stride, index: 0)
         enc.setFragmentTexture(srcTex, index: 0)
@@ -453,6 +485,9 @@ private struct LUTGradeMetalRepresentable: NSViewRepresentable {
     let splitPosition: Float
     let splitEnabled: Bool
     let bypass: Bool
+    let interpMode: LUTInterpolationMode
+    let inputSpace: LUTInputColorSpace
+    let logDirection: LUTLogPipelineDirection
     let onSourceSizeChanged: (CGSize) -> Void
 
     func makeNSView(context: Context) -> LUTGradeMetalNSView {
@@ -465,7 +500,10 @@ private struct LUTGradeMetalRepresentable: NSViewRepresentable {
             intensity: intensity,
             splitPosition: splitPosition,
             splitEnabled: splitEnabled,
-            bypass: bypass
+            bypass: bypass,
+            interpMode: interpMode,
+            inputSpace: inputSpace,
+            logDirection: logDirection
         )
         return v
     }
@@ -479,7 +517,10 @@ private struct LUTGradeMetalRepresentable: NSViewRepresentable {
             intensity: intensity,
             splitPosition: splitPosition,
             splitEnabled: splitEnabled,
-            bypass: bypass
+            bypass: bypass,
+            interpMode: interpMode,
+            inputSpace: inputSpace,
+            logDirection: logDirection
         )
     }
 
@@ -596,6 +637,9 @@ struct LUTGradeStageView: View {
     @ViewState private var splitEnabled: Bool = true
     @ViewState private var bypass: Bool = false
     @ViewState private var isHoldBypassing: Bool = false
+    @ViewState private var interpMode: LUTInterpolationMode = .tetrahedral
+    @ViewState private var inputSpace: LUTInputColorSpace = .sRGB
+    @ViewState private var logDirection: LUTLogPipelineDirection = .encodeRefToLog
     @ViewState private var sourcePixelSize: CGSize = CGSize(width: 640, height: 420)
     @ViewState private var isExporting: Bool = false
     @ViewState private var loadTask: Task<Void, Never>? = nil
@@ -706,12 +750,12 @@ struct LUTGradeStageView: View {
                 referenceImagePath = nextPath
             }
         }
-        .onChange(of: intensity) { _, nextIntensity in
+        .troveOnChange(of: intensity) { _, nextIntensity in
             if let lens = lutLensState, abs(lens.intensity - nextIntensity) >= 0.005 {
                 lens.intensity = nextIntensity
             }
         }
-        .onChange(of: lutURL) { _, _ in loadLUT() }
+        .troveOnChange(of: lutURL) { _, _ in loadLUT() }
         .onDisappear {
             loadTask?.cancel()
             isHoldBypassing = false
@@ -871,6 +915,9 @@ struct LUTGradeStageView: View {
                             splitPosition: Float(splitPosition),
                             splitEnabled: splitEnabled,
                             bypass: effectiveBypass,
+                            interpMode: interpMode,
+                            inputSpace: inputSpace,
+                            logDirection: logDirection,
                             onSourceSizeChanged: { sourcePixelSize = $0 }
                         )
 
@@ -968,13 +1015,43 @@ struct LUTGradeStageView: View {
 
             Divider().frame(height: 16).overlay(TroveGlassTokens.stageDivider)
 
+            Picker("", selection: $interpMode) {
+                ForEach(LUTInterpolationMode.allCases) { m in
+                    Text(m.shortLabel).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 112)
+            .help(TroveL10n.t("lut.color.interp_help", fallback: "四面体 (Tetrahedral) 行业标准 3D LUT 精确插值 / 三线性插值"))
+
+            Picker("", selection: $inputSpace) {
+                ForEach(LUTInputColorSpace.allCases) { sp in
+                    Text(sp.shortLabel).tag(sp)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(width: 102)
+            .help(TroveL10n.t("lut.color.input_space_help", fallback: "输入色彩管理：支持标准 sRGB 及 S-Log3 / C-Log2 / Apple Log / V-Log 转换"))
+
+            if inputSpace != .sRGB {
+                Picker("", selection: $logDirection) {
+                    ForEach(LUTLogPipelineDirection.allCases) { dir in
+                        Text(dir.label).tag(dir)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(width: 124)
+            }
+
+            Divider().frame(height: 16).overlay(TroveGlassTokens.stageDivider)
+
             HStack(spacing: 6) {
                 Text(TroveL10n.t("lut.control.intensity", fallback: "强度"))
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                 Slider(value: $intensity, in: 0...1)
                     .controlSize(.small)
-                    .frame(width: 140)
+                    .frame(width: 110)
                 Text("\(Int((intensity * 100).rounded()))%")
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.orange)
@@ -1030,6 +1107,11 @@ struct LUTGradeStageView: View {
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     self.lutAsset = parsed
+                    if let hint = LUTInputColorSpace.detectHint(from: "\(parsed.title) \(url.lastPathComponent)") {
+                        self.inputSpace = hint
+                    } else {
+                        self.inputSpace = .sRGB
+                    }
                     self.isLoading = false
                 }
             } catch {
@@ -1080,13 +1162,16 @@ struct LUTGradeStageView: View {
         }
         let refPath = referenceImagePath
         let currentIntensity = Float(intensity)
+        let curInterp = interpMode
+        let curSpace = inputSpace
+        let curDir = logDirection
         let existingRenderer = sharedRenderer
         let lutPathKey = lutURL.path
         isExporting = true
 
         Task.detached(priority: .userInitiated) {
             let cgOut: CGImage? = {
-                guard let dev = existingRenderer?.device ?? MTLCreateSystemDefaultDevice() else { return nil }
+                guard let dev = existingRenderer?.device ?? TroveMetalCapabilities.sharedDevice else { return nil }
                 let worker = existingRenderer ?? LutWallRenderer(device: dev, maxEntries: 2, maxMemoryBytes: 8 * 1024 * 1024)
                 defer {
                     if existingRenderer == nil {
@@ -1105,7 +1190,16 @@ struct LUTGradeStageView: View {
                     if existingRenderer != nil && worker.currentReferencePath != nil {
                         let tempChartOwner = LutWallRenderer(device: dev, maxEntries: 1, maxMemoryBytes: 4 * 1024 * 1024)
                         let chart = tempChartOwner.sharedReferenceTexture()
-                        let result = chart.flatMap { worker.renderGradedCGImage(srcTex: $0, lutEntry: entry, intensity: currentIntensity) }
+                        let result = chart.flatMap {
+                            worker.renderGradedCGImage(
+                                srcTex: $0,
+                                lutEntry: entry,
+                                intensity: currentIntensity,
+                                inputColorSpace: curSpace,
+                                interpolationMode: curInterp,
+                                logDirection: curDir
+                            )
+                        }
                         tempChartOwner.releaseAll()
                         return result
                     }
@@ -1117,7 +1211,14 @@ struct LUTGradeStageView: View {
                         _ = srcTex.setPurgeableState(.empty)
                     }
                 }
-                return worker.renderGradedCGImage(srcTex: srcTex, lutEntry: entry, intensity: currentIntensity)
+                return worker.renderGradedCGImage(
+                    srcTex: srcTex,
+                    lutEntry: entry,
+                    intensity: currentIntensity,
+                    inputColorSpace: curSpace,
+                    interpolationMode: curInterp,
+                    logDirection: curDir
+                )
             }()
 
             await MainActor.run {

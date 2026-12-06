@@ -187,6 +187,12 @@ impl StreamingZipWriter {
         src_path: &Path,
         compress: bool,
     ) -> MigrateResult<PackEntryManifest> {
+        if trove_store::is_cloud_evicted_path(src_path) {
+            return Err(MigrationError::InvalidSource(format!(
+                "refusing to pack cloud-evicted (dataless) file without local hydration: {}",
+                src_path.display()
+            )));
+        }
         let mut f = File::open(src_path)?;
         self.add_reader_stream(archive_name, &mut f, compress)
     }
@@ -444,6 +450,21 @@ fn collect_folder_subtree(conn: &Connection, root_fid: &str) -> MigrateResult<Ha
     Ok(out)
 }
 
+/// Strict `workflow_kv` section allowlist permitted in subset `.trovepack` exports.
+/// Every private/machine-local section (e.g. `vault_folders`, `collected_source_urls`,
+/// `shelf`, `apple_photos`, `font_activated`) is stripped, and allowed per-asset sections
+/// are further restricted to keys belonging to exported asset IDs.
+const SUBSET_WORKFLOW_KV_ALLOWED_SECTIONS: &[&str] = &["video_bookmarks", "watch_stats"];
+
+fn sqlite_table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    let cnt: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |r| r.get(0),
+    )?;
+    Ok(cnt > 0)
+}
+
 fn prune_snapshot_to_subset(
     snap_path: &Path,
     keep_item_ids: &HashSet<String>,
@@ -451,6 +472,9 @@ fn prune_snapshot_to_subset(
     let conn = Connection::open(snap_path)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     let tx = conn.unchecked_transaction()?;
+
+    // 1. Delete non-subset assets (ON DELETE CASCADE cleans asset_* child rows, stack_members,
+    //    and stacks whose lead_asset_id was pruned).
     {
         let mut all_ids = Vec::new();
         {
@@ -467,6 +491,192 @@ fn prune_snapshot_to_subset(
             }
         }
     }
+
+    // 2. Prune stacks with < 2 remaining members so partial/empty stacks do not leak metadata.
+    if sqlite_table_exists(&tx, "stacks")? && sqlite_table_exists(&tx, "stack_members")? {
+        tx.execute(
+            "DELETE FROM stacks
+             WHERE (SELECT COUNT(*) FROM stack_members sm WHERE sm.stack_id = stacks.id) < 2",
+            [],
+        )?;
+    }
+
+    // 3. Folder closure: keep ONLY folders referenced by exported assets + their ancestor chain
+    //    so private/vault/unrelated folders never leak into subset `.trovepack`.
+    let mut kept_folders: HashSet<String> = HashSet::new();
+    {
+        let mut parent_of: HashMap<String, Option<String>> = HashMap::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, parent_id FROM folders")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+            for r in rows {
+                let (fid, pid) = r?;
+                parent_of.insert(fid, pid);
+            }
+        }
+        {
+            let mut stmt = tx.prepare("SELECT DISTINCT folder_id FROM asset_folders")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                let mut cur = Some(r?);
+                let mut depth = 0usize;
+                while let Some(fid) = cur {
+                    if depth >= 64 || !kept_folders.insert(fid.clone()) {
+                        break;
+                    }
+                    cur = parent_of.get(&fid).cloned().flatten();
+                    depth += 1;
+                }
+            }
+        }
+        let mut del_folder = tx.prepare("DELETE FROM folders WHERE id = ?1")?;
+        for fid in parent_of.keys() {
+            if !kept_folders.contains(fid) {
+                del_folder.execute(params![fid])?;
+            }
+        }
+    }
+
+    // Prune `exclusive_folder_groups` to kept folders (drop groups with < 2 kept folders).
+    if sqlite_table_exists(&tx, "exclusive_folder_groups")? {
+        let mut groups: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, folder_ids_json FROM exclusive_folder_groups")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                groups.push(r?);
+            }
+        }
+        let mut del_grp = tx.prepare("DELETE FROM exclusive_folder_groups WHERE id = ?1")?;
+        let mut upd_grp = tx.prepare(
+            "UPDATE exclusive_folder_groups SET folder_ids_json = ?1 WHERE id = ?2",
+        )?;
+        for (gid, raw_json) in groups {
+            let filtered: Vec<String> = serde_json::from_str::<Vec<String>>(&raw_json)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|fid| kept_folders.contains(fid))
+                .collect();
+            if filtered.len() < 2 {
+                del_grp.execute(params![gid])?;
+            } else if let Ok(next_json) = serde_json::to_string(&filtered) {
+                upd_grp.execute(params![next_json, gid])?;
+            }
+        }
+    }
+
+    // 4. Tags closure: keep ONLY tags attached to exported assets (+ non-empty tag groups/synonyms/parents).
+    tx.execute(
+        "DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM asset_tags)",
+        [],
+    )?;
+    if sqlite_table_exists(&tx, "tag_group_members")? {
+        tx.execute(
+            "DELETE FROM tag_group_members WHERE tag_name_lower NOT IN (SELECT name_lower FROM tags)",
+            [],
+        )?;
+        if sqlite_table_exists(&tx, "tag_groups")? {
+            tx.execute(
+                "DELETE FROM tag_groups WHERE id NOT IN (SELECT DISTINCT group_id FROM tag_group_members)",
+                [],
+            )?;
+        }
+    } else if sqlite_table_exists(&tx, "tag_groups")? {
+        tx.execute("DELETE FROM tag_groups", [])?;
+    }
+    if sqlite_table_exists(&tx, "tag_synonyms")? {
+        tx.execute(
+            "DELETE FROM tag_synonyms WHERE lower(canonical) NOT IN (SELECT name_lower FROM tags)",
+            [],
+        )?;
+    }
+    if sqlite_table_exists(&tx, "tag_parents")? {
+        tx.execute(
+            "DELETE FROM tag_parents
+             WHERE child_lower NOT IN (SELECT name_lower FROM tags)
+                OR lower(parent_canonical) NOT IN (SELECT name_lower FROM tags)",
+            [],
+        )?;
+    }
+
+    // 5. Moodboards & nodes closure (note `moodboard_nodes.asset_id` has no FK cascade).
+    if sqlite_table_exists(&tx, "moodboard_nodes")? {
+        tx.execute(
+            "DELETE FROM moodboard_nodes
+             WHERE asset_id != '' AND asset_id NOT IN (SELECT id FROM assets)",
+            [],
+        )?;
+        if sqlite_table_exists(&tx, "moodboards")? {
+            tx.execute(
+                "DELETE FROM moodboards
+                 WHERE id NOT IN (
+                     SELECT DISTINCT board_id FROM moodboard_nodes
+                     WHERE asset_id != '' AND asset_id IN (SELECT id FROM assets)
+                 )",
+                [],
+            )?;
+        }
+    } else if sqlite_table_exists(&tx, "moodboards")? {
+        tx.execute("DELETE FROM moodboards", [])?;
+    }
+
+    // 6. People closure: keep ONLY people linked to exported assets.
+    if sqlite_table_exists(&tx, "people")? && sqlite_table_exists(&tx, "asset_people")? {
+        tx.execute(
+            "DELETE FROM people WHERE id NOT IN (SELECT DISTINCT person_id FROM asset_people)",
+            [],
+        )?;
+    }
+
+    // 7. Library-wide / history / privacy tables: strip non-subset rules, undo snapshots, and
+    //    apply strict allowlist on `workflow_kv` (ZERO leakage of `vault_folders`, etc.).
+    if sqlite_table_exists(&tx, "dup_ignore_pairs")? {
+        tx.execute(
+            "DELETE FROM dup_ignore_pairs
+             WHERE asset_a NOT IN (SELECT id FROM assets)
+                OR asset_b NOT IN (SELECT id FROM assets)",
+            [],
+        )?;
+    }
+    for clear_tbl in [
+        "undo_log",
+        "smart_folders",
+        "saved_filters",
+        "auto_triage_rules",
+        "bundle_suppressions",
+    ] {
+        if sqlite_table_exists(&tx, clear_tbl)? {
+            tx.execute(&format!("DELETE FROM {clear_tbl}"), [])?;
+        }
+    }
+    if sqlite_table_exists(&tx, "workflow_kv")? {
+        let mut all_kv: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT section, key FROM workflow_kv")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                all_kv.push(r?);
+            }
+        }
+        let mut del_kv = tx.prepare("DELETE FROM workflow_kv WHERE section = ?1 AND key = ?2")?;
+        for (sec, key) in all_kv {
+            let allowed = SUBSET_WORKFLOW_KV_ALLOWED_SECTIONS.contains(&sec.as_str())
+                && keep_item_ids.contains(&key);
+            if !allowed {
+                del_kv.execute(params![sec, key])?;
+            }
+        }
+    }
+
+    // 8. Prune FTS5 index (if enabled) so deleted private asset tokens never linger in `fts_assets`.
+    if sqlite_table_exists(&tx, "fts_assets")? {
+        tx.execute(
+            "DELETE FROM fts_assets WHERE asset_id NOT IN (SELECT id FROM assets)",
+            [],
+        )?;
+    }
+
     let item_count: i64 = tx.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))?;
     let folder_count: i64 = tx.query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0))?;
     tx.commit()?;
@@ -489,10 +699,17 @@ pub fn pack_trovelib_to_trovepack(
     opts: TrovePackOptions,
 ) -> MigrateResult<TrovePackReport> {
     let started = Instant::now();
-    if !src_trovelib.is_dir()
-        || !src_trovelib.join("manifest.json").is_file()
-        || !src_trovelib.join("catalog.sqlite").is_file()
+    let manifest_path = src_trovelib.join("manifest.json");
+    let catalog_path = src_trovelib.join("catalog.sqlite");
+    if trove_store::is_cloud_evicted_path(&manifest_path)
+        || trove_store::is_cloud_evicted_path(&catalog_path)
     {
+        return Err(MigrationError::InvalidSource(format!(
+            "cannot pack cloud-evicted (dataless) .trovelib catalog before local hydration: {}",
+            src_trovelib.display()
+        )));
+    }
+    if !src_trovelib.is_dir() || !manifest_path.is_file() || !catalog_path.is_file() {
         return Err(MigrationError::InvalidSource(format!(
             "not a valid .trovelib package: {}",
             src_trovelib.display()
@@ -538,10 +755,12 @@ pub fn pack_trovelib_to_trovepack(
     }
     let is_subset = keep_ids.is_some();
 
-    // Collect media & attachment relative paths referenced by assets + compound members to pack
+    // Collect media & attachment relative paths referenced by assets + compound members to pack,
+    // enforcing a fail-closed `is_cloud_evicted_path` gate to prevent iCloud download storms.
     let mut media_files: Vec<(String, PathBuf)> = Vec::new();
     let mut seen_media_rels: HashSet<String> = HashSet::new();
     let mut attachment_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut evicted_files: Vec<String> = Vec::new();
     let mut item_count = 0usize;
     {
         let mut stmt = store
@@ -561,7 +780,11 @@ pub fn pack_trovelib_to_trovepack(
             if root_id != "virtual" && !rel.trim().is_empty() {
                 let norm = format!("media/{}", rel.replace('\\', "/"));
                 let media_abs = src_trovelib.join("media").join(&rel);
-                if media_abs.is_file() && seen_media_rels.insert(norm.clone()) {
+                if trove_store::is_cloud_evicted_path(&media_abs) {
+                    if evicted_files.len() < 16 {
+                        evicted_files.push(norm);
+                    }
+                } else if media_abs.is_file() && seen_media_rels.insert(norm.clone()) {
                     media_files.push((norm, media_abs));
                 }
             }
@@ -575,7 +798,11 @@ pub fn pack_trovelib_to_trovepack(
                         Some(src_trovelib.join(&tr))
                     };
                     if let Some(ta) = thumb_abs {
-                        if ta.is_file() {
+                        if trove_store::is_cloud_evicted_path(&ta) {
+                            if evicted_files.len() < 16 {
+                                evicted_files.push(norm_tr);
+                            }
+                        } else if ta.is_file() {
                             attachment_files.push((norm_tr, ta));
                         }
                     }
@@ -589,14 +816,25 @@ pub fn pack_trovelib_to_trovepack(
                     }
                     let m_norm = format!("media/{}", mem.rel_path.replace('\\', "/"));
                     let m_abs = src_trovelib.join("media").join(&mem.rel_path);
-                    if m_abs.is_file() && seen_media_rels.insert(m_norm.clone()) {
+                    if trove_store::is_cloud_evicted_path(&m_abs) {
+                        if evicted_files.len() < 16 {
+                            evicted_files.push(m_norm);
+                        }
+                    } else if m_abs.is_file() && seen_media_rels.insert(m_norm.clone()) {
                         media_files.push((m_norm, m_abs));
                     }
                 }
             }
         }
     }
-    let folder_count: usize = store
+    if !evicted_files.is_empty() {
+        return Err(MigrationError::InvalidSource(format!(
+            "refusing to pack .trovepack: {} file(s) are cloud-evicted (dataless) and must be hydrated locally first (e.g. {})",
+            evicted_files.len(),
+            evicted_files.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    let mut folder_count: usize = store
         .conn()
         .query_row("SELECT COUNT(*) FROM folders", [], |r| r.get::<_, i64>(0))?
         .max(0) as usize;
@@ -635,8 +873,9 @@ pub fn pack_trovelib_to_trovepack(
     drop(store);
 
     if let Some(ref keep) = keep_ids {
-        let (ic, _) = prune_snapshot_to_subset(&snap_sqlite, keep)?;
+        let (ic, fc) = prune_snapshot_to_subset(&snap_sqlite, keep)?;
         item_count = ic;
+        folder_count = fc;
     }
 
     let tmp_pack_path = {
@@ -1505,6 +1744,275 @@ mod icloud_migrate_tests {
             b"CR3_DATA",
             "companion member file must be copied on trovepack merge"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v095_p0_trovepack_subset_prunes_private_metadata_and_blocks_cloud_evicted() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "trove_v095_subset_privacy_{}_{nanos}",
+            std::process::id()
+        ));
+        let src_lib = base.join("Source.trovelib");
+        let dst_pack = base.join("PublicOnly.trovepack");
+        let unpacked_lib = base.join("Unpacked.trovelib");
+
+        let mut src = Store::create_managed(&src_lib, "Source").unwrap();
+        let now = trove_store::now_ms();
+        src.ensure_fts_index().unwrap();
+
+        fs::create_dir_all(src_lib.join("media/0a")).unwrap();
+        fs::write(src_lib.join("media/0a/pub1.jpg"), b"PUB1").unwrap();
+        fs::write(src_lib.join("media/0a/pub2.jpg"), b"PUB2").unwrap();
+        fs::write(src_lib.join("media/0a/sec.jpg"), b"SECRET").unwrap();
+
+        {
+            let c = src.conn();
+            c.execute(
+                "INSERT INTO folders (id, parent_id, name, created_at_ms, updated_at_ms)
+                 VALUES ('F_PARENT', NULL, 'Projects', ?1, ?1),
+                        ('F_PUB', 'F_PARENT', 'PublicShare', ?1, ?1),
+                        ('F_VAULT', NULL, 'TopSecretVault', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO people (id, name, seq, favorite, hidden)
+                 VALUES ('P_PUB', 'PublicPerson', 1, 0, 0),
+                        ('P_SECRET', 'HiddenPerson', 2, 0, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mk = |id: &str, rel: &str, name: &str, fid: &str, tag: &str, person: &str| {
+            trove_store::AssetUpsert {
+                asset: trove_store::AssetRow {
+                    id: id.into(),
+                    root_id: "managed".into(),
+                    rel_path: rel.into(),
+                    fs_dev: None,
+                    fs_ino: None,
+                    content_prefix_sha1: None,
+                    content_sha256: None,
+                    name: name.into(),
+                    ext: "jpg".into(),
+                    mime: Some("image/jpeg".into()),
+                    width: Some(100.0),
+                    height: Some(100.0),
+                    size_bytes: 4,
+                    duration_sec: None,
+                    btime_ms: now,
+                    mtime_ms: now,
+                    file_mtime_ns: 0,
+                    star: 4,
+                    triage: 0,
+                    is_deleted: false,
+                    deleted_at_ms: None,
+                    is_missing: false,
+                    url: String::new(),
+                    annotation: format!("note-{name}"),
+                    dominant_rgb: None,
+                    palettes_json: None,
+                    thumb_rel_path: None,
+                    thumb_max_dim: 0,
+                    ai_privacy: 0,
+                    extra_json: None,
+                },
+                folder_ids: vec![fid.into()],
+                tags: vec![tag.into()],
+                shadow_tags: vec![],
+                exif: None,
+                ai_meta: None,
+                ocr: None,
+                person_ids: vec![person.into()],
+            }
+        };
+        src.upsert_assets_batch(
+            &[
+                mk("A_PUB1", "0a/pub1.jpg", "PublicShot1", "F_PUB", "pub_tag", "P_PUB"),
+                mk("A_PUB2", "0a/pub2.jpg", "PublicShot2", "F_PUB", "pub_tag", "P_PUB"),
+                mk("A_SEC", "0a/sec.jpg", "UltraPrivateSecretToken", "F_VAULT", "secret_tag", "P_SECRET"),
+            ],
+            "seed subset privacy test",
+        )
+        .unwrap();
+
+        {
+            let c = src.conn();
+            c.execute(
+                "INSERT INTO tag_groups (id, name) VALUES ('TG_PUB', 'PubGrp'), ('TG_SEC', 'SecretGrp')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO tag_group_members (group_id, tag_name_lower) VALUES ('TG_PUB', 'pub_tag'), ('TG_SEC', 'secret_tag')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO stacks (id, name, lead_asset_id, created_at_ms)
+                 VALUES ('ST_PUB', 'PubStack', 'A_PUB1', ?1),
+                        ('ST_SEC', 'SecretStack', 'A_SEC', ?1)",
+                params![now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO stack_members (stack_id, asset_id, position)
+                 VALUES ('ST_PUB', 'A_PUB1', 0), ('ST_PUB', 'A_PUB2', 1),
+                        ('ST_SEC', 'A_SEC', 0)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO moodboards (id, name, updated_at_ms)
+                 VALUES ('MB_PUB', 'PubBoard', ?1), ('MB_SEC', 'SecretBoard', ?1)",
+                params![now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO moodboard_nodes (id, board_id, asset_id, x, y, w, h, z_index, note)
+                 VALUES ('N_PUB', 'MB_PUB', 'A_PUB1', 0, 0, 100, 100, 1, 'ok'),
+                        ('N_SEC', 'MB_SEC', 'A_SEC', 0, 0, 100, 100, 1, 'confidential')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO smart_folders (id, name, conditions_json, updated_at_ms)
+                 VALUES ('SF_SEC', 'PrivateSmart', '[]', ?1)",
+                params![now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO workflow_kv (section, key, value_json, updated_at_ms)
+                 VALUES ('vault_folders', 'default', '[\"F_VAULT\"]', ?1),
+                        ('collected_source_urls', 'default', '{\"https://secret.local\":\"A_SEC\"}', ?1),
+                        ('shelf', 'default', '[\"A_SEC\"]', ?1),
+                        ('video_bookmarks', 'A_PUB1', '[{\"t\":1.5}]', ?1),
+                        ('video_bookmarks', 'A_SEC', '[{\"t\":9.9}]', ?1),
+                        ('watch_stats', 'A_PUB1', '{\"count\":2}', ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        drop(src);
+
+        // 1. Export ONLY `F_PUB` subset
+        let pack_rep = pack_trovelib_to_trovepack(
+            &src_lib,
+            &dst_pack,
+            TrovePackOptions {
+                folder_id: Some("F_PUB".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(pack_rep.ok);
+        assert!(pack_rep.subset);
+        assert_eq!(pack_rep.item_count, 2);
+        assert_eq!(pack_rep.folder_count, 2, "must keep ONLY F_PARENT + F_PUB, pruning F_VAULT");
+
+        let unpack_rep = unpack_trovepack_to_trovelib(
+            &dst_pack,
+            &unpacked_lib,
+            TroveUnpackOptions::default(),
+        )
+        .unwrap();
+        assert!(unpack_rep.ok);
+        assert_eq!(unpack_rep.item_count, 2);
+
+        let opened = Store::open_managed(&unpacked_lib).unwrap();
+        let c = opened.conn();
+
+        // Folders: ONLY F_PARENT and F_PUB (zero F_VAULT leakage)
+        let fids: Vec<String> = {
+            let mut s = c.prepare("SELECT id FROM folders ORDER BY id").unwrap();
+            s.query_map([], |r| r.get(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(fids, vec!["F_PARENT", "F_PUB"]);
+
+        // Tags & tag_groups pruned to public closure
+        let tnames: Vec<String> = {
+            let mut s = c.prepare("SELECT name_lower FROM tags ORDER BY name_lower").unwrap();
+            s.query_map([], |r| r.get(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(tnames, vec!["pub_tag"]);
+        let tg_ids: Vec<String> = {
+            let mut s = c.prepare("SELECT id FROM tag_groups ORDER BY id").unwrap();
+            s.query_map([], |r| r.get(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(tg_ids, vec!["TG_PUB"]);
+
+        // People, moodboards, stacks pruned to public closure
+        let pids: Vec<String> = {
+            let mut s = c.prepare("SELECT id FROM people ORDER BY id").unwrap();
+            s.query_map([], |r| r.get(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(pids, vec!["P_PUB"]);
+        let mb_ids: Vec<String> = {
+            let mut s = c.prepare("SELECT id FROM moodboards ORDER BY id").unwrap();
+            s.query_map([], |r| r.get(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(mb_ids, vec!["MB_PUB"]);
+        let st_ids: Vec<String> = {
+            let mut s = c.prepare("SELECT id FROM stacks ORDER BY id").unwrap();
+            s.query_map([], |r| r.get(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(st_ids, vec!["ST_PUB"]);
+
+        // Strict workflow_kv allowlist: ZERO vault_folders / shelf / collected_source_urls / A_SEC!
+        let kv_pairs: Vec<(String, String)> = {
+            let mut s = c
+                .prepare("SELECT section, key FROM workflow_kv ORDER BY section, key")
+                .unwrap();
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            kv_pairs,
+            vec![
+                ("video_bookmarks".to_string(), "A_PUB1".to_string()),
+                ("watch_stats".to_string(), "A_PUB1".to_string()),
+            ],
+            "workflow_kv must allowlist ONLY exported asset video_bookmarks/watch_stats (0 vault_folders leakage)"
+        );
+
+        // Undo log, smart_folders, and pruned FTS tokens must be completely absent
+        let undo_cnt: i64 = c.query_row("SELECT COUNT(*) FROM undo_log", [], |r| r.get(0)).unwrap();
+        let sf_cnt: i64 = c.query_row("SELECT COUNT(*) FROM smart_folders", [], |r| r.get(0)).unwrap();
+        assert_eq!(undo_cnt, 0);
+        assert_eq!(sf_cnt, 0);
+        if opened.has_fts_index() {
+            let sec_hits = opened
+                .fts_search_ids(&["UltraPrivateSecretToken"])
+                .unwrap()
+                .unwrap_or_default();
+            assert!(sec_hits.is_empty(), "pruned asset tokens must not linger in fts_assets");
+        }
+        drop(opened);
+
+        // 2. Cloud-evicted gate: replace a media file with a legacy `.icloud` placeholder -> fail closed!
+        fs::remove_file(src_lib.join("media/0a/pub1.jpg")).unwrap();
+        fs::write(src_lib.join("media/0a/.pub1.jpg.icloud"), b"evicted-placeholder").unwrap();
+        let evicted_pack = base.join("ShouldFailEvicted.trovepack");
+        let err = pack_trovelib_to_trovepack(
+            &src_lib,
+            &evicted_pack,
+            TrovePackOptions {
+                folder_id: Some("F_PUB".into()),
+                ..Default::default()
+            },
+        )
+        .expect_err("must fail-closed when packing cloud-evicted media file");
+        assert!(
+            err.to_string().contains("cloud-evicted"),
+            "unexpected error: {err}"
+        );
+        assert!(!evicted_pack.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

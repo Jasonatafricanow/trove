@@ -1,5 +1,6 @@
-/* Trove 采集 v2 —— content script 入口：右键菜单、快捷键与页面元信息桥接。
- * 拖拽在 drag.js 里（D8：不依赖原生 dragstart），截图在 capture.js 里。
+/* Trove 采集 v4 —— content script 入口：右键菜单、快捷键与页面元信息桥接。
+ * 拖拽在 drag.js（D8：不依赖原生 dragstart），截图/滚屏长图在 capture.js，
+ * 单页归档在 archive.js，纯净 Reader Markdown 摘录在 reader.js，色板在 palette.js。
  */
 (function () {
   'use strict';
@@ -9,7 +10,11 @@
   const tr = T.t || function (k, fb) { return fb !== undefined ? String(fb) : String(k || ''); };
 
   let lastTarget = null;
-  window.addEventListener('contextmenu', function (e) { lastTarget = e.target; }, true);
+  let lastContextPoint = null;
+  window.addEventListener('contextmenu', function (e) {
+    lastTarget = e.target;
+    lastContextPoint = { x: e.clientX, y: e.clientY };
+  }, true);
 
   chrome.runtime.onMessage.addListener(function (msg, sender, reply) {
     if (!msg || !msg.type) return false;
@@ -35,6 +40,35 @@
         function (e) { reply({ ok: false, error: String((e && e.message) || e) }); }
       );
       return true;
+    }
+    if (msg.type === 'trove:reader-markdown') {
+      if (!T.enabled) { reply({ ok: false, off: true }); return false; }
+      if (!T.collectReaderMarkdown) { reply({ ok: false, error: tr('errReaderModuleMissing', 'Reader Markdown module not loaded') }); return false; }
+      T.collectReaderMarkdown(msg).then(
+        function (r) { reply(r); },
+        function (e) { reply({ ok: false, error: String((e && e.message) || e) }); }
+      );
+      return true;
+    }
+    if (msg.type === 'trove:capture-video-frame') {
+      if (!T.enabled) { reply({ ok: false, off: true }); return false; }
+      if (!T.captureCurrentVideoFrame) { reply({ ok: false, error: tr('errVideoModuleMissing', 'Video capture module not loaded') }); return false; }
+      T.captureCurrentVideoFrame({
+        el: msg.fromContext ? lastTarget : null,
+        point: msg.fromContext ? lastContextPoint : null,
+        folderId: msg.folderId,
+        tags: msg.tags
+      }).then(
+        function (r) { reply(r); },
+        function (e) { reply({ ok: false, error: String((e && e.message) || e) }); }
+      );
+      return true;
+    }
+    if (msg.type === 'trove:capture-fullpage') {
+      if (!T.enabled) { reply({ ok: false, off: true }); return false; }
+      if (!T.startFullPageCapture) { reply({ ok: false, error: tr('errCaptureModuleMissing', 'Capture module not loaded') }); return false; }
+      reply(T.startFullPageCapture(msg));
+      return false;
     }
     if (msg.type === 'trove:extract-palette') {
       if (!T.enabled) { reply({ ok: false, off: true }); return false; }

@@ -565,7 +565,7 @@ struct LUTLensTopBarView: View {
         .onAppear {
             lutLens.restorePersistedPreferencesIfNeeded(from: appState)
         }
-        .onChange(of: appState.libraryPath) { _, _ in
+        .troveOnChange(of: appState.libraryPath) { _, _ in
             lutLens.restorePersistedPreferencesIfNeeded(from: appState)
         }
         .onDisappear {

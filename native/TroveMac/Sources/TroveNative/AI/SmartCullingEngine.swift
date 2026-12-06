@@ -25,6 +25,23 @@ struct SmartCullingMetrics: Codable, Hashable, Sendable {
         if isUtility { out.append("截图/实用图") }
         return out
     }
+
+    /// Maps Smart Culling metrics onto the v0.9.5 `asset_quality.batch_upsert` bridge DTO.
+    var blurScoreNormalized: Float {
+        let raw = 1.0 - sharpnessScore
+        return max(0.0, min(1.0, (raw * 1000).rounded() / 1000))
+    }
+
+    func toAssetQualityInput() -> AssetQualityUpsertInput {
+        AssetQualityUpsertInput(
+            assetId: itemId,
+            aestheticScore: aestheticNormalized,
+            isUtility: isUtility,
+            blurScore: blurScoreNormalized,
+            eyesClosed: isEyesClosed,
+            sharpScore: sharpnessScore
+        )
+    }
 }
 
 struct SmartBurstGroup: Identifiable, Codable, Hashable, Sendable {
@@ -63,12 +80,21 @@ private struct SmartCullingCacheDoc: Codable, Sendable {
     var updatedAt: TimeInterval
 }
 
-/// Zero-download (0 MB weights) macOS 15+ AI Smart Culling Engine powered by Apple Vision
-/// (`CalculateImageAestheticsScoresRequest` + Rev 3 Face Eye-Aspect-Ratio blink detection)
-/// and Accelerate Laplacian/high-frequency blur scoring + burst group Best Shot selection.
+/// Zero-download (0 MB weights) AI Smart Culling Engine powered by Apple Vision
+/// (macOS 15+ `CalculateImageAestheticsScoresRequest` + Rev 3 Face Eye-Aspect-Ratio blink detection,
+/// with calibrated sharpness + EAR fallback on macOS 13–14) and Accelerate Laplacian/high-frequency
+/// blur scoring + burst group Best Shot selection.
 @MainActor
 final class SmartCullingEngine: ObservableObject {
     static let shared = SmartCullingEngine()
+
+    /// True on macOS 15+ where Apple Vision's native `CalculateImageAestheticsScoresRequest` is available.
+    nonisolated static var supportsNativeAesthetics: Bool {
+        if #available(macOS 15.0, *) {
+            return true
+        }
+        return false
+    }
 
     @Published private(set) var metricsByItemId: [String: SmartCullingMetrics] = [:]
     @Published private(set) var burstGroups: [SmartBurstGroup] = []
@@ -208,6 +234,42 @@ final class SmartCullingEngine: ObservableObject {
         burstGroups.contains { $0.bestItemId == itemId }
     }
 
+    /// Persists quality metrics into SQLite `asset_quality` (+ sparse RAM `#78 bit 7` index) in bounded chunks.
+    /// Silently no-ops on Eagle Legacy or read-only libraries.
+    @discardableResult
+    nonisolated static func persistQualityBatchToSQLite(
+        _ metrics: [SmartCullingMetrics],
+        lib: TroveLibraryHandle,
+        isSQLiteLibrary: Bool
+    ) -> Int {
+        guard isSQLiteLibrary, lib.isWritable, !metrics.isEmpty else { return 0 }
+        let chunkSize = 256
+        var totalUpserted = 0
+        var offset = 0
+        while offset < metrics.count {
+            let end = min(metrics.count, offset + chunkSize)
+            let batch = metrics[offset..<end].map { $0.toAssetQualityInput() }
+            if let n = lib.batchUpsertAssetQuality(batch) {
+                totalUpserted += n
+            }
+            offset = end
+        }
+        return totalUpserted
+    }
+
+    /// Backfills all cached quality metrics for the currently open library into SQLite `asset_quality`.
+    func syncCachedMetricsToLibrary(appState: AppState) {
+        guard let lib = appState.libHandle,
+              appState.libraryKind != .eagleLegacy,
+              lib.isWritable,
+              !metricsByItemId.isEmpty
+        else { return }
+        let snapshot = Array(metricsByItemId.values)
+        Task.detached(priority: .utility) {
+            _ = Self.persistQualityBatchToSQLite(snapshot, lib: lib, isSQLiteLibrary: true)
+        }
+    }
+
     func diskUsageBytes() -> Int64 {
         guard let dir = cacheFileURL?.deletingLastPathComponent() else { return 0 }
         return AIModelManager.directorySize(dir)
@@ -275,6 +337,13 @@ final class SmartCullingEngine: ObservableObject {
         guard let result, appState.libHandle === lib, generation == capturedGen else { return nil }
         metricsByItemId[brief.id] = result
         lastAnalyzedAt = Date().timeIntervalSince1970
+        let isSQLiteLib = (appState.libraryKind != .eagleLegacy)
+        if isSQLiteLib && lib.isWritable {
+            let metricToSync = result
+            Task.detached(priority: .utility) {
+                _ = Self.persistQualityBatchToSQLite([metricToSync], lib: lib, isSQLiteLibrary: true)
+            }
+        }
         if let targetFile, isCacheLoadedForCurrentLibrary {
             let doc = SmartCullingCacheDoc(
                 version: 1,
@@ -326,16 +395,19 @@ final class SmartCullingEngine: ObservableObject {
     ) async -> SmartCullingMetrics? {
         guard let cg = AICoreMLSupport.loadCGImage(path: imagePath, maxSide: 1024) else { return nil }
 
-        // 1. Native macOS 15+ Apple Vision Aesthetics & Utility Classifier (0 MB weights)
+        // 1. Native macOS 15+ Apple Vision Aesthetics & Utility Classifier (0 MB weights).
+        // On macOS 13–14, skip gracefully and re-weight sharpness + eye EAR in step 4.
         var overallScore: Float = 0.0
         var isUtility = false
-        do {
-            let aesReq = CalculateImageAestheticsScoresRequest()
-            let obs = try await aesReq.perform(on: cg)
-            overallScore = obs.overallScore
-            isUtility = obs.isUtility
-        } catch {
-            // Non-fatal fallback: keep neutral aesthetics score and still compute blur + blink.
+        if #available(macOS 15.0, *) {
+            do {
+                let aesReq = CalculateImageAestheticsScoresRequest()
+                let obs = try await aesReq.perform(on: cg)
+                overallScore = obs.overallScore
+                isUtility = obs.isUtility
+            } catch {
+                // Non-fatal fallback: keep neutral aesthetics score and still compute blur + blink.
+            }
         }
         let aestheticNorm = max(0.0, min(1.0, (overallScore + 1.0) * 0.5))
 
@@ -355,7 +427,15 @@ final class SmartCullingEngine: ObservableObject {
             }
             return 0.85
         }()
-        var composite = 0.48 * aestheticNorm + 0.37 * sharpness + 0.15 * eyeFactor
+        var composite: Float
+        if #available(macOS 15.0, *) {
+            // Preserve exact macOS 15+ composite calibration (0.48 aesthetics + 0.37 sharpness + 0.15 eyeFactor).
+            composite = 0.48 * aestheticNorm + 0.37 * sharpness + 0.15 * eyeFactor
+        } else {
+            // macOS 13–14 fallback: re-normalize sharpness & eye EAR weights (0.37/0.52 ≈ 0.71, 0.15/0.52 ≈ 0.29)
+            // so burst Best Shot selection stays well-calibrated without native Vision Aesthetics.
+            composite = 0.71 * sharpness + 0.29 * eyeFactor
+        }
         if eyeEval.isEyesClosed { composite -= 0.32 }
         if isBlurry { composite -= 0.22 }
         if isUtility { composite -= 0.20 }
@@ -574,10 +654,11 @@ final class SmartCullingEngine: ObservableObject {
         let saveURL = cacheFileURL
         let existingMetrics = metricsByItemId
         let restrictedAIFolders = appState.restrictedAIFolderIds()
+        let isSQLiteLib = (appState.libraryKind != .eagleLegacy)
         let blurTh = blurThreshold
         let earTh = closedEyeEARThreshold
         let burstWin = burstWindowSeconds
-        let semSnap = appState.semanticEngine.matrixSnapshot()
+        let semReader = appState.semanticEngine.vectorReadSnapshot()
         let fpSnap = appState.vision.featurePrintMatrixSnapshot()
 
         isAnalyzing = true
@@ -634,7 +715,15 @@ final class SmartCullingEngine: ObservableObject {
                     if limit > 0 && candidates.count >= cap {
                         return
                     }
-                    let rawTime = brief.btime ?? brief.mtime ?? 0
+                    // Prefer EXIF capture timestamp (`taken_at_ms`) for true camera burst clustering,
+                    // falling back to library birth/modification time when EXIF capture time is absent.
+                    let exifTakenAtMs = lib.itemExif(itemIdx: idx)?.takenAtMs
+                    let rawTime: Int64 = {
+                        if let taken = exifTakenAtMs, taken > 0 {
+                            return taken
+                        }
+                        return brief.btime ?? brief.mtime ?? 0
+                    }()
                     // Normalize ms/ns epoch timestamps into seconds.
                     let tsSec: Double = {
                         if rawTime > 1_000_000_000_000_000 { return Double(rawTime) / 1_000_000_000.0 }
@@ -683,6 +772,8 @@ final class SmartCullingEngine: ObservableObject {
                 var done = total - todo.count
                 let initialDone = done
                 var newlyEvaluated = 0
+                var pendingSQLiteBatch: [SmartCullingMetrics] = []
+                pendingSQLiteBatch.reserveCapacity(64)
 
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == gen else { return }
@@ -715,6 +806,13 @@ final class SmartCullingEngine: ObservableObject {
                         if let m = maybeMetric {
                             merged[m.itemId] = m
                             newlyEvaluated += 1
+                            if isSQLiteLib && lib.isWritable {
+                                pendingSQLiteBatch.append(m)
+                                if pendingSQLiteBatch.count >= 64 {
+                                    _ = Self.persistQualityBatchToSQLite(pendingSQLiteBatch, lib: lib, isSQLiteLibrary: true)
+                                    pendingSQLiteBatch.removeAll(keepingCapacity: true)
+                                }
+                            }
                         }
                         done += 1
 
@@ -737,7 +835,21 @@ final class SmartCullingEngine: ObservableObject {
                     }
                 )
 
-                // Detect Burst Groups & Best Shots across analyzed candidates
+                if isSQLiteLib && lib.isWritable {
+                    if !pendingSQLiteBatch.isEmpty {
+                        _ = Self.persistQualityBatchToSQLite(pendingSQLiteBatch, lib: lib, isSQLiteLibrary: true)
+                        pendingSQLiteBatch.removeAll(keepingCapacity: false)
+                    } else if newlyEvaluated == 0 && !candidates.isEmpty {
+                        // Backfill previously cached JSON-only metrics into SQLite `asset_quality` on re-run.
+                        let reused = candidates.compactMap { merged[$0.id] }
+                        _ = Self.persistQualityBatchToSQLite(reused, lib: lib, isSQLiteLibrary: true)
+                    }
+                }
+
+                // Detect Burst Groups & Best Shots across analyzed candidates.
+                // Fetch SigLIP 2 vectors directly from Rust mmap/WAL `VecIndex` (or in-memory/legacy fallback)
+                // scoped strictly to `candidates` so burst clustering stays active without full-library RAM bloat.
+                let semSnap = semReader.vectorMatrix(for: candidates.map(\.id))
                 let bursts = Self.detectBurstGroups(
                     candidates: candidates.map { ($0.id, $0.timestampSec, $0.aspectRatio) },
                     metrics: merged,

@@ -206,6 +206,28 @@ struct LibrarySummarySnapshot: Equatable {
     }
 }
 
+enum QuickJumpLaunchMode: String, Equatable, Sendable {
+    case standard
+    case quickFileFolder
+    case quickTag
+}
+
+/// Snapshot of search, structured filters, workspace lens, and cloud filter captured alongside
+/// each `navHistory` scope entry so `⌘[` / `⌘]` restores the full browsing state cleanly.
+struct NavigationQuerySnapshot: Equatable {
+    var searchText: String
+    var filters: ActiveFilters
+    var activeLens: WorkspaceLens
+    var cloudFilterMode: CloudFilterMode
+
+    static let empty = NavigationQuerySnapshot(
+        searchText: "",
+        filters: ActiveFilters(),
+        activeLens: .autoAdaptive,
+        cloudFilterMode: .all
+    )
+}
+
 @MainActor
 final class AppState: ObservableObject {
     enum AIStudioTab: String, CaseIterable, Identifiable, Hashable, Sendable {
@@ -282,6 +304,11 @@ final class AppState: ObservableObject {
         didSet {
             if oldValue != libraryPath {
                 peopleBrowseState.reset()
+                showDSLAssistPopover = false
+                activeWorkspacePresetId = nil
+                navQuerySnapshots = [.empty]
+                loadRecentSearchesForCurrentLibrary()
+                loadWorkspacePresetsForCurrentLibrary()
             }
         }
     }
@@ -449,7 +476,20 @@ final class AppState: ObservableObject {
     @Published var currentFacets: QueryFacets = .empty
     @Published var showFilterBar: Bool = false
     @Published var showAdvancedFilterDrawer: Bool = false
-    @Published var showQuickJump: Bool = false
+    @Published var showQuickJump: Bool = false {
+        didSet {
+            if !showQuickJump && quickJumpLaunchMode != .standard {
+                quickJumpLaunchMode = .standard
+            }
+        }
+    }
+    @Published var quickJumpLaunchMode: QuickJumpLaunchMode = .standard
+    @Published var showShortcutCheatSheet: Bool = false
+    @Published var showDSLAssistPopover: Bool = false
+    @Published var recentSearches: [String] = []
+    @Published var workspacePresets: [WorkspaceScenePreset] = []
+    @Published var activeWorkspacePresetId: String? = nil
+    @Published var preferredSidebarVisible: Bool? = nil
     @Published var showViewOptions: Bool = false
     @Published var showShelf: Bool = false
     @Published var shelfItemIds: [String] = []
@@ -714,7 +754,10 @@ final class AppState: ObservableObject {
     }
     var navHistory: [SidebarScope] = [.all]
     var navScrollAnchors: [(itemIdx: UInt32, offsetY: Float)?] = [nil]
+    var navQuerySnapshots: [NavigationQuerySnapshot] = [.empty]
     var navCursor: Int = 0
+    var isRestoringNavigationSnapshot: Bool = false
+    var navSnapshotPushDebounceTask: Task<Void, Never>?
     let writeQueue = DispatchQueue(label: "com.trove.native.write", qos: .userInitiated)
     var inspectorLoadTask: Task<Void, Never>?
     var inspectorPreviewTask: Task<Void, Never>?
@@ -788,7 +831,7 @@ final class AppState: ObservableObject {
         {
             self.doubleClickOpenAction = act
         }
-        if let dev = MTLCreateSystemDefaultDevice() {
+        if let dev = TroveMetalCapabilities.sharedDevice {
             self.mediaPipeline = MediaDecodePipeline(device: dev, diskCacheDir: TrovePaths.nativeThumbCacheDir())
         } else {
             self.mediaPipeline = nil
@@ -871,6 +914,7 @@ final class AppState: ObservableObject {
         }
 
         loadRecentLibraries()
+        loadWorkspacePresetsForCurrentLibrary()
         fontLensState.onRenderParamsChanged = { [weak self] in
             self?.wallView?.requestRender()
         }
@@ -909,6 +953,8 @@ final class AppState: ObservableObject {
         flushRecentLibrariesSync()
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
+        navSnapshotPushDebounceTask?.cancel()
+        navSnapshotPushDebounceTask = nil
         asyncQueryTask?.cancel()
         asyncQueryTask = nil
         semanticSearchTask?.cancel()
@@ -1033,7 +1079,11 @@ final class AppState: ObservableObject {
     }
 
     func toggleInspector() {
-        if !NSApp.sendAction(#selector(NSSplitViewController.toggleInspector(_:)), to: nil, from: nil) {
+        if #available(macOS 14.0, *) {
+            if !NSApp.sendAction(#selector(NSSplitViewController.toggleInspector(_:)), to: nil, from: nil) {
+                inspector.isPresented.toggle()
+            }
+        } else {
             inspector.isPresented.toggle()
         }
     }
@@ -1545,7 +1595,7 @@ final class AppState: ObservableObject {
         if !(NSApp?.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) ?? false) {
             _ = NSApp?.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
         }
-        NSApp?.activate()
+        NSApp?.troveActivate()
     }
 
     func showToast(_ message: String) {
@@ -1786,6 +1836,9 @@ final class AppState: ObservableObject {
             saveDisplayOptionsIfAllowed()
         }
         pendingScrollAnchor = wallView?.captureScrollAnchor()
+        if !isRestoringNavigationSnapshot {
+            recordNavigationStateSnapshot(captureScrollAnchor: true)
+        }
         let fontFilterChanged = fontLensState.hasActiveFontFilters && (prevResolved == .fontTryoutWall || lensState.resolvedLens == .fontTryoutWall)
         let videoFilterChanged = videoLensState.isAnyFilterActive && (prevResolved == .videoWall || lensState.resolvedLens == .videoWall)
         if fontFilterChanged || videoFilterChanged {
@@ -1795,11 +1848,76 @@ final class AppState: ObservableObject {
         }
     }
 
+    func currentNavigationQuerySnapshot() -> NavigationQuerySnapshot {
+        NavigationQuerySnapshot(
+            searchText: searchText,
+            filters: filters,
+            activeLens: lensState.activeLens,
+            cloudFilterMode: cloudFilterMode
+        )
+    }
+
     private func syncNavScrollAnchorsCount() {
+        if navHistory.isEmpty {
+            navHistory = [.all]
+            navCursor = 0
+        }
         if navScrollAnchors.count < navHistory.count {
             navScrollAnchors.append(contentsOf: repeatElement(nil, count: navHistory.count - navScrollAnchors.count))
         } else if navScrollAnchors.count > navHistory.count {
             navScrollAnchors.removeLast(navScrollAnchors.count - navHistory.count)
+        }
+        if navQuerySnapshots.count < navHistory.count {
+            let fill = currentNavigationQuerySnapshot()
+            navQuerySnapshots.append(contentsOf: repeatElement(fill, count: navHistory.count - navQuerySnapshots.count))
+        } else if navQuerySnapshots.count > navHistory.count {
+            navQuerySnapshots.removeLast(navQuerySnapshots.count - navHistory.count)
+        }
+        navCursor = max(0, min(navHistory.count - 1, navCursor))
+    }
+
+    /// Captures the live `(scope, searchText, filters, activeLens, cloudFilterMode)` into `⌘[` / `⌘]`
+    /// navigation history when any dimension has changed relative to the current cursor entry.
+    func recordNavigationStateSnapshot(captureScrollAnchor: Bool = true) {
+        guard !isRestoringNavigationSnapshot, libHandle != nil else { return }
+        syncNavScrollAnchorsCount()
+        let nextSnap = currentNavigationQuerySnapshot()
+        if navHistory[navCursor] == scope && navQuerySnapshots[navCursor] == nextSnap {
+            if captureScrollAnchor, !scope.isNonWallScope {
+                navScrollAnchors[navCursor] = wallView?.captureScrollAnchor()
+            }
+            return
+        }
+        if captureScrollAnchor, !scope.isNonWallScope {
+            navScrollAnchors[navCursor] = wallView?.captureScrollAnchor()
+        }
+        if navCursor < navHistory.count - 1 {
+            navHistory.removeSubrange((navCursor + 1)..<navHistory.count)
+            navScrollAnchors.removeSubrange((navCursor + 1)..<navScrollAnchors.count)
+            navQuerySnapshots.removeSubrange((navCursor + 1)..<navQuerySnapshots.count)
+        }
+        navHistory.append(scope)
+        navScrollAnchors.append(nil)
+        navQuerySnapshots.append(nextSnap)
+        if navHistory.count > 40 {
+            navHistory.removeFirst()
+            navScrollAnchors.removeFirst()
+            navQuerySnapshots.removeFirst()
+        }
+        navCursor = navHistory.count - 1
+        updateNavFlags()
+    }
+
+    func scheduleNavigationStateSnapshotCommit(delayNs: UInt64 = 550_000_000) {
+        guard !isRestoringNavigationSnapshot, libHandle != nil else { return }
+        navSnapshotPushDebounceTask?.cancel()
+        navSnapshotPushDebounceTask = Task { @MainActor [weak self] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.navSnapshotPushDebounceTask = nil
+            self.recordNavigationStateSnapshot(captureScrollAnchor: true)
         }
     }
 
@@ -1819,6 +1937,8 @@ final class AppState: ObservableObject {
         asyncQueryTask = nil
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
+        navSnapshotPushDebounceTask?.cancel()
+        navSnapshotPushDebounceTask = nil
         semanticSearchTask?.cancel()
         semanticSearchTask = nil
         queryGeneration &+= 1
@@ -1842,8 +1962,11 @@ final class AppState: ObservableObject {
         }
 
         syncNavScrollAnchorsCount()
-        if pushHistory, !previousScope.isNonWallScope, navCursor >= 0, navCursor < navScrollAnchors.count {
-            navScrollAnchors[navCursor] = wallView?.captureScrollAnchor()
+        if pushHistory, navCursor >= 0, navCursor < navHistory.count {
+            if !previousScope.isNonWallScope {
+                navScrollAnchors[navCursor] = wallView?.captureScrollAnchor()
+            }
+            navQuerySnapshots[navCursor] = currentNavigationQuerySnapshot()
         }
         if next == .moodboards && previousScope != .moodboards {
             capturePreservedLibrarySelection()
@@ -1852,18 +1975,23 @@ final class AppState: ObservableObject {
         }
         scope = next
         let prevResolved = lensState.resolvedLens
-        lensState.applyScopeChange(next, fallbackLayoutMode: layoutMode)
+        if !isRestoringNavigationSnapshot {
+            lensState.applyScopeChange(next, fallbackLayoutMode: layoutMode)
+        }
         releaseLensCachesIfExited(from: prevResolved, to: lensState.resolvedLens)
         if pushHistory {
             if navCursor < navHistory.count - 1 {
                 navHistory.removeSubrange((navCursor + 1)..<navHistory.count)
                 navScrollAnchors.removeSubrange((navCursor + 1)..<navScrollAnchors.count)
+                navQuerySnapshots.removeSubrange((navCursor + 1)..<navQuerySnapshots.count)
             }
             navHistory.append(next)
             navScrollAnchors.append(nil)
+            navQuerySnapshots.append(currentNavigationQuerySnapshot())
             if navHistory.count > 40 {
                 navHistory.removeFirst()
                 navScrollAnchors.removeFirst()
+                navQuerySnapshots.removeFirst()
             }
             navCursor = navHistory.count - 1
             updateNavFlags()
@@ -1895,27 +2023,69 @@ final class AppState: ObservableObject {
     }
 
     func navBack() {
-        guard navCursor > 0 else { return }
         syncNavScrollAnchorsCount()
+        guard navCursor > 0 else { return }
         if !scope.isNonWallScope && navCursor < navScrollAnchors.count {
             navScrollAnchors[navCursor] = wallView?.captureScrollAnchor()
         }
+        navQuerySnapshots[navCursor] = currentNavigationQuerySnapshot()
         navCursor -= 1
         updateNavFlags()
-        let savedAnchor = (navCursor >= 0 && navCursor < navScrollAnchors.count) ? navScrollAnchors[navCursor] : nil
-        setScope(navHistory[navCursor], pushHistory: false, restoredScrollAnchor: savedAnchor)
+        restoreNavigationHistoryEntry(at: navCursor)
     }
 
     func navForward() {
-        guard navCursor + 1 < navHistory.count else { return }
         syncNavScrollAnchorsCount()
+        guard navCursor + 1 < navHistory.count else { return }
         if !scope.isNonWallScope && navCursor >= 0 && navCursor < navScrollAnchors.count {
             navScrollAnchors[navCursor] = wallView?.captureScrollAnchor()
         }
+        navQuerySnapshots[navCursor] = currentNavigationQuerySnapshot()
         navCursor += 1
         updateNavFlags()
-        let savedAnchor = (navCursor >= 0 && navCursor < navScrollAnchors.count) ? navScrollAnchors[navCursor] : nil
-        setScope(navHistory[navCursor], pushHistory: false, restoredScrollAnchor: savedAnchor)
+        restoreNavigationHistoryEntry(at: navCursor)
+    }
+
+    private func restoreNavigationHistoryEntry(at index: Int) {
+        guard index >= 0, index < navHistory.count else { return }
+        syncNavScrollAnchorsCount()
+        navSnapshotPushDebounceTask?.cancel()
+        navSnapshotPushDebounceTask = nil
+        let targetScope = navHistory[index]
+        let targetSnap = navQuerySnapshots[index]
+        let savedAnchor = navScrollAnchors[index]
+
+        isRestoringNavigationSnapshot = true
+        defer { isRestoringNavigationSnapshot = false }
+
+        if filters != targetSnap.filters {
+            filters = targetSnap.filters
+        }
+        if cloudFilterMode != targetSnap.cloudFilterMode {
+            cloudFilterMode = targetSnap.cloudFilterMode
+        }
+        if searchText != targetSnap.searchText {
+            searchText = targetSnap.searchText
+        }
+        if !targetSnap.searchText.trimmingCharacters(in: .whitespaces).hasPrefix("~"),
+           searchMode == .semantic
+        {
+            searchMode = .keyword
+        }
+        let prevResolved = lensState.resolvedLens
+        if lensState.activeLens != targetSnap.activeLens {
+            lensState.setLens(targetSnap.activeLens, for: targetScope, fallbackLayoutMode: layoutMode, persist: false)
+        } else {
+            lensState.applyScopeChange(targetScope, fallbackLayoutMode: layoutMode)
+        }
+        releaseLensCachesIfExited(from: prevResolved, to: lensState.resolvedLens)
+
+        if scope != targetScope {
+            setScope(targetScope, pushHistory: false, restoredScrollAnchor: savedAnchor)
+        } else if !targetScope.isNonWallScope {
+            pendingScrollAnchor = savedAnchor
+            runQueryAndLayout()
+        }
     }
 
     func updateNavFlags() {
@@ -1938,13 +2108,16 @@ final class AppState: ObservableObject {
         }
         var dedupHistory: [SidebarScope] = []
         var dedupAnchors: [(itemIdx: UInt32, offsetY: Float)?] = []
+        var dedupSnaps: [NavigationQuerySnapshot] = []
         dedupHistory.reserveCapacity(navHistory.count)
         dedupAnchors.reserveCapacity(navScrollAnchors.count)
+        dedupSnaps.reserveCapacity(navQuerySnapshots.count)
         var nextCursor = 0
         for idx in navHistory.indices {
             let sc = navHistory[idx]
             let anc = navScrollAnchors[idx]
-            if let last = dedupHistory.last, last == sc {
+            let snp = navQuerySnapshots[idx]
+            if let last = dedupHistory.last, last == sc, let lastSnap = dedupSnaps.last, lastSnap == snp {
                 if idx <= navCursor {
                     dedupAnchors[dedupAnchors.count - 1] = anc ?? dedupAnchors[dedupAnchors.count - 1]
                 }
@@ -1954,6 +2127,7 @@ final class AppState: ObservableObject {
             } else {
                 dedupHistory.append(sc)
                 dedupAnchors.append(anc)
+                dedupSnaps.append(snp)
                 if idx == navCursor {
                     nextCursor = dedupHistory.count - 1
                 }
@@ -1962,10 +2136,12 @@ final class AppState: ObservableObject {
         if dedupHistory.isEmpty {
             dedupHistory = [.all]
             dedupAnchors = [nil]
+            dedupSnaps = [.empty]
             nextCursor = 0
         }
         navHistory = dedupHistory
         navScrollAnchors = dedupAnchors
+        navQuerySnapshots = dedupSnaps
         navCursor = max(0, min(navHistory.count - 1, nextCursor))
         updateNavFlags()
 
@@ -1990,8 +2166,10 @@ final class AppState: ObservableObject {
 
         var prunedHistory: [SidebarScope] = []
         var prunedAnchors: [(itemIdx: UInt32, offsetY: Float)?] = []
+        var prunedSnaps: [NavigationQuerySnapshot] = []
         prunedHistory.reserveCapacity(navHistory.count)
         prunedAnchors.reserveCapacity(navScrollAnchors.count)
+        prunedSnaps.reserveCapacity(navQuerySnapshots.count)
         var nextCursor = 0
 
         for idx in navHistory.indices {
@@ -2000,7 +2178,8 @@ final class AppState: ObservableObject {
                 continue
             }
             let anc = navScrollAnchors[idx]
-            if let last = prunedHistory.last, last == sc {
+            let snp = navQuerySnapshots[idx]
+            if let last = prunedHistory.last, last == sc, let lastSnap = prunedSnaps.last, lastSnap == snp {
                 if idx <= navCursor {
                     prunedAnchors[prunedAnchors.count - 1] = anc ?? prunedAnchors[prunedAnchors.count - 1]
                     nextCursor = prunedHistory.count - 1
@@ -2008,6 +2187,7 @@ final class AppState: ObservableObject {
             } else {
                 prunedHistory.append(sc)
                 prunedAnchors.append(anc)
+                prunedSnaps.append(snp)
                 if idx <= navCursor {
                     nextCursor = prunedHistory.count - 1
                 }
@@ -2017,11 +2197,13 @@ final class AppState: ObservableObject {
         if prunedHistory.isEmpty {
             prunedHistory = [.all]
             prunedAnchors = [nil]
+            prunedSnaps = [.empty]
             nextCursor = 0
         }
 
         navHistory = prunedHistory
         navScrollAnchors = prunedAnchors
+        navQuerySnapshots = prunedSnaps
         navCursor = max(0, min(navHistory.count - 1, nextCursor))
         updateNavFlags()
 
@@ -2091,16 +2273,26 @@ final class AppState: ObservableObject {
             if case .folder(let fid) = scope, hidden.contains(fid) {
                 scope = .all
                 syncNavScrollAnchorsCount()
-                let paired = zip(navHistory, navScrollAnchors).filter { sc, _ in
-                    if case .folder(let id) = sc { return !hidden.contains(id) }
-                    return true
+                var keptHistory: [SidebarScope] = []
+                var keptAnchors: [(itemIdx: UInt32, offsetY: Float)?] = []
+                var keptSnaps: [NavigationQuerySnapshot] = []
+                for idx in navHistory.indices {
+                    let sc = navHistory[idx]
+                    if case .folder(let id) = sc, hidden.contains(id) {
+                        continue
+                    }
+                    keptHistory.append(sc)
+                    keptAnchors.append(navScrollAnchors[idx])
+                    keptSnaps.append(navQuerySnapshots[idx])
                 }
-                if paired.isEmpty {
+                if keptHistory.isEmpty {
                     navHistory = [.all]
                     navScrollAnchors = [nil]
+                    navQuerySnapshots = [.empty]
                 } else {
-                    navHistory = paired.map(\.0)
-                    navScrollAnchors = paired.map(\.1)
+                    navHistory = keptHistory
+                    navScrollAnchors = keptAnchors
+                    navQuerySnapshots = keptSnaps
                 }
                 navCursor = max(0, min(navHistory.count - 1, navCursor))
                 updateNavFlags()

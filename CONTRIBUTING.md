@@ -10,19 +10,20 @@ Thank you for contributing to Trove. Whether you are fixing a subtle edge case, 
 
 | Path | Scope |
 | --- | --- |
-| `native/TroveMac/` | macOS 15+ Apple Silicon native client in Swift and Metal, pure Command Line Tools compatible |
-| `trove-rs/` | 11-crate Rust engine, `trove` CLI, `trove-server` HTTP API, `trove-mcp`, and `trove-ffi` C-ABI |
-| `extension/` | Chromium Manifest V3 web clipper in plain ES and CSS with zero build step |
-| `tools/` | Build, packaging, SSoT checks, and tiered verification gates |
+| `native/TroveMac/` | Native macOS client in Swift and Metal (`arm64` macOS 15+ & `x86_64` macOS 13+), pure Command Line Tools compatible |
+| `trove-rs/` | 11-crate Rust engine, bundled `trove` CLI, `trove-server` HTTP API, `trove-mcp`, and `trove-ffi` C-ABI |
+| `extension/` | Chromium Manifest V3 web clipper v4 in plain ES and CSS with zero build step (21 site adapters) |
+| `integrations/raycast/` | Official 3-command Raycast extension backed by bundled `trove` CLI & `trove://` |
+| `tools/` | Build, dual-arch packaging, SSoT checks, and tiered verification gates |
 | `src/` | Legacy Python / Web / Electron prototype — **frozen**, security and regression fixes only |
 
 ---
 
 ## Prerequisites
 
-- macOS 15 or later on Apple Silicon
+- macOS 15 or later on Apple Silicon (`arm64`), or macOS 13 or later on Intel (`x86_64`)
 - Xcode Command Line Tools via `xcode-select --install`, no full Xcode required
-- Rust stable toolchain
+- Rust stable toolchain (plus `rustup target add x86_64-apple-darwin` when cross-compiling Legacy Intel on Apple Silicon)
 - Python 3.10 or later, standard library only
 - Node.js 20 or later for extension syntax checks
 
@@ -42,10 +43,14 @@ Run the gate matching your change before opening a pull request:
 # 3. Rust engine or FFI changes
 ./tools/gate.sh rust
 
-# 4. Build standalone production app (dist/TroveNative.app)
-./tools/build_native_mac_app.sh
+# 4. Legacy Intel x86_64 & non-Apple GPU (BC7 L0 / .managed) verification
+./tools/gate.sh intel --simulate-non-apple
 
-# 5. Full release verification gate
+# 5. Build standalone production app (Apple Silicon or Legacy Intel)
+./tools/build_native_mac_app.sh
+./tools/build_native_mac_app.sh --legacy-intel
+
+# 6. Full release verification gate
 ./tools/gate.sh release
 ```
 

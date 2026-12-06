@@ -104,11 +104,34 @@ final class BackgroundAIQueue: ObservableObject {
         }
     }
 
+    /// Optional idle shot-cut video keyframe encoding into Rust `VecIndex` + `video_keyframes.replace` (defaults to `false`).
+    @Published var autoVideoKeyframesEnabled: Bool {
+        didSet {
+            if !isSyncingFromScheduler && shouldWriteThroughToScheduler && scheduler.autoEnqueueVideoKeyframes != autoVideoKeyframesEnabled {
+                scheduler.autoEnqueueVideoKeyframes = autoVideoKeyframesEnabled
+            }
+        }
+    }
+
+    /// Optional idle local loopback VLM enrichment into `asset_ai_enrichment` (defaults to `false`).
+    @Published var autoLocalVLMEnabled: Bool {
+        didSet {
+            if !isSyncingFromScheduler && shouldWriteThroughToScheduler && scheduler.autoEnqueueLocalVLM != autoLocalVLMEnabled {
+                scheduler.autoEnqueueLocalVLM = autoLocalVLMEnabled
+            }
+        }
+    }
+
+    @Published private(set) var lastAIGCLinksReconciledCount: Int = 0
+
     /// Pacing interval between consecutive items to keep UI/Metal rendering responsive.
     var throttleNanoseconds: UInt64 = 50_000_000
 
     private var pendingOrder: [String] = []
     private var pendingSet: Set<String> = []
+    private var forcedVideoKeyframeIds: Set<String> = []
+    private var forcedVLMEnrichIds: Set<String> = []
+    private var pendingAIGCReconcileIds: Set<String> = []
     private var batchProcessed: Int = 0
     private var batchTotal: Int = 0
     private weak var boundAppState: AppState?
@@ -116,6 +139,12 @@ final class BackgroundAIQueue: ObservableObject {
     private var queueGeneration: UInt64 = 0
     private var isSyncingFromScheduler: Bool = false
     private var cancellables: Set<AnyCancellable> = []
+
+    private nonisolated static let aigcCandidateExts: Set<String> = [
+        "png", "webp", "jpg", "jpeg", "avif",
+        "safetensors", "ckpt", "pt", "pth", "gguf", "onnx",
+        "prompt", "json", "workflow",
+    ]
 
     var hasPendingWork: Bool {
         pendingCount > 0 || isRunning
@@ -163,6 +192,8 @@ final class BackgroundAIQueue: ObservableObject {
         self.autoSemanticEnabled = resolvedScheduler.autoEnqueueSemantic
         self.autoFaceEnabled = resolvedScheduler.autoEnqueueFace
         self.autoSmartCullingEnabled = resolvedScheduler.autoEnqueueSmartCulling
+        self.autoVideoKeyframesEnabled = resolvedScheduler.autoEnqueueVideoKeyframes
+        self.autoLocalVLMEnabled = resolvedScheduler.autoEnqueueLocalVLM
         bindSchedulerPreferences()
     }
 
@@ -195,9 +226,33 @@ final class BackgroundAIQueue: ObservableObject {
         bindSchedulerToggle(scheduler.$autoEnqueueSemantic, to: \.autoSemanticEnabled)
         bindSchedulerToggle(scheduler.$autoEnqueueFace, to: \.autoFaceEnabled)
         bindSchedulerToggle(scheduler.$autoEnqueueSmartCulling, to: \.autoSmartCullingEnabled)
+        bindSchedulerToggle(scheduler.$autoEnqueueVideoKeyframes, to: \.autoVideoKeyframesEnabled)
+        bindSchedulerToggle(scheduler.$autoEnqueueLocalVLM, to: \.autoLocalVLMEnabled)
     }
 
     // MARK: - Public Queue Control
+
+    /// Queues specific video assets for idle shot-cut keyframe extraction into Rust `VecIndex` + SQLite `video_keyframes`.
+    func enqueueIdleVideoKeyframes(itemIds: [String], appState: AppState) {
+        let cleaned = itemIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return }
+        for id in cleaned { forcedVideoKeyframeIds.insert(id) }
+        if !isEnabled { isEnabled = true }
+        enqueue(itemIds: cleaned, appState: appState)
+    }
+
+    /// Queues specific visual assets for idle local loopback VLM enrichment into `asset_ai_enrichment`.
+    func enqueueIdleVLMEnrichment(itemIds: [String], appState: AppState) {
+        let cleaned = itemIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return }
+        for id in cleaned { forcedVLMEnrichIds.insert(id) }
+        if !isEnabled { isEnabled = true }
+        enqueue(itemIds: cleaned, appState: appState)
+    }
 
     func enqueue(itemIds: [String], appState: AppState) {
         boundAppState = appState
@@ -260,6 +315,9 @@ final class BackgroundAIQueue: ObservableObject {
         workerTask = nil
         pendingOrder.removeAll()
         pendingSet.removeAll()
+        forcedVideoKeyframeIds.removeAll()
+        forcedVLMEnrichIds.removeAll()
+        pendingAIGCReconcileIds.removeAll()
         pendingCount = 0
         batchProcessed = 0
         batchTotal = 0
@@ -272,6 +330,7 @@ final class BackgroundAIQueue: ObservableObject {
         cancelAll()
         processedSessionCount = 0
         skippedPrivacySessionCount = 0
+        lastAIGCLinksReconciledCount = 0
     }
 
     /// Deterministically awaits queue drain (used by headless verification probes).
@@ -564,8 +623,61 @@ final class BackgroundAIQueue: ObservableObject {
                 )
             }
 
+            if Task.isCancelled || queueGeneration != gen || !isEnabled || isPaused || appState.isSafeModeActive {
+                requeueIfPaused(itemId: itemId)
+                break
+            }
+
+            // 5. Optional Idle Video Keyframe Shot-Cut Indexing into Rust mmap VecIndex + SQLite video_keyframes
+            let wantVideoKF = autoVideoKeyframesEnabled || forcedVideoKeyframeIds.remove(itemId) != nil
+            if wantVideoKF
+                && AIModelManager.isPackReady(semPackId)
+                && !appState.semanticEngine.isBuilding
+                && !appState.semanticEngine.isIndexingVideoKeyframes
+                && SemanticSearchEngine.supportedVideoExts.contains(extLower)
+                && appState.libHandle === lib
+                && appState.isAIIndexingAllowed(itemIdx: idx)
+            {
+                activeTaskLabel = "闲时视频关键帧编码：\(brief.name)"
+                ensureSchedulerTaskRegistered(state: .running)
+                _ = await appState.semanticEngine.indexSingleVideoKeyframesSilently(
+                    itemIdx: idx,
+                    appState: appState,
+                    packId: semPackId
+                )
+            }
+
+            if Task.isCancelled || queueGeneration != gen || !isEnabled || isPaused || appState.isSafeModeActive {
+                requeueIfPaused(itemId: itemId)
+                break
+            }
+
+            // 6. Optional Idle Local VLM Enrichment (127.0.0.1 loopback only, 0 popups, falls off in O(1) when offline)
+            let wantVLM = autoLocalVLMEnabled || forcedVLMEnrichIds.remove(itemId) != nil
+            if wantVLM
+                && !LocalVLMHub.shared.isEnriching
+                && SmartCullingEngine.supportedImageExts.contains(extLower)
+                && LocalVLMHub.shared.record(for: itemId) == nil
+                && appState.libHandle === lib
+                && appState.isAIIndexingAllowed(itemIdx: idx)
+            {
+                activeTaskLabel = "闲时本地 VLM 理解：\(brief.name)"
+                ensureSchedulerTaskRegistered(state: .running)
+                _ = await LocalVLMHub.shared.enrichSingleItemSilently(
+                    itemIdx: idx,
+                    appState: appState
+                )
+            }
+
             if Task.isCancelled || queueGeneration != gen {
                 break
+            }
+
+            if appState.libraryKind != .eagleLegacy && lib.isWritable && Self.aigcCandidateExts.contains(extLower) {
+                pendingAIGCReconcileIds.insert(itemId)
+                if pendingAIGCReconcileIds.count >= 32 {
+                    await flushPendingAIGCLinkReconcile(lib: lib, appState: appState, generation: gen)
+                }
             }
 
             processedSessionCount += 1
@@ -575,6 +687,38 @@ final class BackgroundAIQueue: ObservableObject {
             if !pendingOrder.isEmpty && throttleNanoseconds > 0 {
                 try? await Task.sleep(nanoseconds: throttleNanoseconds)
             }
+        }
+
+        if queueGeneration == gen,
+           !Task.isCancelled,
+           let appState = boundAppState,
+           let lib = appState.libHandle,
+           !pendingAIGCReconcileIds.isEmpty
+        {
+            await flushPendingAIGCLinkReconcile(lib: lib, appState: appState, generation: gen)
+        }
+    }
+
+    private func flushPendingAIGCLinkReconcile(
+        lib: TroveLibraryHandle,
+        appState: AppState,
+        generation gen: UInt64
+    ) async {
+        guard appState.libraryKind != .eagleLegacy,
+              lib.isWritable,
+              !pendingAIGCReconcileIds.isEmpty
+        else {
+            pendingAIGCReconcileIds.removeAll()
+            return
+        }
+        let ids = Array(pendingAIGCReconcileIds)
+        pendingAIGCReconcileIds.removeAll(keepingCapacity: true)
+        let res = await Task.detached(priority: .background) {
+            lib.reconcileAIGCLinks(assetIds: ids, dryRun: false)
+        }.value
+        guard queueGeneration == gen, appState.libHandle === lib, let res else { return }
+        if res.created > 0 {
+            lastAIGCLinksReconciledCount += res.created
         }
     }
 }

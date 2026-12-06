@@ -149,11 +149,56 @@ pub struct LibraryImportPreflight {
     pub valid_folder_ids: HashSet<String>,
     /// Existing alive items grouped by byte size (lazy fallback for EagleLegacy or rows missing SQLite prefix hashes).
     pub size_to_orig_paths: HashMap<u64, Vec<PathBuf>>,
-    /// Indexed SQLite `(size_bytes -> Set<content_prefix_sha1>)` eliminating 500k `stat(2)` calls on Store-backed libraries.
+    /// Indexed SQLite `(size_bytes -> Set<content_prefix_sha1 hex>)` eliminating 500k `stat(2)` calls on Store-backed libraries.
     pub store_prefix_hashes: HashMap<u64, HashSet<String>>,
-    /// Indexed SQLite `content_sha256` set for O(1) dedup preflight.
+    /// Payload paths for Store rows with `size_bytes > PREFIX_HASH_BYTES` that have `content_prefix_sha1`
+    /// but lack `content_sha256`, used for lazy full-hash confirmation on prefix hit (prevents 8 KiB prefix collisions).
+    pub store_prefix_paths: HashMap<(u64, String), Vec<PathBuf>>,
+    /// Indexed SQLite `content_sha256` hex set for O(1) dedup preflight.
     pub store_sha256s: HashSet<String>,
+    /// Byte sizes of alive Store rows that have a valid `content_sha256` digest (gates full-file SHA-256 reads).
+    pub store_sha256_sizes: HashSet<u64>,
     pub rev: u64,
+}
+
+fn decode_hash_bytes_to_hex(raw: &[u8], expected_raw_len: usize) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() == expected_raw_len {
+        let mut out = String::with_capacity(raw.len() * 2);
+        for &b in raw {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        return Some(out);
+    }
+    // Backward compatibility if a legacy/test row stored ASCII hex text instead of raw digest BLOB.
+    if raw.len() == expected_raw_len * 2 && raw.iter().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(s) = std::str::from_utf8(raw) {
+            return Some(s.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if trove_core::platform::is_file_dataless(path) {
+        return None;
+    }
+    let mut f = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+    Some(format!("{:x}", hasher.finalize()))
 }
 
 fn resolve_item_payload_path_nostat(rec: &ItemRecord) -> Option<PathBuf> {
@@ -170,7 +215,9 @@ impl LibraryImportPreflight {
     pub fn from_library(lib: &Library, need_dup_index: bool) -> Self {
         let mut size_to_orig_paths: HashMap<u64, Vec<PathBuf>> = HashMap::new();
         let mut store_prefix_hashes: HashMap<u64, HashSet<String>> = HashMap::new();
+        let mut store_prefix_paths: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
         let mut store_sha256s: HashSet<String> = HashSet::new();
+        let mut store_sha256_sizes: HashSet<u64> = HashSet::new();
         let mut is_writable = !lib.has_sync_conflict;
         let mut primary_root_id = if lib.mode == LibraryMode::InPlace {
             "rt_primary".to_string()
@@ -193,33 +240,72 @@ impl LibraryImportPreflight {
             }
             if need_dup_index {
                 // Single indexed SQLite read — ZERO `stat(2)` syscalls even on 500k libraries!
+                // Columns `content_prefix_sha1` (20-byte BLOB) and `content_sha256` (32-byte BLOB)
+                // MUST be read as `Option<Vec<u8>>` (with TEXT fallback) so `InvalidColumnType`
+                // never silently drops rows.
                 if let Ok(mut stmt) = guard.conn().prepare(
                     "SELECT id, size_bytes, content_prefix_sha1, content_sha256
                      FROM assets WHERE is_deleted = 0 AND size_bytes > 0",
                 ) {
                     if let Ok(rows) = stmt.query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                        ))
+                        let pref_bytes = r
+                            .get::<_, Option<Vec<u8>>>(2)
+                            .or_else(|_| {
+                                r.get::<_, Option<String>>(2)
+                                    .map(|o| o.map(String::into_bytes))
+                            })?;
+                        let sha256_bytes = r
+                            .get::<_, Option<Vec<u8>>>(3)
+                            .or_else(|_| {
+                                r.get::<_, Option<String>>(3)
+                                    .map(|o| o.map(String::into_bytes))
+                            })?;
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, pref_bytes, sha256_bytes))
                     }) {
                         for row in rows.flatten() {
-                            let (id, sz, pref, sha256) = row;
-                            let mut has_hash = false;
-                            if let Some(p) = pref.filter(|s| !s.is_empty()) {
-                                store_prefix_hashes
-                                    .entry(sz as u64)
-                                    .or_default()
-                                    .insert(p);
-                                has_hash = true;
+                            let (id, sz, pref_bytes, sha256_bytes) = row;
+                            if sz <= 0 {
+                                continue;
                             }
-                            if let Some(h256) = sha256.filter(|s| !s.is_empty()) {
+                            let sz_u = sz as u64;
+                            let pref_hex = pref_bytes
+                                .as_deref()
+                                .and_then(|b| decode_hash_bytes_to_hex(b, 20));
+                            let sha256_hex = sha256_bytes
+                                .as_deref()
+                                .and_then(|b| decode_hash_bytes_to_hex(b, 32));
+                            let mut covered = false;
+                            if let Some(h256) = sha256_hex {
                                 store_sha256s.insert(h256);
-                                has_hash = true;
+                                store_sha256_sizes.insert(sz_u);
+                                covered = true;
                             }
-                            if has_hash {
+                            if let Some(p) = pref_hex {
+                                store_prefix_hashes
+                                    .entry(sz_u)
+                                    .or_default()
+                                    .insert(p.clone());
+                                if sz_u <= PREFIX_HASH_BYTES as u64 {
+                                    // File fits completely in the 8 KiB prefix; prefix hash == full SHA-1.
+                                    covered = true;
+                                } else if !covered {
+                                    // Large file with prefix-only hash in SQLite: record payload path
+                                    // (zero `stat`) for lazy full-file verification on prefix hit.
+                                    if let Some(payload) = lib
+                                        .id_to_idx
+                                        .get(&id)
+                                        .and_then(|&idx| lib.records.get(idx))
+                                        .and_then(resolve_item_payload_path_nostat)
+                                    {
+                                        store_prefix_paths
+                                            .entry((sz_u, p))
+                                            .or_default()
+                                            .push(payload);
+                                        covered = true;
+                                    }
+                                }
+                            }
+                            if covered {
                                 covered_by_store_hash.insert(id);
                             }
                         }
@@ -252,7 +338,9 @@ impl LibraryImportPreflight {
             valid_folder_ids: lib.folder_nodes.keys().cloned().collect(),
             size_to_orig_paths,
             store_prefix_hashes,
+            store_prefix_paths,
             store_sha256s,
+            store_sha256_sizes,
             rev: lib.rev,
         }
     }
@@ -687,10 +775,16 @@ fn dir_bundle_sha1(root: &Path) -> Result<String, String> {
 
 struct DupChecker {
     lib_size_paths: HashMap<u64, Vec<PathBuf>>,
-    /// Indexed SQLite `(size_bytes -> Set<content_prefix_sha1>)` (zero disk `stat`!).
+    /// Indexed SQLite `(size_bytes -> Set<content_prefix_sha1 hex>)` (zero disk `stat`!).
     store_prefix_hashes: HashMap<u64, HashSet<String>>,
-    /// Indexed SQLite `content_sha256` set.
+    /// Existing payload paths for prefix-only rows with `size_bytes > PREFIX_HASH_BYTES`.
+    store_prefix_paths: HashMap<(u64, String), Vec<PathBuf>>,
+    /// Lazy full-SHA1 cache for prefix-hit existing files in `store_prefix_paths`.
+    store_prefix_full_cache: HashMap<PathBuf, Option<String>>,
+    /// Indexed SQLite `content_sha256` hex set.
     store_sha256s: HashSet<String>,
+    /// Byte sizes present among SQLite rows with `content_sha256`.
+    store_sha256_sizes: HashSet<u64>,
     /// Cached `(size -> Vec<(prefix_sha1, Option<full_sha1>, PathBuf)>)` for regular files.
     lib_hash_cache: HashMap<u64, Vec<(String, Option<String>, PathBuf)>>,
     /// Cached `(size -> Set<bundle_sha1>)` for macOS directory package bundles.
@@ -704,12 +798,17 @@ impl DupChecker {
     fn new(
         lib_size_paths: HashMap<u64, Vec<PathBuf>>,
         store_prefix_hashes: HashMap<u64, HashSet<String>>,
+        store_prefix_paths: HashMap<(u64, String), Vec<PathBuf>>,
         store_sha256s: HashSet<String>,
+        store_sha256_sizes: HashSet<u64>,
     ) -> Self {
         Self {
             lib_size_paths,
             store_prefix_hashes,
+            store_prefix_paths,
+            store_prefix_full_cache: HashMap::new(),
             store_sha256s,
+            store_sha256_sizes,
             lib_hash_cache: HashMap::new(),
             lib_dir_hash_cache: HashMap::new(),
             batch_full_hashes: HashSet::new(),
@@ -741,33 +840,46 @@ impl DupChecker {
             None
         };
 
-        // 0) O(1) indexed SQLite hash check (zero disk scan on existing 500k items!)
-        if let Some(pref_set) = self.store_prefix_hashes.get(&size) {
-            if pref_set.contains(&cand_prefix) {
-                return true;
+        // 0a) O(1) indexed SQLite prefix-hash check for files <= 8 KiB (where prefix IS the full file).
+        let store_prefix_hit = self
+            .store_prefix_hashes
+            .get(&size)
+            .is_some_and(|pref_set| pref_set.contains(&cand_prefix));
+        if store_prefix_hit && size <= PREFIX_HASH_BYTES as u64 {
+            return true;
+        }
+
+        // 0b) O(1) indexed SQLite full `content_sha256` check (gated by matching byte size).
+        if !self.store_sha256s.is_empty()
+            && (self.store_sha256_sizes.is_empty() || self.store_sha256_sizes.contains(&size))
+        {
+            if let Some(h) = sha256_file_hex(path) {
+                if self.store_sha256s.contains(&h) {
+                    return true;
+                }
             }
         }
-        if !self.store_sha256s.is_empty() && !trove_core::platform::is_file_dataless(path) {
-            use sha2::{Digest, Sha256};
-            use std::io::Read;
-            if let Ok(mut f) = fs::File::open(path) {
-                let mut hasher = Sha256::new();
-                let mut buf = [0u8; 64 * 1024];
-                let mut ok = true;
-                loop {
-                    match f.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => hasher.update(&buf[..n]),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
+
+        // 0c) Large file (`size > 8 KiB`) hit a SQLite `content_prefix_sha1`: MUST verify full
+        // file hash/content before declaring duplicate (prevents 8 KiB prefix-collision false positives!).
+        if store_prefix_hit && size > PREFIX_HASH_BYTES as u64 {
+            if let Some(ex_paths) = self.store_prefix_paths.get(&(size, cand_prefix.clone())) {
+                for ex_path in ex_paths {
+                    if trove_core::platform::is_cloud_evicted_path(ex_path) {
+                        self.skipped_cloud_evicted += 1;
+                        continue;
                     }
-                }
-                if ok {
-                    let h = format!("{:x}", hasher.finalize());
-                    if self.store_sha256s.contains(&h) {
-                        return true;
+                    if cand_full.is_none() {
+                        cand_full = sha1_file(path).ok();
+                    }
+                    let ex_full = self
+                        .store_prefix_full_cache
+                        .entry(ex_path.clone())
+                        .or_insert_with(|| sha1_file(ex_path).ok());
+                    if let (Some(ref cf), Some(ef)) = (&cand_full, ex_full.as_deref()) {
+                        if cf == ef {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1206,7 +1318,9 @@ fn run_pipeline(
         Some(DupChecker::new(
             preflight.size_to_orig_paths,
             preflight.store_prefix_hashes,
+            preflight.store_prefix_paths,
             preflight.store_sha256s,
+            preflight.store_sha256_sizes,
         ))
     } else {
         None
@@ -3164,6 +3278,191 @@ mod tests {
         assert_eq!(fx_repr, AssetRepresentation::Atomic as i64);
 
         drop(s);
+        drop(l);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v095_sqlite_blob_hash_preflight_reads_blobs_and_blocks_8kb_prefix_false_positives() {
+        use sha1::{Digest as _, Sha1};
+        use sha2::Sha256;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "trove_v095_blob_preflight_{}_{nanos}",
+            std::process::id()
+        ));
+        let lib_dir = base.join("BlobDup.trovelib");
+        let src_seed = base.join("seed");
+        let src_next = base.join("next");
+        fs::create_dir_all(&src_seed).unwrap();
+        fs::create_dir_all(&src_next).unwrap();
+
+        // Build deterministic PNG-header-prefixed payloads:
+        // 1) Small file (<= 8 KiB) -> prefix-only BLOB is exact full-file match
+        let mut small_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        small_bytes.extend_from_slice(&[0x11u8; 512]);
+
+        // 2) Large file A (> 8 KiB): prefix-only BLOB (content_sha256 = NULL)
+        let mut shared_prefix_a = b"\x89PNG\r\n\x1a\n".to_vec();
+        shared_prefix_a.resize(PREFIX_HASH_BYTES, 0xAA);
+        let mut large_a_orig = shared_prefix_a.clone();
+        large_a_orig.extend_from_slice(&[0x01u8; 4096]);
+        let mut large_a_collision = shared_prefix_a.clone();
+        large_a_collision.extend_from_slice(&[0x02u8; 4096]);
+        assert_eq!(large_a_orig.len(), large_a_collision.len());
+        assert_eq!(
+            &large_a_orig[..PREFIX_HASH_BYTES],
+            &large_a_collision[..PREFIX_HASH_BYTES]
+        );
+
+        // 3) Large file B (> 8 KiB): both content_prefix_sha1 BLOB and content_sha256 BLOB
+        let mut shared_prefix_b = b"\x89PNG\r\n\x1a\n".to_vec();
+        shared_prefix_b.resize(PREFIX_HASH_BYTES, 0xBB);
+        let mut large_b_orig = shared_prefix_b.clone();
+        large_b_orig.extend_from_slice(&[0x10u8; 4096]);
+        let mut large_b_collision = shared_prefix_b.clone();
+        large_b_collision.extend_from_slice(&[0x20u8; 4096]);
+        assert_eq!(large_b_orig.len(), large_b_collision.len());
+        assert_eq!(
+            &large_b_orig[..PREFIX_HASH_BYTES],
+            &large_b_collision[..PREFIX_HASH_BYTES]
+        );
+
+        fs::write(src_seed.join("small_orig.png"), &small_bytes).unwrap();
+        fs::write(src_seed.join("large_a_orig.png"), &large_a_orig).unwrap();
+        fs::write(src_seed.join("large_b_orig.png"), &large_b_orig).unwrap();
+
+        let _ = trove_store::Store::create_managed(&lib_dir, "BlobDup").unwrap();
+        let lib = Arc::new(RwLock::new(Library::open_managed_v1(&lib_dir).unwrap()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(TestHost {
+            lib: lib.clone(),
+            events: events.clone(),
+        });
+
+        // Step 1: Seed the 3 original files into the Managed `.trovelib`.
+        let seed_req = BatchImportRequest {
+            paths: vec![src_seed.to_string_lossy().into_owned()],
+            folder_id: None,
+            tags: Vec::new(),
+            preserve_hierarchy: false,
+            move_src: false,
+            skip_duplicates: false,
+            emulate_backup: false,
+            package_paths: Vec::new(),
+            overrides: HashMap::new(),
+        };
+        let mut seed_job = BatchImportJob::start(seed_req, None, host.clone());
+        seed_job.wait_and_close();
+        assert_eq!(seed_job.status_snapshot().imported, 3);
+
+        // Step 2: Populate raw SQLite BLOB hash columns matching real Store schema:
+        //   - small_orig:   20-byte content_prefix_sha1 BLOB only
+        //   - large_a_orig: 20-byte content_prefix_sha1 BLOB only (NULL content_sha256)
+        //   - large_b_orig: 20-byte content_prefix_sha1 BLOB + 32-byte content_sha256 BLOB
+        {
+            let l = lib.read().unwrap();
+            let s = l.store.as_ref().unwrap().lock().unwrap();
+            let small_pref = Sha1::digest(&small_bytes[..small_bytes.len().min(PREFIX_HASH_BYTES)]).to_vec();
+            let a_pref = Sha1::digest(&large_a_orig[..PREFIX_HASH_BYTES]).to_vec();
+            let b_pref = Sha1::digest(&large_b_orig[..PREFIX_HASH_BYTES]).to_vec();
+            let b_sha256 = Sha256::digest(&large_b_orig).to_vec();
+            assert_eq!(small_pref.len(), 20);
+            assert_eq!(b_sha256.len(), 32);
+
+            s.conn()
+                .execute(
+                    "UPDATE assets SET content_prefix_sha1 = ?1, content_sha256 = NULL WHERE name = 'small_orig'",
+                    [small_pref.as_slice()],
+                )
+                .unwrap();
+            s.conn()
+                .execute(
+                    "UPDATE assets SET content_prefix_sha1 = ?1, content_sha256 = NULL WHERE name = 'large_a_orig'",
+                    [a_pref.as_slice()],
+                )
+                .unwrap();
+            s.conn()
+                .execute(
+                    "UPDATE assets SET content_prefix_sha1 = ?1, content_sha256 = ?2 WHERE name = 'large_b_orig'",
+                    [b_pref.as_slice(), b_sha256.as_slice()],
+                )
+                .unwrap();
+        }
+
+        // Verify `LibraryImportPreflight::from_library` actually reads BLOB columns (no silent InvalidColumnType drop!).
+        {
+            let l = lib.read().unwrap();
+            let pre = LibraryImportPreflight::from_library(&l, true);
+            assert_eq!(
+                pre.store_prefix_hashes.values().map(HashSet::len).sum::<usize>(),
+                3,
+                "all 3 BLOB content_prefix_sha1 rows must be decoded"
+            );
+            assert_eq!(
+                pre.store_sha256s.len(),
+                1,
+                "BLOB content_sha256 row must be decoded"
+            );
+            assert_eq!(
+                pre.store_prefix_paths.len(),
+                1,
+                "only large_a_orig (size > 8KiB, no sha256) needs lazy path confirmation"
+            );
+            assert!(
+                pre.size_to_orig_paths.is_empty(),
+                "all 3 assets covered by SQLite hash preflight without fallback scan"
+            );
+        }
+
+        // Step 3: Import 5 candidates with `skip_duplicates = true`:
+        //   - small_dup.png        (exact dup of small_orig)   -> SKIPPED
+        //   - large_a_dup.png      (exact dup of large_a_orig) -> SKIPPED (prefix hit + full hash confirmed)
+        //   - large_a_distinct.png (same 8KiB prefix + size as large_a_orig, diff tail) -> IMPORTED!
+        //   - large_b_dup.png      (exact dup of large_b_orig) -> SKIPPED (sha256 BLOB confirmed)
+        //   - large_b_distinct.png (same 8KiB prefix + size as large_b_orig, diff tail) -> IMPORTED!
+        fs::write(src_next.join("small_dup.png"), &small_bytes).unwrap();
+        fs::write(src_next.join("large_a_dup.png"), &large_a_orig).unwrap();
+        fs::write(src_next.join("large_a_distinct.png"), &large_a_collision).unwrap();
+        fs::write(src_next.join("large_b_dup.png"), &large_b_orig).unwrap();
+        fs::write(src_next.join("large_b_distinct.png"), &large_b_collision).unwrap();
+
+        let next_req = BatchImportRequest {
+            paths: vec![src_next.to_string_lossy().into_owned()],
+            folder_id: None,
+            tags: Vec::new(),
+            preserve_hierarchy: false,
+            move_src: false,
+            skip_duplicates: true,
+            emulate_backup: false,
+            package_paths: Vec::new(),
+            overrides: HashMap::new(),
+        };
+        let mut next_job = BatchImportJob::start(next_req, None, host);
+        next_job.wait_and_close();
+        let snap = next_job.status_snapshot();
+        assert_eq!(snap.phase, "completed", "{snap:?}");
+        assert_eq!(
+            snap.skipped_duplicates, 3,
+            "3 true duplicates must be skipped: {snap:?}"
+        );
+        assert_eq!(
+            snap.imported, 2,
+            "2 8KiB-prefix-colliding distinct files MUST NOT be falsely skipped: {snap:?}"
+        );
+
+        let l = lib.read().unwrap();
+        let names: HashSet<&str> = l.records.iter().map(|r| r.name.as_str()).collect();
+        assert!(names.contains("large_a_distinct"), "{names:?}");
+        assert!(names.contains("large_b_distinct"), "{names:?}");
+        assert!(!names.contains("small_dup"), "{names:?}");
+        assert!(!names.contains("large_a_dup"), "{names:?}");
+        assert!(!names.contains("large_b_dup"), "{names:?}");
+
         drop(l);
         let _ = fs::remove_dir_all(&base);
     }

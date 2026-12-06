@@ -33,13 +33,120 @@ final class WorkspaceWindowManager: ObservableObject {
     @Published private(set) var activeAppState: AppState
     @Published private(set) var libraryManagerTargetSessionId: UUID?
 
+    private static let detachedFollowSelectionDefaultsKey = "trove.v095.detachedFollowSelection"
+
     // Decoupled Dual-Monitor Detached Stage state (never hijacks main window full-screen overlays).
     @Published private(set) var isDetachedStageOpen: Bool = false
     @Published private(set) var detachedLightboxWindowCount: Int = 0
     @Published private(set) var detachedCompareWindowCount: Int = 0
-    @Published var detachedLightboxItemIdx: UInt32? = nil
-    @Published var detachedCompareIndices: [UInt32]? = nil
+    @Published var detachedStageFollowsSelection: Bool = {
+        if UserDefaults.standard.object(forKey: "trove.v095.detachedFollowSelection") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "trove.v095.detachedFollowSelection")
+    }() {
+        didSet {
+            if primaryAppState.shouldPersistUserPreferences {
+                UserDefaults.standard.set(detachedStageFollowsSelection, forKey: Self.detachedFollowSelectionDefaultsKey)
+            }
+            if detachedStageFollowsSelection {
+                syncDetachedStageToActiveSelection()
+            }
+        }
+    }
+    @Published private var _detachedLightboxItemIdx: UInt32? = nil
+    @Published private var _detachedCompareIndices: [UInt32]? = nil
+    private var isExplicitDetachedStageWrite: Bool = false
     private var registeredDetachedWindows: [UUID: DetachedStageKind] = [:]
+    private var detachedWindowBoxes: [UUID: WeakWindowBox] = [:]
+
+    var detachedLightboxItemIdx: UInt32? {
+        get { _detachedLightboxItemIdx }
+        set {
+            let allowDirect = isExplicitDetachedStageWrite
+                || newValue == nil
+                || _detachedLightboxItemIdx == nil
+                || isKeyWindowDetachedStage
+            if !allowDirect && !detachedStageFollowsSelection {
+                return
+            }
+            if let idx = newValue, !allowDirect, activeAppState.isItemHiddenInLockedVault(itemIdx: idx) {
+                return
+            }
+            if _detachedLightboxItemIdx != newValue {
+                _detachedLightboxItemIdx = newValue
+            }
+        }
+    }
+
+    var detachedCompareIndices: [UInt32]? {
+        get { _detachedCompareIndices }
+        set {
+            let allowDirect = isExplicitDetachedStageWrite
+                || newValue == nil
+                || _detachedCompareIndices == nil
+                || isKeyWindowDetachedStage
+            if !allowDirect && !detachedStageFollowsSelection {
+                return
+            }
+            let sanitized = newValue.map { list in
+                allowDirect ? list : list.filter { !activeAppState.isItemHiddenInLockedVault(itemIdx: $0) }
+            }
+            if _detachedCompareIndices != sanitized {
+                _detachedCompareIndices = sanitized
+            }
+        }
+    }
+
+    private var isKeyWindowDetachedStage: Bool {
+        guard let keyWin = NSApp?.keyWindow else { return false }
+        return isDetachedStageNSWindow(keyWin)
+    }
+
+    func toggleDetachedStageFollowSelection() {
+        detachedStageFollowsSelection.toggle()
+        let msg = detachedStageFollowsSelection
+            ? TroveL10n.t("detached.v095.toast.follow_on", fallback: "副屏已开启「跟随主墙选区」")
+            : TroveL10n.t("detached.v095.toast.follow_off", fallback: "副屏已锁定当前画面（暂停跟随主墙选区）")
+        activeAppState.showToast(msg)
+    }
+
+    func setDetachedStageFollowSelection(_ enabled: Bool) {
+        guard detachedStageFollowsSelection != enabled else { return }
+        detachedStageFollowsSelection = enabled
+    }
+
+    func syncDetachedStageToActiveSelection() {
+        guard detachedStageFollowsSelection,
+              !PrivacyVaultController.shared.isPrivacyShieldActive
+        else { return }
+        if isDetachedLightboxOpen,
+           let primaryIdx = activeAppState.primarySelectedIndex,
+           !activeAppState.isItemHiddenInLockedVault(itemIdx: primaryIdx)
+        {
+            if _detachedLightboxItemIdx != primaryIdx {
+                _detachedLightboxItemIdx = primaryIdx
+            }
+        }
+        if isDetachedCompareOpen {
+            let ordered = activeAppState.orderedSelectedIndices()
+                .filter { !activeAppState.isItemHiddenInLockedVault(itemIdx: $0) }
+            if ordered.count >= 2 {
+                let top = Array(ordered.prefix(4))
+                if _detachedCompareIndices != top {
+                    _detachedCompareIndices = top
+                }
+            }
+        }
+    }
+
+    /// Pre-filled folder path queued by Day-0 Welcome / Dock folder drop for `.mountInPlace` setup wizard.
+    var pendingInPlaceMountPath: String? = nil
+
+    func consumePendingInPlaceMountPath() -> String? {
+        defer { pendingInPlaceMountPath = nil }
+        return pendingInPlaceMountPath
+    }
 
     private struct HTTPBindSnapshot {
         let ownerSessionId: UUID
@@ -134,6 +241,7 @@ final class WorkspaceWindowManager: ObservableObject {
     private var detachedDrainCancellable: AnyCancellable?
     private var activeStateForwardCancellable: AnyCancellable?
     private var activeSelectionForwardCancellable: AnyCancellable?
+    private var activePrimaryFollowCancellable: AnyCancellable?
     private var lastCommandMenuSnapshot: CommandMenuSnapshot?
     private var commandMenuSyncScheduled: Bool = false
     private var primaryResidentSyncCancellable: AnyCancellable?
@@ -360,13 +468,18 @@ final class WorkspaceWindowManager: ObservableObject {
         }
         allowed.append(.folder)
         panel.allowedContentTypes = allowed
-        panel.message = "选择要在新窗口中打开的 Trove (.trovelib)、Eagle (.library) 资源库或已挂载文件夹"
-        panel.prompt = "在新窗口打开"
+        panel.message = TroveL10n.t(
+            "window.open_library_panel.message",
+            fallback: "选择要在新窗口中打开的 Trove (.trovelib)、Eagle (.library) 资源库或已挂载文件夹"
+        )
+        panel.prompt = TroveL10n.t("window.open_library_panel.prompt", fallback: "在新窗口打开")
         if panel.runModal() == .OK, let url = panel.url {
             if AppState.detectLibraryKind(url.path) != nil {
                 _ = openNewWindow(libraryPath: url.path)
             } else {
-                activeAppState.showToast("所选目录不是 Trove 或 Eagle 资源库")
+                activeAppState.showToast(
+                    TroveL10n.t("window.open_library_panel.invalid", fallback: "所选目录不是 Trove 或 Eagle 资源库")
+                )
             }
         }
     }
@@ -430,13 +543,13 @@ final class WorkspaceWindowManager: ObservableObject {
                     win.deminiaturize(nil)
                 }
                 win.makeKeyAndOrderFront(nil)
-                NSApp?.activate()
+                NSApp?.troveActivate()
                 noteWindowActivated(sessionId: sid, window: win)
                 return
             }
             if sid == primarySessionId && !primarySessionHostedByWindow, let openWindowInvoker {
                 openWindowInvoker(sid)
-                NSApp?.activate()
+                NSApp?.troveActivate()
                 return
             }
         }
@@ -495,10 +608,70 @@ final class WorkspaceWindowManager: ObservableObject {
 
     func registerDetachedStageWindow(id: UUID, kind: DetachedStageKind) {
         registeredDetachedWindows[id] = kind
+        if (kind == .lightbox || kind == .compare), let win = detachedWindowBoxes[id]?.window {
+            installFollowSelectionTitlebarAccessoryIfNeeded(on: win)
+        }
         refreshDetachedStageCounts()
     }
 
+    func attachDetachedStageWindow(_ window: NSWindow, id: UUID) {
+        detachedWindowBoxes[id] = WeakWindowBox(window)
+        if let kind = registeredDetachedWindows[id], kind == .lightbox || kind == .compare {
+            installFollowSelectionTitlebarAccessoryIfNeeded(on: window)
+        }
+    }
+
+    private static let followSelectionAccessoryId = NSUserInterfaceItemIdentifier("trove.detached.followSelectionAccessory")
+
+    private func installFollowSelectionTitlebarAccessoryIfNeeded(on window: NSWindow) {
+        let alreadyInstalled = window.titlebarAccessoryViewControllers.contains {
+            $0.view.identifier == Self.followSelectionAccessoryId
+        }
+        guard !alreadyInstalled else { return }
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.layoutAttribute = .trailing
+        let host = NSHostingView(rootView: DetachedFollowSelectionAccessoryView(windowManager: self))
+        host.identifier = Self.followSelectionAccessoryId
+        host.frame = NSRect(x: 0, y: 0, width: 132, height: 28)
+        accessory.view = host
+        window.addTitlebarAccessoryViewController(accessory)
+    }
+
+    func detachedStageWindow(id: UUID) -> NSWindow? {
+        detachedWindowBoxes[id]?.window
+    }
+
+    func isDetachedStageNSWindow(_ window: NSWindow) -> Bool {
+        detachedWindowBoxes.values.contains { $0.window === window }
+    }
+
+    @discardableResult
+    func focusDetachedStageWindow(kind: DetachedStageKind) -> Bool {
+        for (id, regKind) in registeredDetachedWindows where regKind == kind {
+            if let win = detachedWindowBoxes[id]?.window, win.isVisible || win.isMiniaturized {
+                if win.isMiniaturized {
+                    win.deminiaturize(nil)
+                }
+                win.makeKeyAndOrderFront(nil)
+                NSApp?.troveActivate()
+                return true
+            }
+        }
+        return false
+    }
+
+    func closeDetachedStageWindow(id: UUID, fallbackWindow: NSWindow? = nil) {
+        let win = detachedWindowBoxes[id]?.window ?? fallbackWindow
+        detachedWindowBoxes.removeValue(forKey: id)
+        registeredDetachedWindows.removeValue(forKey: id)
+        refreshDetachedStageCounts()
+        if let win, win.isVisible || win.isMiniaturized {
+            win.close()
+        }
+    }
+
     func unregisterDetachedStageWindow(id: UUID) {
+        detachedWindowBoxes.removeValue(forKey: id)
         registeredDetachedWindows.removeValue(forKey: id)
         refreshDetachedStageCounts()
     }
@@ -527,7 +700,9 @@ final class WorkspaceWindowManager: ObservableObject {
     /// Seeds the detached Lightbox stage from the current selection/lightbox WITHOUT blocking the main canvas.
     func prepareDetachedLightbox(for appState: AppState) {
         let targetIdx = appState.lightboxItemIdx ?? appState.primarySelectedIndex
+        isExplicitDetachedStageWrite = true
         detachedLightboxItemIdx = targetIdx
+        isExplicitDetachedStageWrite = false
         if appState.lightboxItemIdx != nil {
             appState.lightboxItemIdx = nil
         }
@@ -535,6 +710,8 @@ final class WorkspaceWindowManager: ObservableObject {
 
     /// Seeds the detached Compare stage from the current selection WITHOUT blocking the main canvas.
     func prepareDetachedCompare(for appState: AppState) {
+        isExplicitDetachedStageWrite = true
+        defer { isExplicitDetachedStageWrite = false }
         if let existing = appState.compareItemIndices, !existing.isEmpty {
             detachedCompareIndices = existing
             appState.compareItemIndices = nil
@@ -569,6 +746,11 @@ final class WorkspaceWindowManager: ObservableObject {
     /// Weakly tracks the live `NSWindow` backing the SwiftUI `library-manager` scene (zero retain cycles).
     func registerLibraryManagerWindow(_ window: NSWindow?) {
         libraryManagerWindow = window
+        if let window {
+            if #available(macOS 15.0, *) {} else {
+                window.isRestorable = false
+            }
+        }
     }
 
     /// Registers SwiftUI's `openWindow(id: WorkspaceWindowManager.libraryManagerWindowID)` bridge.
@@ -615,7 +797,7 @@ final class WorkspaceWindowManager: ObservableObject {
         } else {
             openFallbackLibraryManagerWindow()
         }
-        NSApp?.activate()
+        NSApp?.troveActivate()
     }
 
     /// Closes the single-instance Library Manager window cleanly if open.
@@ -667,7 +849,7 @@ final class WorkspaceWindowManager: ObservableObject {
                 win.deminiaturize(nil)
             }
             win.makeKeyAndOrderFront(nil)
-            NSApp?.activate()
+            NSApp?.troveActivate()
             if win === window(for: targetSessionId) {
                 noteWindowActivated(sessionId: targetSessionId, window: win)
             }
@@ -760,6 +942,7 @@ final class WorkspaceWindowManager: ObservableObject {
             activeSessionId = resolvedId
             activeAppState = st
             bindActiveStateForwarding(to: st)
+            syncDetachedStageToActiveSelection()
         }
         PrivacyVaultController.shared.setActiveLibraryKey(st.currentVaultLibraryKey)
         rebindSingleHTTPServerToActiveWindow()
@@ -1096,6 +1279,7 @@ final class WorkspaceWindowManager: ObservableObject {
     private func bindActiveStateForwarding(to state: AppState) {
         activeStateForwardCancellable?.cancel()
         activeSelectionForwardCancellable?.cancel()
+        activePrimaryFollowCancellable?.cancel()
         lastCommandMenuSnapshot = CommandMenuSnapshot(from: state)
         activeStateForwardCancellable = state.objectWillChange
             .sink { [weak self] _ in
@@ -1104,6 +1288,20 @@ final class WorkspaceWindowManager: ObservableObject {
         activeSelectionForwardCancellable = state.selectionState.objectWillChange
             .sink { [weak self] _ in
                 self?.scheduleCommandMenuSnapshotCheck()
+            }
+        activePrimaryFollowCancellable = state.selectionState.$primarySelectedIndex
+            .removeDuplicates()
+            .sink { [weak self] nextPrimary in
+                guard let self,
+                      self.detachedStageFollowsSelection,
+                      self.isDetachedLightboxOpen,
+                      !PrivacyVaultController.shared.isPrivacyShieldActive,
+                      let nextPrimary,
+                      !self.activeAppState.isItemHiddenInLockedVault(itemIdx: nextPrimary)
+                else { return }
+                if self._detachedLightboxItemIdx != nextPrimary {
+                    self._detachedLightboxItemIdx = nextPrimary
+                }
             }
     }
 
@@ -1144,7 +1342,7 @@ final class WorkspaceWindowManager: ObservableObject {
         win.contentViewController = hosting
         attachWindow(win, for: sessionId)
         win.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        NSApp.troveActivate()
     }
 
     private func openFallbackLibraryManagerWindow() {
@@ -1168,7 +1366,7 @@ final class WorkspaceWindowManager: ObservableObject {
         registerLibraryManagerWindow(win)
         win.center()
         win.makeKeyAndOrderFront(nil)
-        NSApp?.activate()
+        NSApp?.troveActivate()
     }
 }
 
@@ -1292,5 +1490,58 @@ struct WindowSessionLifecycleBridge: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
         coordinator.detach()
+    }
+}
+
+// MARK: - Director Dual-Screen Titlebar Follow-Selection Toggle Pill (v0.9.5)
+
+private struct DetachedFollowSelectionAccessoryView: View {
+    @ObservedObject var windowManager: WorkspaceWindowManager
+
+    var body: some View {
+        let following = windowManager.detachedStageFollowsSelection
+        Button {
+            windowManager.toggleDetachedStageFollowSelection()
+        } label: {
+            HStack(spacing: 4.5) {
+                Image(systemName: following ? "link" : "lock.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(
+                    following
+                        ? TroveL10n.t("detached.v095.pill.following", fallback: "跟随主墙选区")
+                        : TroveL10n.t("detached.v095.pill.locked", fallback: "已锁定画面")
+                )
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+            }
+            .foregroundStyle(following ? Color.accentColor : Color.secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                following ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.08),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        following ? Color.accentColor.opacity(0.32) : Color.primary.opacity(0.14),
+                        lineWidth: 0.65
+                    )
+                    .allowsHitTesting(false)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, 8)
+        .help(
+            following
+                ? TroveL10n.t("detached.v095.pill.following_help", fallback: "导演双屏同步中：主墙切换选区会实时推送至本副屏（点按锁定当前画面）")
+                : TroveL10n.t("detached.v095.pill.locked_help", fallback: "当前副屏画面已锁定（点按恢复跟随主墙选区）")
+        )
+        .accessibilityLabel(
+            following
+                ? TroveL10n.t("detached.v095.pill.following", fallback: "跟随主墙选区")
+                : TroveL10n.t("detached.v095.pill.locked", fallback: "已锁定画面")
+        )
     }
 }

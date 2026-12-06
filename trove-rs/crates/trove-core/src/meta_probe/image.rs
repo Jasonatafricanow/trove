@@ -7,6 +7,7 @@ use crate::imageio::apply_exif_orientation;
 use crate::record::{MEDIA_FLAG_ANIMATED, MEDIA_FLAG_HAS_ALPHA, MEDIA_FLAG_HDR, MEDIA_FLAG_RAW};
 
 use super::ai::{extract_ai_from_text_chunks, extract_ai_from_xmp_text, parse_ai_from_any_text};
+use super::c2pa::{parse_c2pa_jumbf, reassemble_jpeg_app11_jumbf, MAX_C2PA_BYTES};
 use super::exif_tiff::{
     extract_content_id_from_xmp, parse_tiff_full, parse_tiff_ifd0_slice, tiff_result_to_ai,
     xmp_indicates_hdr_gain_map,
@@ -213,12 +214,17 @@ pub(crate) fn parse_jpeg_dims_with_exif<R: Read + Seek>(r: &mut R) -> (u32, u32)
 pub(crate) fn probe_jpeg_reader<R: Read + Seek>(r: &mut R) -> MediaMetaProbe {
     let mut out = MediaMetaProbe::default();
     let mut icc_chunks: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut app11_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut app11_total_bytes = 0usize;
 
     walk_jpeg_segments(r, |marker, payload_len, br| {
         let want = match marker {
             0xE1 => (14..=262_144).contains(&payload_len),
             0xE2 => (15..=131_072).contains(&payload_len),
-            0xEB => (8..=262_144).contains(&payload_len),
+            0xEB => {
+                (8..=262_144).contains(&payload_len)
+                    && app11_total_bytes.saturating_add(payload_len) <= MAX_C2PA_BYTES
+            }
             0xFE => out.ai.is_none() && (1..=262_144).contains(&payload_len),
             _ => false,
         };
@@ -262,16 +268,11 @@ pub(crate) fn probe_jpeg_reader<R: Read + Seek>(r: &mut R) -> MediaMetaProbe {
                 }
             }
             0xEB => {
-                if payload.windows(4).any(|w| w == b"jumb" || w == b"c2pa") {
-                    out.has_c2pa = true;
-                    if out.ai.is_none()
-                        && payload.windows(22).any(|w| w == b"trainedAlgorithmicMedia")
-                    {
-                        out.ai = Some(AiMeta {
-                            generator: Some("c2pa_ai".to_string()),
-                            ..Default::default()
-                        });
-                    }
+                if payload.starts_with(b"JP")
+                    || payload.windows(4).any(|w| w == b"jumb" || w == b"c2pa")
+                {
+                    app11_total_bytes = app11_total_bytes.saturating_add(payload.len());
+                    app11_chunks.push(payload);
                 }
             }
             0xFE => {
@@ -282,6 +283,24 @@ pub(crate) fn probe_jpeg_reader<R: Read + Seek>(r: &mut R) -> MediaMetaProbe {
         }
         JpegStep::Consumed
     });
+
+    if !app11_chunks.is_empty() {
+        for box_buf in reassemble_jpeg_app11_jumbf(&app11_chunks) {
+            if let Some(c2pa) = parse_c2pa_jumbf(&box_buf) {
+                out.has_c2pa = true;
+                if out.ai.is_none() && c2pa.digital_source_type == "ai_generated" {
+                    out.ai = Some(AiMeta {
+                        generator: c2pa
+                            .claim_generator
+                            .clone()
+                            .or_else(|| Some("c2pa_ai".to_string())),
+                        ..Default::default()
+                    });
+                }
+                out.c2pa = Some(c2pa);
+            }
+        }
+    }
 
     if !icc_chunks.is_empty() {
         icc_chunks.sort_by_key(|(seq, _)| *seq);
@@ -551,7 +570,16 @@ pub(crate) fn probe_webp_source<S: ByteSource>(src: &mut S) -> MediaMetaProbe {
                         }
                     }
                 }
-                b"C2PA" | b"JUMB" => out.has_c2pa = true,
+                b"C2PA" | b"JUMB" => {
+                    out.has_c2pa = true;
+                    if sz <= MAX_C2PA_BYTES as u64 {
+                        if let Some(buf) = src.read_range(body, body + sz) {
+                            if let Some(c2pa) = parse_c2pa_jumbf(&buf) {
+                                out.c2pa = Some(c2pa);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -676,7 +704,7 @@ pub(crate) fn probe_png_source<S: ByteSource>(src: &mut S) -> MediaMetaProbe {
             }
             b"caBX" => {
                 out.has_c2pa = true;
-                false
+                len <= MAX_C2PA_BYTES as u64
             }
             b"acTL" => (4..=64).contains(&len),
             b"cICP" => (4..=32).contains(&len),
@@ -711,6 +739,11 @@ pub(crate) fn probe_png_source<S: ByteSource>(src: &mut S) -> MediaMetaProbe {
                         }
                     }
                     b"iCCP" => out.color_profile = parse_png_iccp_profile(&payload),
+                    b"caBX" => {
+                        if let Some(c2pa) = parse_c2pa_jumbf(&payload) {
+                            out.c2pa = Some(c2pa);
+                        }
+                    }
                     b"eXIf" => {
                         let t = parse_tiff_full(&payload);
                         out.exif = t.exif.clone();

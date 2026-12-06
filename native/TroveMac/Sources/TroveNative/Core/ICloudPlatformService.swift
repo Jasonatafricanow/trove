@@ -1242,11 +1242,13 @@ final class ICloudHydrationManager: ObservableObject {
 final class ICloudSoftLeaseManager: @unchecked Sendable {
     /// Peer lease older than 90s is treated as stale (crashed/offline peer) and ignored.
     static let staleThresholdMs: Int64 = 90_000
-    /// Minimum interval between lease heartbeat writes during active editing (5 minutes — zero battery drain).
-    static let mutationThrottleSeconds: TimeInterval = 300.0
+    /// Minimum interval between lease heartbeat writes during active editing (20s, well below
+    /// `staleThresholdMs = 90_000`, eliminating the 210s blind window while avoiding per-keystroke disk churn).
+    static let mutationThrottleSeconds: TimeInterval = 20.0
 
     private let lock = NSLock()
     private var lastWriteUptimeByLibrary: [String: TimeInterval] = [:]
+    private var lastWriteWallMsByLibrary: [String: Int64] = [:]
     private var activeLeaseURLByLibrary: [String: URL] = [:]
     private var takeoverFloorMsByLibrary: [String: Int64] = [:]
 
@@ -1380,6 +1382,7 @@ final class ICloudSoftLeaseManager: @unchecked Sendable {
         let key = canonicalLibraryKey(for: libraryURL)
         let leaseURL: URL? = lock.withLock {
             lastWriteUptimeByLibrary.removeValue(forKey: key)
+            lastWriteWallMsByLibrary.removeValue(forKey: key)
             takeoverFloorMsByLibrary.removeValue(forKey: key)
             return activeLeaseURLByLibrary.removeValue(forKey: key)
         } ?? leasesDirectory(for: libraryURL)?.appendingPathComponent("\(deviceId).json")
@@ -1393,23 +1396,34 @@ final class ICloudSoftLeaseManager: @unchecked Sendable {
         guard let dir = leasesDirectory(for: libraryURL) else { return }
         let key = canonicalLibraryKey(for: libraryURL)
         let nowUptime = ProcessInfo.processInfo.systemUptime
-        let shouldWrite: Bool = lock.withLock {
-            if !force, let prev = lastWriteUptimeByLibrary[key],
-               (nowUptime - prev) < Self.mutationThrottleSeconds
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let throttleMs = Int64(Self.mutationThrottleSeconds * 1000.0)
+
+        let gate: (shouldWrite: Bool, prevUptime: TimeInterval?, prevWallMs: Int64?) = lock.withLock {
+            let prevUptime = lastWriteUptimeByLibrary[key]
+            let prevWallMs = lastWriteWallMsByLibrary[key]
+            let hasActiveLease = activeLeaseURLByLibrary[key] != nil
+            if !force,
+               hasActiveLease,
+               let prevUptime,
+               let prevWallMs,
+               (nowUptime - prevUptime) < Self.mutationThrottleSeconds,
+               (nowMs - prevWallMs) >= 0,
+               (nowMs - prevWallMs) < throttleMs
             {
-                return false
+                return (false, prevUptime, prevWallMs)
             }
             lastWriteUptimeByLibrary[key] = nowUptime
-            return true
+            lastWriteWallMsByLibrary[key] = nowMs
+            return (true, prevUptime, prevWallMs)
         }
-        guard shouldWrite else { return }
+        guard gate.shouldWrite else { return }
 
         let fm = FileManager.default
         if !fm.fileExists(atPath: dir.path) {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         let leaseURL = dir.appendingPathComponent("\(deviceId).json")
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         let effectiveTs = max(nowMs, minUpdatedAtMs ?? 0)
         let doc = CloudSoftLeaseInfo(
             deviceId: deviceId,
@@ -1420,10 +1434,30 @@ final class ICloudSoftLeaseManager: @unchecked Sendable {
         )
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
-        if let data = try? enc.encode(doc) {
-            try? data.write(to: leaseURL, options: .atomic)
+        do {
+            let data = try enc.encode(doc)
+            try data.write(to: leaseURL, options: .atomic)
             lock.withLock {
                 activeLeaseURLByLibrary[key] = leaseURL
+                lastWriteWallMsByLibrary[key] = effectiveTs
+            }
+        } catch {
+            // Roll back throttle timestamps on write failure so the next mutation retries immediately.
+            lock.withLock {
+                if lastWriteUptimeByLibrary[key] == nowUptime {
+                    if let prev = gate.prevUptime {
+                        lastWriteUptimeByLibrary[key] = prev
+                    } else {
+                        lastWriteUptimeByLibrary.removeValue(forKey: key)
+                    }
+                }
+                if lastWriteWallMsByLibrary[key] == nowMs {
+                    if let prev = gate.prevWallMs {
+                        lastWriteWallMsByLibrary[key] = prev
+                    } else {
+                        lastWriteWallMsByLibrary.removeValue(forKey: key)
+                    }
+                }
             }
         }
     }

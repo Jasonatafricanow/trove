@@ -1716,7 +1716,8 @@ pub extern "C" fn trove_items_card_meta_slab(
         let l = handle.read_lib();
 
         // Fast-path filter: only query SQLite when bits 0..=5 are requested and card is not plain visual.
-        // Bit 6 (`videoSummary`) is served 100% from RAM `rec.domain_meta` with zero SQLite roundtrip!
+        // Bit 6 (`videoSummary`) and v0.9.5 bits 7..=10 (`quality`, `aiEnrichment`, `revLinks`, `c2pa`)
+        // are served 100% from sparse RAM maps / `rec.domain_meta` with ZERO SQLite roundtrips!
         let mut needed_ids: Vec<&str> = Vec::new();
         let mut seen_ids: HashSet<&str> = HashSet::new();
         if (fields_mask & 0x3F) != 0 && l.store.is_some() {
@@ -1754,7 +1755,8 @@ pub extern "C" fn trove_items_card_meta_slab(
             if fields_mask == 0 {
                 continue;
             }
-            let Some(rec) = l.records.get(item_idx as usize) else {
+            let idx_usize = item_idx as usize;
+            let Some(rec) = l.records.get(idx_usize) else {
                 continue;
             };
             let (dom, repr, subtype, gram, ckind) = rec.effective_taxonomy();
@@ -1768,235 +1770,337 @@ pub extern "C" fn trove_items_card_meta_slab(
                 && rec.compound_count == 0
                 && rec.domain_meta.is_none()
                 && !has_watch_pc;
-            if is_plain_visual {
+
+            // v0.9.5 sparse RAM-only lookups (bits 7..=10) — O(1) empty-map short-circuit, zero SQLite I/O.
+            let ram_qual = if (fields_mask & (1 << 7)) != 0 {
+                l.quality_meta_for(idx_usize)
+            } else {
+                None
+            };
+            let ram_ai = if (fields_mask & (1 << 8)) != 0 {
+                l.ai_enrichment_for(idx_usize)
+            } else {
+                None
+            };
+            let ram_rev_links = if (fields_mask & (1 << 9)) != 0 {
+                l.rev_link_counts_for(idx_usize)
+            } else {
+                None
+            };
+            let ram_c2pa = if (fields_mask & (1 << 10)) != 0 {
+                l.c2pa_summary_for(idx_usize)
+            } else {
+                None
+            };
+            let has_sparse_ram_meta = ram_qual.is_some()
+                || ram_ai.is_some()
+                || ram_rev_links.is_some()
+                || ram_c2pa.is_some();
+
+            if is_plain_visual && !has_sparse_ram_meta {
                 continue;
             }
 
-            let batch = batch_map.get(rec.id.as_str());
             let mut obj = Map::new();
-            let batch_mc = batch.map(|b| b.member_count).unwrap_or(0);
-            let eff_mc = rec.compound_count.max(batch_mc);
 
-            // bit 0: compound summary (mc, ck, roles)
-            if (fields_mask & (1 << 0)) != 0
-                && (eff_mc > 0
-                    || repr == AssetRepresentation::Compound
-                    || ckind != CompoundKind::None)
-            {
-                if eff_mc > 0 {
-                    obj.insert("mc".into(), json!(eff_mc));
-                }
-                if ckind != CompoundKind::None {
-                    obj.insert("ck".into(), json!(ckind as u8));
-                }
-                if let Some(b) = batch {
-                    if !b.member_roles.is_empty() {
-                        obj.insert("roles".into(), json!(b.member_roles));
-                    }
-                }
-            }
+            if !is_plain_visual {
+                let batch = batch_map.get(rec.id.as_str());
+                let batch_mc = batch.map(|b| b.member_count).unwrap_or(0);
+                let eff_mc = rec.compound_count.max(batch_mc);
 
-            // bit 1: text / prompt / code snippet summary (ex, lang, vars)
-            if (fields_mask & (1 << 1)) != 0 {
-                let preview = batch
-                    .and_then(|b| b.preview_text.as_deref())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| l.payload_text_by_id.get(rec.id.as_str()).map(String::as_str))
-                    .filter(|s| !s.is_empty());
-                if let Some(ex_raw) = preview {
-                    let excerpt: String = ex_raw.chars().take(240).collect();
-                    obj.insert("ex".into(), json!(excerpt));
-                }
-                let code_lang = batch
-                    .and_then(|b| b.domain_meta.as_ref())
-                    .and_then(|dm| dm.code_lang.as_deref())
-                    .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.code_lang.as_deref()))
-                    .filter(|s| !s.is_empty());
-                if let Some(lang) = code_lang {
-                    obj.insert("lang".into(), json!(lang));
-                }
-                let is_prompt = batch
-                    .and_then(|b| b.payload_kind.as_deref())
-                    == Some("prompt_template")
-                    || subtype == trove_types::AssetSubtype::PromptTemplate;
-                if is_prompt {
-                    let src_text = l
-                        .payload_text_by_id
-                        .get(rec.id.as_str())
-                        .map(String::as_str)
-                        .or(preview)
-                        .unwrap_or("");
-                    let vars = extract_prompt_vars(src_text);
-                    if !vars.is_empty() {
-                        obj.insert("vars".into(), json!(vars));
-                    }
-                }
-            }
-
-            // bit 2: swatch / gradient / easing curve summary (sw, curve)
-            if (fields_mask & (1 << 2)) != 0 {
-                let bj = batch.and_then(|b| b.body_json.as_deref());
-                let pkind = batch.and_then(|b| b.payload_kind.as_deref()).unwrap_or("");
-                let bt = if matches!(pkind, "palette" | "gradient") {
-                    l.payload_text_by_id.get(rec.id.as_str()).map(String::as_str)
-                } else {
-                    None
-                };
-                let sw = extract_swatches_from_payload(bj, bt);
-                if !sw.is_empty() {
-                    obj.insert("sw".into(), json!(sw));
-                }
-                if let Some(curve) = extract_curve_from_payload(bj) {
-                    obj.insert("curve".into(), json!(curve));
-                }
-            }
-
-            // bit 3: audio summary (bpm, key, lufs, ucs, pk)
-            if (fields_mask & (1 << 3)) != 0 {
-                let dm_batch = batch.and_then(|b| b.domain_meta.as_ref());
-                let bpm = dm_batch
-                    .and_then(|dm| dm.audio_bpm)
-                    .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.audio_bpm.map(f64::from)));
-                if let Some(v) = bpm {
-                    obj.insert("bpm".into(), json!(v));
-                }
-                let akey = dm_batch
-                    .and_then(|dm| dm.audio_key.as_deref())
-                    .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.audio_key.as_deref()))
-                    .filter(|s| !s.is_empty());
-                if let Some(v) = akey {
-                    obj.insert("key".into(), json!(v));
-                }
-                let lufs = dm_batch
-                    .and_then(|dm| dm.audio_lufs)
-                    .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.audio_lufs.map(f64::from)));
-                if let Some(v) = lufs {
-                    obj.insert("lufs".into(), json!(v));
-                }
-                let ucs = dm_batch
-                    .and_then(|dm| dm.audio_ucs_cat.as_deref())
-                    .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.audio_ucs_cat.as_deref()))
-                    .filter(|s| !s.is_empty());
-                if let Some(v) = ucs {
-                    obj.insert("ucs".into(), json!(v));
-                }
-                if let Some(pk) = batch.and_then(|b| b.audio_peaks_64.as_ref()) {
-                    if !pk.is_empty() {
-                        obj.insert("pk".into(), json!(pk));
-                    }
-                }
-            }
-
-            // bit 4: font summary (fam, fstyles, cjk, lic, axes)
-            if (fields_mask & (1 << 4)) != 0 {
-                let dm_batch = batch.and_then(|b| b.domain_meta.as_ref());
-                let fam = dm_batch
-                    .and_then(|dm| dm.font_family.as_deref())
-                    .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.font_family.as_deref()))
-                    .filter(|s| !s.is_empty());
-                if let Some(v) = fam {
-                    obj.insert("fam".into(), json!(v));
-                }
-                let fstyles = if ckind == CompoundKind::FontFamily {
-                    eff_mc
-                } else if dom == AssetDomain::Typography {
+                // bit 0: compound summary (mc, ck, roles)
+                if (fields_mask & (1 << 0)) != 0
+                    && (eff_mc > 0
+                        || repr == AssetRepresentation::Compound
+                        || ckind != CompoundKind::None)
+                {
                     if eff_mc > 0 {
-                        eff_mc
-                    } else if fam.is_some() {
-                        1
-                    } else {
-                        0
+                        obj.insert("mc".into(), json!(eff_mc));
                     }
-                } else {
-                    0
-                };
-                if fstyles > 0 {
-                    obj.insert("fstyles".into(), json!(fstyles));
-                }
-                let cjk = dm_batch
-                    .map(|dm| dm.font_cjk_mask)
-                    .or_else(|| rec.domain_meta.as_ref().map(|dm| dm.font_cjk_mask as i64))
-                    .unwrap_or(0);
-                if cjk != 0 {
-                    obj.insert("cjk".into(), json!(cjk));
-                }
-                let lic = dm_batch
-                    .and_then(|dm| dm.font_license.as_deref())
-                    .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.font_license.as_deref()))
-                    .filter(|s| !s.is_empty());
-                if let Some(v) = lic {
-                    obj.insert("lic".into(), json!(v));
-                }
-                let axes = extract_font_axis_tags(
-                    dm_batch.and_then(|dm| dm.font_axes_json.as_deref()),
-                );
-                if !axes.is_empty() {
-                    obj.insert("axes".into(), json!(axes));
-                }
-            }
-
-            // bit 5: archive / document / subtype summary (pages, sub)
-            if (fields_mask & (1 << 5)) != 0 {
-                let dm_batch = batch.and_then(|b| b.domain_meta.as_ref());
-                let pages = dm_batch
-                    .and_then(|dm| dm.page_count)
-                    .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.page_count.map(i64::from)));
-                if let Some(p) = pages {
-                    if p > 0 {
-                        obj.insert("pages".into(), json!(p));
+                    if ckind != CompoundKind::None {
+                        obj.insert("ck".into(), json!(ckind as u8));
                     }
-                }
-                let sub_str = dm_batch
-                    .and_then(|dm| dm.font_subfamily.as_deref())
-                    .or_else(|| dm_batch.and_then(|dm| dm.aigc_arch.as_deref()))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| subtype.key());
-                if !sub_str.is_empty() && sub_str != "generic" {
-                    obj.insert("sub".into(), json!(sub_str));
-                }
-            }
-
-            // bit 6: video summary (fps, vc, log, ac, bc, vfr, br, tc, ha, alpha) — pure RAM, zero SQLite I/O
-            if (fields_mask & (1 << 6)) != 0 {
-                if let Some(dm) = rec.domain_meta.as_deref() {
-                    if let Some(fps) = dm.video_fps() {
-                        obj.insert("fps".into(), json!(fps));
-                    }
-                    if let Some(vc) = dm.video_codec.as_deref().filter(|s| !s.is_empty()) {
-                        obj.insert("vc".into(), json!(vc));
-                    }
-                    if let Some(lp) = dm.video_log_profile.as_deref().filter(|s| !s.is_empty()) {
-                        obj.insert("log".into(), json!(lp));
-                    }
-                    if dm.video_audio_channels > 0 {
-                        obj.insert("ac".into(), json!(dm.video_audio_channels));
-                    }
-                    if dm.video_bookmark_count > 0 {
-                        obj.insert("bc".into(), json!(dm.video_bookmark_count));
-                    }
-                    if dm.video_is_vfr() {
-                        obj.insert("vfr".into(), json!(true));
-                    }
-                    if let Some(br) = dm.video_bitrate_kbps {
-                        obj.insert("br".into(), json!(br));
-                    }
-                    if let Some(tc) = dm.video_start_timecode.as_deref().filter(|s| !s.is_empty()) {
-                        obj.insert("tc".into(), json!(tc));
-                    }
-                    if let Some(ha) = dm.video_has_audio() {
-                        obj.insert("ha".into(), json!(ha));
-                    }
-                    if dm.video_has_alpha() {
-                        obj.insert("alpha".into(), json!(true));
-                    }
-                }
-                if dom == AssetDomain::MotionVideo {
-                    if let Some(ws) = l.watch_stats_by_id.get(&rec.id) {
-                        if ws.pc > 0 {
-                            obj.insert("pc".into(), json!(ws.pc));
+                    if let Some(b) = batch {
+                        if !b.member_roles.is_empty() {
+                            obj.insert("roles".into(), json!(b.member_roles));
                         }
                     }
                 }
+
+                // bit 1: text / prompt / code snippet summary (ex, lang, vars)
+                if (fields_mask & (1 << 1)) != 0 {
+                    let preview = batch
+                        .and_then(|b| b.preview_text.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| l.payload_text_by_id.get(rec.id.as_str()).map(String::as_str))
+                        .filter(|s| !s.is_empty());
+                    if let Some(ex_raw) = preview {
+                        let excerpt: String = ex_raw.chars().take(240).collect();
+                        obj.insert("ex".into(), json!(excerpt));
+                    }
+                    let code_lang = batch
+                        .and_then(|b| b.domain_meta.as_ref())
+                        .and_then(|dm| dm.code_lang.as_deref())
+                        .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.code_lang.as_deref()))
+                        .filter(|s| !s.is_empty());
+                    if let Some(lang) = code_lang {
+                        obj.insert("lang".into(), json!(lang));
+                    }
+                    let is_prompt = batch
+                        .and_then(|b| b.payload_kind.as_deref())
+                        == Some("prompt_template")
+                        || subtype == trove_types::AssetSubtype::PromptTemplate;
+                    if is_prompt {
+                        let src_text = l
+                            .payload_text_by_id
+                            .get(rec.id.as_str())
+                            .map(String::as_str)
+                            .or(preview)
+                            .unwrap_or("");
+                        let vars = extract_prompt_vars(src_text);
+                        if !vars.is_empty() {
+                            obj.insert("vars".into(), json!(vars));
+                        }
+                    }
+                }
+
+                // bit 2: swatch / gradient / easing curve summary (sw, curve)
+                if (fields_mask & (1 << 2)) != 0 {
+                    let bj = batch.and_then(|b| b.body_json.as_deref());
+                    let pkind = batch.and_then(|b| b.payload_kind.as_deref()).unwrap_or("");
+                    let bt = if matches!(pkind, "palette" | "gradient") {
+                        l.payload_text_by_id.get(rec.id.as_str()).map(String::as_str)
+                    } else {
+                        None
+                    };
+                    let sw = extract_swatches_from_payload(bj, bt);
+                    if !sw.is_empty() {
+                        obj.insert("sw".into(), json!(sw));
+                    }
+                    if let Some(curve) = extract_curve_from_payload(bj) {
+                        obj.insert("curve".into(), json!(curve));
+                    }
+                }
+
+                // bit 3: audio summary (bpm, key, lufs, ucs, pk)
+                if (fields_mask & (1 << 3)) != 0 {
+                    let dm_batch = batch.and_then(|b| b.domain_meta.as_ref());
+                    let bpm = dm_batch
+                        .and_then(|dm| dm.audio_bpm)
+                        .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.audio_bpm.map(f64::from)));
+                    if let Some(v) = bpm {
+                        obj.insert("bpm".into(), json!(v));
+                    }
+                    let akey = dm_batch
+                        .and_then(|dm| dm.audio_key.as_deref())
+                        .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.audio_key.as_deref()))
+                        .filter(|s| !s.is_empty());
+                    if let Some(v) = akey {
+                        obj.insert("key".into(), json!(v));
+                    }
+                    let lufs = dm_batch
+                        .and_then(|dm| dm.audio_lufs)
+                        .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.audio_lufs.map(f64::from)));
+                    if let Some(v) = lufs {
+                        obj.insert("lufs".into(), json!(v));
+                    }
+                    let ucs = dm_batch
+                        .and_then(|dm| dm.audio_ucs_cat.as_deref())
+                        .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.audio_ucs_cat.as_deref()))
+                        .filter(|s| !s.is_empty());
+                    if let Some(v) = ucs {
+                        obj.insert("ucs".into(), json!(v));
+                    }
+                    if let Some(pk) = batch.and_then(|b| b.audio_peaks_64.as_ref()) {
+                        if !pk.is_empty() {
+                            obj.insert("pk".into(), json!(pk));
+                        }
+                    }
+                }
+
+                // bit 4: font summary (fam, fstyles, cjk, lic, axes)
+                if (fields_mask & (1 << 4)) != 0 {
+                    let dm_batch = batch.and_then(|b| b.domain_meta.as_ref());
+                    let fam = dm_batch
+                        .and_then(|dm| dm.font_family.as_deref())
+                        .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.font_family.as_deref()))
+                        .filter(|s| !s.is_empty());
+                    if let Some(v) = fam {
+                        obj.insert("fam".into(), json!(v));
+                    }
+                    let fstyles = if ckind == CompoundKind::FontFamily {
+                        eff_mc
+                    } else if dom == AssetDomain::Typography {
+                        if eff_mc > 0 {
+                            eff_mc
+                        } else if fam.is_some() {
+                            1
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    if fstyles > 0 {
+                        obj.insert("fstyles".into(), json!(fstyles));
+                    }
+                    let cjk = dm_batch
+                        .map(|dm| dm.font_cjk_mask)
+                        .or_else(|| rec.domain_meta.as_ref().map(|dm| dm.font_cjk_mask as i64))
+                        .unwrap_or(0);
+                    if cjk != 0 {
+                        obj.insert("cjk".into(), json!(cjk));
+                    }
+                    let lic = dm_batch
+                        .and_then(|dm| dm.font_license.as_deref())
+                        .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.font_license.as_deref()))
+                        .filter(|s| !s.is_empty());
+                    if let Some(v) = lic {
+                        obj.insert("lic".into(), json!(v));
+                    }
+                    let axes = extract_font_axis_tags(
+                        dm_batch.and_then(|dm| dm.font_axes_json.as_deref()),
+                    );
+                    if !axes.is_empty() {
+                        obj.insert("axes".into(), json!(axes));
+                    }
+                }
+
+                // bit 5: archive / document / subtype summary (pages, sub)
+                if (fields_mask & (1 << 5)) != 0 {
+                    let dm_batch = batch.and_then(|b| b.domain_meta.as_ref());
+                    let pages = dm_batch
+                        .and_then(|dm| dm.page_count)
+                        .or_else(|| rec.domain_meta.as_ref().and_then(|dm| dm.page_count.map(i64::from)));
+                    if let Some(p) = pages {
+                        if p > 0 {
+                            obj.insert("pages".into(), json!(p));
+                        }
+                    }
+                    let sub_str = dm_batch
+                        .and_then(|dm| dm.font_subfamily.as_deref())
+                        .or_else(|| dm_batch.and_then(|dm| dm.aigc_arch.as_deref()))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| subtype.key());
+                    if !sub_str.is_empty() && sub_str != "generic" {
+                        obj.insert("sub".into(), json!(sub_str));
+                    }
+                }
+
+                // bit 6: video summary (fps, vc, log, ac, bc, vfr, br, tc, ha, alpha) — pure RAM, zero SQLite I/O
+                if (fields_mask & (1 << 6)) != 0 {
+                    if let Some(dm) = rec.domain_meta.as_deref() {
+                        if let Some(fps) = dm.video_fps() {
+                            obj.insert("fps".into(), json!(fps));
+                        }
+                        if let Some(vc) = dm.video_codec.as_deref().filter(|s| !s.is_empty()) {
+                            obj.insert("vc".into(), json!(vc));
+                        }
+                        if let Some(lp) = dm.video_log_profile.as_deref().filter(|s| !s.is_empty()) {
+                            obj.insert("log".into(), json!(lp));
+                        }
+                        if dm.video_audio_channels > 0 {
+                            obj.insert("ac".into(), json!(dm.video_audio_channels));
+                        }
+                        if dm.video_bookmark_count > 0 {
+                            obj.insert("bc".into(), json!(dm.video_bookmark_count));
+                        }
+                        if dm.video_is_vfr() {
+                            obj.insert("vfr".into(), json!(true));
+                        }
+                        if let Some(br) = dm.video_bitrate_kbps {
+                            obj.insert("br".into(), json!(br));
+                        }
+                        if let Some(tc) = dm.video_start_timecode.as_deref().filter(|s| !s.is_empty()) {
+                            obj.insert("tc".into(), json!(tc));
+                        }
+                        if let Some(ha) = dm.video_has_audio() {
+                            obj.insert("ha".into(), json!(ha));
+                        }
+                        if dm.video_has_alpha() {
+                            obj.insert("alpha".into(), json!(true));
+                        }
+                    }
+                    if dom == AssetDomain::MotionVideo {
+                        if let Some(ws) = l.watch_stats_by_id.get(&rec.id) {
+                            if ws.pc > 0 {
+                                obj.insert("pc".into(), json!(ws.pc));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // bit 7 (0x080): quality ("qual": {"ae"?, "sh"?, "bl"?, "ec"?, "ut"?}) — pure RAM, zero SQLite I/O
+            if let Some(q) = ram_qual {
+                let mut qm = Map::new();
+                if let Some(v) = q.aesthetic_score.filter(|v| v.is_finite()) {
+                    qm.insert("ae".into(), json!(v));
+                }
+                if let Some(v) = q.sharp_score.filter(|v| v.is_finite()) {
+                    qm.insert("sh".into(), json!(v));
+                }
+                if let Some(v) = q.blur_score.filter(|v| v.is_finite()) {
+                    qm.insert("bl".into(), json!(v));
+                }
+                if q.eyes_closed {
+                    qm.insert("ec".into(), json!(true));
+                }
+                if q.is_utility {
+                    qm.insert("ut".into(), json!(true));
+                }
+                if !qm.is_empty() {
+                    obj.insert("qual".into(), Value::Object(qm));
+                }
+            }
+
+            // bit 8 (0x100): AI enrichment ("ai": {"st"?, "lt"?, "md"?, "cap"?(<=120)}) — pure RAM, zero SQLite I/O
+            if let Some(ai) = ram_ai {
+                let mut am = Map::new();
+                let st = ai.style.trim();
+                if !st.is_empty() {
+                    am.insert("st".into(), json!(st));
+                }
+                let lt = ai.lighting.trim();
+                if !lt.is_empty() {
+                    am.insert("lt".into(), json!(lt));
+                }
+                let md = ai.mood.trim();
+                if !md.is_empty() {
+                    am.insert("md".into(), json!(md));
+                }
+                let cap = ai.caption.trim();
+                if !cap.is_empty() {
+                    let cap_trunc: String = cap.chars().take(120).collect();
+                    am.insert("cap".into(), json!(cap_trunc));
+                }
+                if !am.is_empty() {
+                    obj.insert("ai".into(), Value::Object(am));
+                }
+            }
+
+            // bit 9 (0x200): revision & lineage counts ("rev"?:u16, "lnk"?:u16) — pure RAM, zero SQLite I/O
+            if let Some((rev_cnt, lnk_cnt)) = ram_rev_links {
+                if rev_cnt > 0 {
+                    obj.insert("rev".into(), json!(rev_cnt));
+                }
+                if lnk_cnt > 0 {
+                    obj.insert("lnk".into(), json!(lnk_cnt));
+                }
+            }
+
+            // bit 10 (0x400): C2PA summary ("c2pa": {"src", "iss"?}) — pure RAM, zero SQLite I/O
+            if let Some(c2pa) = ram_c2pa {
+                let mut cm = Map::new();
+                let src = c2pa.digital_source_type.trim();
+                cm.insert(
+                    "src".into(),
+                    json!(if src.is_empty() { "unknown" } else { src }),
+                );
+                if let Some(iss) = c2pa.issuer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    cm.insert("iss".into(), json!(iss));
+                }
+                obj.insert("c2pa".into(), Value::Object(cm));
             }
 
             if !obj.is_empty() {

@@ -1,4 +1,5 @@
 import AppKit
+import CoreSpotlight
 import CTroveFFI
 import Foundation
 import SwiftUI
@@ -40,7 +41,7 @@ final class TroveAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate()
+        NSApp.troveActivate()
         TroveWindowFocusHygiene.shared.install()
         let st = appState
         #if TROVE_VERIFY
@@ -70,16 +71,21 @@ final class TroveAppDelegate: NSObject, NSApplicationDelegate {
             )
         }
         #if TROVE_VERIFY
+        SystemServicesProvider.shared.install(refreshDynamicServices: false)
         if Self.liveUITestOutDir == nil && !safeMode {
             st.ingestManager.shouldAutoStartHTTP = true
             st.ingestManager.startIfNeeded()
         }
         #else
+        SystemServicesProvider.shared.install(refreshDynamicServices: true)
         if !safeMode {
             st.ingestManager.shouldAutoStartHTTP = true
             st.ingestManager.startIfNeeded()
+            TroveUpdateChecker.shared.startBackgroundScheduleIfEnabled()
         }
         #endif
+        CoreSpotlightIndexer.shared.startObserving()
+        ExternalEditWatcher.shared.startObserving()
         let hasPendingLibraryOpen = pendingExternalURLs.contains { url in
             if TroveURLSchemeRouter.isTroveURL(url) {
                 return (url.host ?? "").lowercased() == "open"
@@ -117,7 +123,17 @@ final class TroveAppDelegate: NSObject, NSApplicationDelegate {
         handleExternalURLs(urls)
     }
 
+    func application(
+        _ application: NSApplication,
+        continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        CoreSpotlightIndexer.shared.handleUserActivity(userActivity)
+    }
+
     private func handleExternalURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+
         let schemeURLs = urls.filter { TroveURLSchemeRouter.isTroveURL($0) }
         for url in schemeURLs {
             TroveURLSchemeRouter.handle(url)
@@ -136,10 +152,61 @@ final class TroveAppDelegate: NSObject, NSApplicationDelegate {
         if !packURLs.isEmpty {
             TroveAssetPackHandler.handleOpenedPackURLs(packURLs)
         }
+
+        // Ordinary media files or folders dropped onto Dock icon / opened via Finder "Open With"
+        let mediaURLs = urls.filter { url in
+            guard url.isFileURL,
+                  !TroveURLSchemeRouter.isTroveURL(url),
+                  AppState.detectLibraryKind(url.path) == nil,
+                  !TroveAssetPackHandler.isAssetPackURL(url)
+            else { return false }
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+        guard !mediaURLs.isEmpty else { return }
+        guard !PrivacyVaultController.shared.isPrivacyShieldActive else { return }
+
+        let active = WorkspaceWindowManager.shared.activeAppState
+        if let win = WorkspaceWindowManager.shared.existingMainLibraryWindow(includeMiniaturized: true) {
+            if win.isMiniaturized { win.deminiaturize(nil) }
+            win.makeKeyAndOrderFront(nil)
+            NSApp.troveActivate()
+        }
+
+        if active.libHandle != nil {
+            guard active.guardWritableForLibraryMutation() else { return }
+            let targetFolderId: String? = {
+                if case .folder(let fid) = active.scope {
+                    let isReadOnlyPhysicalInPlace = (active.libraryKind == .inPlaceFolder)
+                        && (active.flatFolders.first(where: { $0.id == fid })?.isPhysicalFS == true)
+                    return isReadOnlyPhysicalInPlace ? nil : fid
+                }
+                return nil
+            }()
+            active.importExternalURLs(mediaURLs, targetFolderId: targetFolderId, preserveFolderStructure: true)
+        } else if mediaURLs.count == 1 {
+            let path = mediaURLs[0].standardizedFileURL.path
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+                WorkspaceWindowManager.shared.pendingInPlaceMountPath = path
+                active.openSetupWizard(.mountInPlace)
+            } else {
+                active.showToast(
+                    TroveL10n.t("dock.drop.open_library_first", fallback: "请先打开或创建资源库，再拖入文件导入"),
+                    severity: .info
+                )
+            }
+        } else {
+            active.showToast(
+                TroveL10n.t("dock.drop.open_library_first", fallback: "请先打开或创建资源库，再拖入文件导入"),
+                severity: .info
+            )
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         TroveDiagnostics.shared.log("Application terminating; unregistering temporary session fonts, flushing metadata & checkpointing WAL.", level: .info, category: .app)
+        ExternalEditWatcher.shared.stopAll()
+        TroveUpdateChecker.shared.stopBackgroundSchedule()
         _ = FontActivationService.shared.unregisterAllOnTerminate()
         WorkspaceWindowManager.shared.shutdownAllSessionsForTermination()
     }
@@ -161,22 +228,21 @@ final class TroveAppDelegate: NSObject, NSApplicationDelegate {
                     win.deminiaturize(nil)
                 }
                 win.makeKeyAndOrderFront(nil)
-                NSApp.activate()
+                NSApp.troveActivate()
             }
         } else {
             // Reopen the preferred main library session whenever no live library window exists
             // (including when only Settings, Library Manager, or a detached-stage window remains open).
             mgr.openWindowInvoker?(mgr.preferredMainWindowSessionId)
-            NSApp.activate()
+            NSApp.troveActivate()
         }
         return true
     }
 }
 
-struct TroveNativeApp: App {
-    @NSApplicationDelegateAdaptor(TroveAppDelegate.self) var appDelegate
-
-    init() {
+@MainActor
+private enum TroveNativeAppBootstrap {
+    static func parseInitialArgLibIfNeeded() {
         #if !TROVE_VERIFY
         let args = CommandLine.arguments
         TroveAppDelegate.initialArgLib = args.dropFirst().first {
@@ -184,9 +250,93 @@ struct TroveNativeApp: App {
         }
         #endif
     }
+}
+
+@available(macOS 15.0, *)
+private struct TroveLibraryManagerScene15: Scene {
+    @ObservedObject var windowManager: WorkspaceWindowManager
 
     var body: some Scene {
-        TroveMainScene(windowManager: WorkspaceWindowManager.shared)
+        Window(
+            TroveL10n.t("libmgr.title", fallback: "资源库管理"),
+            id: WorkspaceWindowManager.libraryManagerWindowID
+        ) {
+            LibraryManagerWindowRoot(windowManager: windowManager)
+        }
+        .defaultSize(width: 820, height: 580)
+        .windowToolbarStyle(.unified(showsTitle: true))
+        .windowResizability(.contentMinSize)
+        .troveSuppressLaunchAndRestoration()
+    }
+}
+
+private struct TroveLibraryManagerSceneLegacy: Scene {
+    @ObservedObject var windowManager: WorkspaceWindowManager
+
+    var body: some Scene {
+        Window(
+            TroveL10n.t("libmgr.title", fallback: "资源库管理"),
+            id: WorkspaceWindowManager.libraryManagerWindowID
+        ) {
+            LibraryManagerWindowRoot(windowManager: windowManager)
+        }
+        .defaultSize(width: 820, height: 580)
+        .windowToolbarStyle(.unified(showsTitle: true))
+        .windowResizability(.contentMinSize)
+    }
+}
+
+@available(macOS 15.0, *)
+private struct TroveNativeApp15: App {
+    @NSApplicationDelegateAdaptor(TroveAppDelegate.self) var appDelegate
+
+    init() {
+        TroveNativeAppBootstrap.parseInitialArgLibIfNeeded()
+    }
+
+    var body: some Scene {
+        TroveMainScene(
+            windowManager: WorkspaceWindowManager.shared,
+            libraryManagerScene: TroveLibraryManagerScene15(windowManager: WorkspaceWindowManager.shared)
+        )
+    }
+}
+
+private struct TroveNativeAppLegacy: App {
+    @NSApplicationDelegateAdaptor(TroveAppDelegate.self) var appDelegate
+
+    init() {
+        TroveNativeAppBootstrap.parseInitialArgLibIfNeeded()
+    }
+
+    var body: some Scene {
+        TroveMainScene(
+            windowManager: WorkspaceWindowManager.shared,
+            libraryManagerScene: TroveLibraryManagerSceneLegacy(windowManager: WorkspaceWindowManager.shared)
+        )
+    }
+}
+
+struct TroveNativeApp: App {
+    @NSApplicationDelegateAdaptor(TroveAppDelegate.self) var appDelegate
+
+    init() {
+        TroveNativeAppBootstrap.parseInitialArgLibIfNeeded()
+    }
+
+    static func main() {
+        if #available(macOS 15.0, *) {
+            TroveNativeApp15.main()
+        } else {
+            TroveNativeAppLegacy.main()
+        }
+    }
+
+    var body: some Scene {
+        TroveMainScene(
+            windowManager: WorkspaceWindowManager.shared,
+            libraryManagerScene: TroveLibraryManagerSceneLegacy(windowManager: WorkspaceWindowManager.shared)
+        )
     }
 }
 
@@ -195,15 +345,41 @@ private struct WorkspaceWindowSceneRoot: View {
     let windowManager: WorkspaceWindowManager
     let openWindowAction: (UUID) -> Void
     let openLibraryManagerAction: () -> Void
+    @ObservedObject private var onboarding = FirstRunOnboardingController.shared
 
     var body: some View {
         let currentId = sessionId
         let sessionState = windowManager.session(for: currentId)
         ContentView(appState: sessionState)
+            .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                _ = CoreSpotlightIndexer.shared.handleUserActivity(activity)
+            }
+            .onContinueUserActivity(CSQueryContinuationActionType) { activity in
+                _ = CoreSpotlightIndexer.shared.handleUserActivity(activity)
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: {
+                        onboarding.isPresented
+                            && sessionState.windowSessionId == windowManager.activeSessionId
+                            && !PrivacyVaultController.shared.isPrivacyShieldActive
+                    },
+                    set: { next in
+                        if !next {
+                            onboarding.markCompletedAndDismiss()
+                        }
+                    }
+                )
+            ) {
+                FirstRunOnboardingSheet(appState: sessionState) {
+                    onboarding.markCompletedAndDismiss()
+                }
+            }
             .onAppear {
                 windowManager.openWindowInvoker = openWindowAction
                 windowManager.registerOpenLibraryManagerInvoker(openLibraryManagerAction)
                 windowManager.consumePendingInitialLibraryIfNeeded(for: currentId)
+                onboarding.presentOnFirstLaunchIfNeeded(appState: sessionState)
                 if sessionState.windowSessionId != currentId {
                     let canonicalId = sessionState.windowSessionId
                     DispatchQueue.main.async {
@@ -213,7 +389,7 @@ private struct WorkspaceWindowSceneRoot: View {
                     }
                 }
             }
-            .onChange(of: sessionId) { _, nextId in
+            .troveOnChange(of: sessionId) { _, nextId in
                 let resolved = windowManager.session(for: nextId)
                 if resolved.windowSessionId != nextId {
                     let canonicalId = resolved.windowSessionId
@@ -227,8 +403,9 @@ private struct WorkspaceWindowSceneRoot: View {
     }
 }
 
-private struct TroveMainScene: Scene {
+private struct TroveMainScene<LibraryManagerScene: Scene>: Scene {
     @ObservedObject var windowManager: WorkspaceWindowManager
+    let libraryManagerScene: LibraryManagerScene
     @ObservedObject var floatingMoodboard = FloatingMoodboardController.shared
     @ObservedObject var updateChecker = TroveUpdateChecker.shared
     @ObservedObject var privacyVault = PrivacyVaultController.shared
@@ -301,81 +478,102 @@ private struct TroveMainScene: Scene {
                     Button(TroveL10n.t("menu.check_updates", fallback: "检查更新…")) {
                         updateChecker.triggerInteractiveCheck()
                     }
-                    .disabled(updateChecker.isChecking)
+                    .disabled(updateChecker.isBusy)
                 }
             }
 
             CommandGroup(replacing: .newItem) {
                 Button(TroveL10n.t("menu.new_library", fallback: "新建资源库…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.openSetupWizard(.create)
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(isPrivacyShieldActive)
 
                 Button(TroveL10n.t("menu.new_window", fallback: "新建独立窗口")) {
+                    guard !isPrivacyShieldActive else { return }
                     let seedPath = appState.libraryPath.isEmpty ? nil : appState.libraryPath
                     _ = windowManager.openNewWindow(libraryPath: seedPath)
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(isPrivacyShieldActive)
 
                 Menu(TroveL10n.t("menu.detach_stage", fallback: "在独立副窗打开…")) {
                     Button(TroveL10n.t("menu.detach_lightbox", fallback: "副屏灯箱")) {
+                        guard !isPrivacyShieldActive else { return }
                         windowManager.prepareDetachedLightbox(for: appState)
                         openWindow(id: "detached-stage", value: DetachedStageRequest(kind: .lightbox))
                     }
-                    .disabled(appState.libHandle == nil || (appState.lightboxItemIdx == nil && appState.primarySelectedIndex == nil && windowManager.detachedLightboxItemIdx == nil))
+                    .disabled(isPrivacyShieldActive || appState.libHandle == nil || (appState.lightboxItemIdx == nil && appState.primarySelectedIndex == nil && windowManager.detachedLightboxItemIdx == nil))
 
                     Button(TroveL10n.t("menu.detach_compare", fallback: "副屏对比审片")) {
+                        guard !isPrivacyShieldActive else { return }
                         windowManager.prepareDetachedCompare(for: appState)
                         openWindow(id: "detached-stage", value: DetachedStageRequest(kind: .compare))
                     }
-                    .disabled(appState.libHandle == nil || (appState.compareItemIndices == nil && appState.selectedItemIndices.isEmpty && (windowManager.detachedCompareIndices?.isEmpty ?? true)))
+                    .disabled(isPrivacyShieldActive || appState.libHandle == nil || (appState.compareItemIndices == nil && appState.selectedItemIndices.isEmpty && (windowManager.detachedCompareIndices?.isEmpty ?? true)))
 
                     Button(TroveL10n.t("menu.detach_moodboard", fallback: "副屏情绪板")) {
+                        guard !isPrivacyShieldActive else { return }
                         openWindow(id: "detached-stage", value: DetachedStageRequest(kind: .moodboard))
                     }
-                    .disabled(appState.libHandle == nil)
+                    .disabled(isPrivacyShieldActive || appState.libHandle == nil)
                 }
+                .disabled(isPrivacyShieldActive)
 
                 Divider()
 
                 Button(TroveL10n.t("menu.manage_libraries", fallback: "管理资源库…")) {
+                    guard !isPrivacyShieldActive else { return }
                     windowManager.registerOpenLibraryManagerInvoker {
                         openWindow(id: WorkspaceWindowManager.libraryManagerWindowID)
                     }
                     appState.openLibraryManager()
                 }
                 .keyboardShortcut("l", modifiers: .command)
+                .disabled(isPrivacyShieldActive)
 
                 Button(TroveL10n.t("menu.open_library", fallback: "打开资源库…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.openLibraryPanel()
                 }
                 .keyboardShortcut("o", modifiers: .command)
+                .disabled(isPrivacyShieldActive)
 
                 Button(TroveL10n.t("menu.open_library_new_window", fallback: "在新窗口打开资源库…")) {
+                    guard !isPrivacyShieldActive else { return }
                     windowManager.openLibraryInNewWindowPanel()
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
+                .disabled(isPrivacyShieldActive)
 
                 Button(TroveL10n.t("menu.mount_inplace", fallback: "挂载本地文件夹…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.openSetupWizard(.mountInPlace)
                 }
                 .keyboardShortcut("o", modifiers: [.command, .option])
+                .disabled(isPrivacyShieldActive)
 
                 Button(TroveL10n.t("menu.mount_apple_photos", fallback: "挂载 Apple 照片…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.openSetupWizard(.mountApplePhotos)
                 }
+                .disabled(isPrivacyShieldActive)
 
                 Button(TroveL10n.t("menu.import_apple_photos", fallback: "从 Apple 照片导入相簿…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.showApplePhotosImportSheet = true
                 }
-                .disabled(appState.libHandle == nil || appState.libraryKind != .troveManaged || appState.isApplePhotosLibrary || !appState.isWritable)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil || appState.libraryKind != .troveManaged || appState.isApplePhotosLibrary || !appState.isWritable)
 
                 Button(TroveL10n.t("menu.migrate_eagle", fallback: "从 Eagle 资源库迁移…")) {
+                    guard !isPrivacyShieldActive else { return }
                     let preselected: String? = (appState.libraryKind == .eagleLegacy && !appState.libraryPath.isEmpty)
                         ? appState.libraryPath
                         : appState.recentLibraries.first(where: { $0.resolvedKind == .eagleLegacy })?.path
                     appState.openSetupWizard(.migrate(preselectedSource: preselected))
                 }
+                .disabled(isPrivacyShieldActive)
 
                 Menu(TroveL10n.t("menu.recent_libraries", fallback: "最近打开")) {
                     if appState.recentLibraries.isEmpty {
@@ -388,12 +586,14 @@ private struct TroveMainScene: Scene {
                                 ? TroveL10n.t("libmgr.badge.apple_photos", fallback: "Apple 照片")
                                 : rec.resolvedKind.badgeLabel
                             Button("\(rec.name) · \(badge)") {
+                                guard !isPrivacyShieldActive else { return }
                                 appState.openLibrary(path: rec.path)
                             }
                         }
                         if appState.recentLibraries.count > 12 {
                             Divider()
                             Button(TroveL10n.t("menu.manage_libraries", fallback: "管理资源库…")) {
+                                guard !isPrivacyShieldActive else { return }
                                 windowManager.registerOpenLibraryManagerInvoker {
                                     openWindow(id: WorkspaceWindowManager.libraryManagerWindowID)
                                 }
@@ -402,14 +602,16 @@ private struct TroveMainScene: Scene {
                         }
                     }
                 }
+                .disabled(isPrivacyShieldActive)
 
                 Divider()
 
                 Button(TroveL10n.t("menu.import_files", fallback: "导入文件或文件夹…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.importFilesPanel()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
-                .disabled(appState.libHandle == nil || !appState.isWritable)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil || !appState.isWritable)
 
                 Button(TroveL10n.t("menu.export_assets", fallback: "导出选中素材…")) {
                     guard !isPrivacyShieldActive else { return }
@@ -427,25 +629,28 @@ private struct TroveMainScene: Scene {
                         ? TroveL10n.t("menu.new_virtual_collection", fallback: "新建虚拟合集…")
                         : TroveL10n.t("menu.new_folder", fallback: "新建文件夹…")
                 ) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.newFolderParentId = nil
                     appState.newFolderNameDraft = ""
                     appState.showNewFolderSheet = true
                 }
                 .keyboardShortcut("n", modifiers: [.command, .option])
-                .disabled(appState.libHandle == nil || !appState.isWritable)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil || !appState.isWritable)
 
                 Divider()
 
                 Button(TroveL10n.t("menu.find_duplicates", fallback: "查找重复与相似素材…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.openBatchSheet(.duplicates)
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 Button(TroveL10n.t("menu.maintenance", fallback: "库快照与缺失文件修复…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.openBatchSheet(.maintenance)
                 }
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 if appState.libHandle != nil && appState.libraryKind == .troveManaged {
                     Button(
@@ -453,20 +658,24 @@ private struct TroveMainScene: Scene {
                             ? TroveL10n.t("icloud.action.move_to_local", fallback: "移回本地磁盘…")
                             : TroveL10n.t("icloud.action.move_to_icloud", fallback: "移至 iCloud Drive…")
                     ) {
+                        guard !isPrivacyShieldActive else { return }
                         appState.openBatchSheet(.cloudMove)
                     }
-                    .disabled(appState.hasSyncConflict || !appState.cloudConflictVersions.isEmpty)
+                    .disabled(isPrivacyShieldActive || appState.hasSyncConflict || !appState.cloudConflictVersions.isEmpty)
                 }
 
                 Button(TroveL10n.t("icloud.action.sync_settings", fallback: "iCloud 与同步设置…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.openSettings(tab: .sync)
                 }
+                .disabled(isPrivacyShieldActive)
 
                 Button(
                     appState.isInPlaceLibrary
                         ? TroveL10n.t("menu.rescan_inplace", fallback: "立即扫描对账")
                         : TroveL10n.t("menu.reload_library", fallback: "刷新资源库")
                 ) {
+                    guard !isPrivacyShieldActive else { return }
                     if appState.isInPlaceLibrary {
                         appState.triggerInPlaceRescan()
                     } else {
@@ -474,31 +683,51 @@ private struct TroveMainScene: Scene {
                     }
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
             }
 
             CommandGroup(replacing: .undoRedo) {
                 Button(appState.undoMenuTitle) {
+                    guard !isPrivacyShieldActive else { return }
                     if ClipboardService.isTextInputFirstResponder() {
                         ClipboardService.handleUndoCommand(appState: appState)
+                        return
+                    }
+                    if appState.scope == .moodboards {
+                        NotificationCenter.default.post(name: .troveMoodboardUndoRequested, object: NSApp.keyWindow)
                         return
                     }
                     guard appState.libHandle != nil else { return }
                     appState.undoLast()
                 }
                 .keyboardShortcut("z", modifiers: .command)
-                .disabled(!ClipboardService.isTextInputFirstResponder() && (appState.libHandle == nil || !appState.canUndo || !appState.isWritable))
+                .disabled(
+                    isPrivacyShieldActive
+                        || (!ClipboardService.isTextInputFirstResponder()
+                            && appState.scope != .moodboards
+                            && (appState.libHandle == nil || !appState.canUndo || !appState.isWritable))
+                )
 
                 Button(appState.redoMenuTitle) {
+                    guard !isPrivacyShieldActive else { return }
                     if ClipboardService.isTextInputFirstResponder() {
                         ClipboardService.handleRedoCommand(appState: appState)
+                        return
+                    }
+                    if appState.scope == .moodboards {
+                        NotificationCenter.default.post(name: .troveMoodboardRedoRequested, object: NSApp.keyWindow)
                         return
                     }
                     guard appState.libHandle != nil else { return }
                     appState.redoLast()
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(!ClipboardService.isTextInputFirstResponder() && (appState.libHandle == nil || !appState.canRedo || !appState.isWritable || !appState.supportsRedo))
+                .disabled(
+                    isPrivacyShieldActive
+                        || (!ClipboardService.isTextInputFirstResponder()
+                            && appState.scope != .moodboards
+                            && (appState.libHandle == nil || !appState.canRedo || !appState.isWritable || !appState.supportsRedo))
+                )
             }
 
             CommandMenu(TroveL10n.t("menu.assets_title", fallback: "素材")) {
@@ -519,6 +748,10 @@ private struct TroveMainScene: Scene {
 
                 Button(TroveL10n.t("menu.open_default_app", fallback: "用默认应用打开")) {
                     guard !isPrivacyShieldActive else { return }
+                    let targets = appState.selectedItemIndices.isEmpty
+                        ? (appState.primarySelectedIndex.map { [$0] } ?? [])
+                        : Array(appState.selectedItemIndices.prefix(8))
+                    ExternalEditWatcher.shared.watchOpenedItems(appState: appState, indices: targets)
                     appState.openSelectedInDefaultApp()
                 }
                 .disabled(isPrivacyShieldActive || (appState.selectedItemIndices.isEmpty && appState.primarySelectedIndex == nil))
@@ -546,28 +779,30 @@ private struct TroveMainScene: Scene {
                 if appState.isICloudLibrary {
                     Divider()
                     Button(TroveL10n.t("icloud.action.keep_downloaded", fallback: "保留本地副本")) {
+                        guard !isPrivacyShieldActive else { return }
                         let ids = appState.selectedItemIds()
                         Task { @MainActor in
                             _ = await appState.hydrateItems(ids: ids)
                         }
                     }
-                    .disabled(appState.selectedItemIndices.isEmpty)
+                    .disabled(isPrivacyShieldActive || appState.selectedItemIndices.isEmpty)
 
                     Button(TroveL10n.t("icloud.action.remove_download", fallback: "移除本地下载（释放空间）")) {
+                        guard !isPrivacyShieldActive else { return }
                         let ids = appState.selectedItemIds()
                         Task { @MainActor in
                             _ = await appState.evictItems(ids: ids)
                         }
                     }
-                    .disabled(appState.selectedItemIndices.isEmpty)
+                    .disabled(isPrivacyShieldActive || appState.selectedItemIndices.isEmpty)
                 }
 
                 Button(TroveL10n.t("menu.paste_as_copy", fallback: "粘贴为副本")) {
-                    guard !ClipboardService.isTextInputFirstResponder() else { return }
+                    guard !isPrivacyShieldActive, !ClipboardService.isTextInputFirstResponder() else { return }
                     appState.triggerPasteFromClipboard(allowSelfDuplicate: true)
                 }
                 .keyboardShortcut("v", modifiers: [.command, .option, .shift])
-                .disabled(appState.libHandle == nil || !appState.isWritable)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil || !appState.isWritable)
 
                 Divider()
 
@@ -636,34 +871,38 @@ private struct TroveMainScene: Scene {
                 Divider()
 
                 Button(TroveL10n.t("term.empty_trash", fallback: "清空废纸篓…")) {
+                    guard !isPrivacyShieldActive else { return }
                     TroveBatchConfirm.confirmAndEmptyTrash(appState: appState)
                 }
-                .disabled(appState.libHandle == nil || !appState.isWritable || appState.isInPlaceLibrary || appState.deletedCount == 0)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil || !appState.isWritable || appState.isInPlaceLibrary || appState.deletedCount == 0)
             }
 
             CommandGroup(after: .sidebar) {
                 Button(TroveL10n.t("menu.nav_back", fallback: "后退")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.navBack()
                 }
                 .keyboardShortcut("[", modifiers: .command)
-                .disabled(!appState.canGoBack)
+                .disabled(isPrivacyShieldActive || !appState.canGoBack)
 
                 Button(TroveL10n.t("menu.nav_forward", fallback: "前进")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.navForward()
                 }
                 .keyboardShortcut("]", modifiers: .command)
-                .disabled(!appState.canGoForward)
+                .disabled(isPrivacyShieldActive || !appState.canGoForward)
 
                 Divider()
 
                 Button(TroveL10n.t("menu.focus_search", fallback: "搜索素材…")) {
+                    guard !isPrivacyShieldActive else { return }
                     NotificationCenter.default.post(
                         name: .troveFocusSearchField,
                         object: NSApp.keyWindow
                     )
                 }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(appState.libHandle == nil || hasActiveStageOverlay)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil || hasActiveStageOverlay)
 
                 Button(TroveL10n.t("menu.quick_jump", fallback: "快速跳转…")) {
                     guard !isPrivacyShieldActive else { return }
@@ -673,76 +912,92 @@ private struct TroveMainScene: Scene {
                 .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 Button(TroveL10n.t("menu.toggle_inspector", fallback: "显示或隐藏检查器")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.toggleInspector()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(isPrivacyShieldActive)
 
                 Button(TroveL10n.t("menu.toggle_filter", fallback: "显示或隐藏筛选栏")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.showFilterBar.toggle()
                 }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(isPrivacyShieldActive)
 
                 Button(TroveL10n.t("menu.view_options", fallback: "显示视图选项…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.showViewOptions.toggle()
                 }
                 .keyboardShortcut("j", modifiers: .command)
+                .disabled(isPrivacyShieldActive)
 
                 Button(TroveL10n.t("menu.tag_workbench", fallback: "标签管理…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.openBatchSheet(.tagManager)
                 }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 Button(TroveL10n.t("menu.manual_rules", fallback: "手动规则集…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.showSmartRulesSheet.toggle()
                 }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 Button(TroveL10n.termMoodboard) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.setScope(.moodboards)
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 Button(
                     floatingMoodboard.isClickThroughLocked
                         ? TroveL10n.t("menu.floating_moodboard_unlock", fallback: "解锁悬浮置顶参考板")
                         : TroveL10n.t("menu.floating_moodboard", fallback: "悬浮置顶参考板")
                 ) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.toggleFloatingMoodboard()
                 }
                 .keyboardShortcut("p", modifiers: [.command, .option])
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 Button(TroveL10n.t("menu.reshuffle_random", fallback: "重新随机排序")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.shuffleRandomSort()
                 }
                 .keyboardShortcut("r", modifiers: [.command, .option, .shift])
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 Divider()
 
                 Button(TroveL10n.t("menu.semantic_search", fallback: "语义搜图")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.toggleSearchMode()
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 Button(TroveL10n.t("menu.ai_studio", fallback: "智能中心…")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.openAIStudio(tab: .overview)
                 }
                 .keyboardShortcut("a", modifiers: [.command, .option])
+                .disabled(isPrivacyShieldActive)
 
                 Button(TroveL10n.t("menu.build_semantic_index", fallback: "建立语义索引")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.semanticEngine.buildIndex(appState: appState, packId: appState.aiModels.activeSemanticPackId)
                 }
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 Button(TroveL10n.t("menu.scan_faces", fallback: "扫描人物与人脸")) {
+                    guard !isPrivacyShieldActive else { return }
                     appState.faceEngine.scanLibrary(appState: appState)
                 }
-                .disabled(appState.libHandle == nil)
+                .disabled(isPrivacyShieldActive || appState.libHandle == nil)
 
                 Divider()
 
@@ -825,11 +1080,18 @@ private struct TroveMainScene: Scene {
 
             CommandGroup(after: .help) {
                 Divider()
+                Button(TroveL10n.t("menu.welcome_onboarding", fallback: "欢迎与快速上手引导…")) {
+                    guard !isPrivacyShieldActive else { return }
+                    TroveSystemIngestActions.focusMainWindow(for: appState)
+                    FirstRunOnboardingController.shared.present()
+                }
+                .disabled(isPrivacyShieldActive)
+
                 if TroveUpdateChecker.isUpdateFeedConfigured {
                     Button(TroveL10n.t("menu.check_updates", fallback: "检查更新…")) {
                         updateChecker.triggerInteractiveCheck()
                     }
-                    .disabled(updateChecker.isChecking)
+                    .disabled(updateChecker.isBusy)
                 }
 
                 Button(TroveL10n.t("menu.export_diagnostics", fallback: "导出脱敏诊断包…")) {
@@ -842,18 +1104,9 @@ private struct TroveMainScene: Scene {
             }
         }
 
-        // Single-instance macOS 27 Library Manager window (Apple Passwords / System Settings archetype).
-        Window(
-            TroveL10n.t("libmgr.title", fallback: "资源库管理"),
-            id: WorkspaceWindowManager.libraryManagerWindowID
-        ) {
-            LibraryManagerWindowRoot(windowManager: windowManager)
-        }
-        .defaultSize(width: 820, height: 580)
-        .windowToolbarStyle(.unified(showsTitle: true))
-        .windowResizability(.contentMinSize)
-        .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
+        // Single-instance Library Manager window (macOS 15+: launch suppressed + restoration disabled;
+        // macOS 13–14: NSWindow.isRestorable = false enforced in WorkspaceWindowManager).
+        libraryManagerScene
 
         // Secondary WindowGroup: active-window synchronized Lightbox / Compare / Moodboard stage
         WindowGroup(TroveL10n.t("menu.detached_window_title", fallback: "Trove 副屏"), id: "detached-stage", for: DetachedStageRequest.self) { $request in
@@ -892,9 +1145,27 @@ private struct TroveMenuBarStatusIcon: View {
 
 private struct TroveSettingsSceneRoot: View {
     @ObservedObject var windowManager: WorkspaceWindowManager
+    @ObservedObject private var privacyVault = PrivacyVaultController.shared
 
     var body: some View {
         TroveSettingsView(appState: windowManager.activeAppState)
+            .background {
+                Button("") {
+                    privacyVault.togglePrivacyShield()
+                }
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+            .overlay {
+                if privacyVault.isPrivacyShieldActive {
+                    PrivacyShieldOverlayView {
+                        privacyVault.deactivatePrivacyShield()
+                    }
+                }
+            }
     }
 }
 
@@ -918,6 +1189,7 @@ private struct DetachedStageContentView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var selectionState: SelectionState
     @ObservedObject private var privacyVault = PrivacyVaultController.shared
+    @StateObject private var hostWindowRef = StageHostWindowRef()
     let request: DetachedStageRequest
 
     private var kind: DetachedStageKind { request.kind }
@@ -928,10 +1200,14 @@ private struct DetachedStageContentView: View {
             case .lightbox:
                 let candidateIdx = windowManager.detachedLightboxItemIdx ?? selectionState.primarySelectedIndex
                 if let idx = candidateIdx, !appState.isItemHiddenInLockedVault(itemIdx: idx) {
-                    LightboxOverlayView(appState: appState, itemIdx: idx)
-                        .id(idx)
+                    LightboxOverlayView(
+                        appState: appState,
+                        itemIdx: idx,
+                        presentationMode: .detached(windowId: request.id)
+                    )
+                    .id(request.id)
                 } else {
-                    ContentUnavailableView(
+                    TroveEmptyStateView(
                         TroveL10n.t("menu.detached_lightbox_empty_title", fallback: "未选中素材"),
                         systemImage: "photo",
                         description: Text(TroveL10n.t("menu.detached_lightbox_empty_desc", fallback: "在主窗口选择素材后将同步显示于此副屏灯箱。"))
@@ -957,10 +1233,14 @@ private struct DetachedStageContentView: View {
                     return nil
                 }()
                 if let list = activeCompareList, !list.isEmpty {
-                    CompareOverlayView(appState: appState, itemIndices: list)
-                        .id(list)
+                    CompareOverlayView(
+                        appState: appState,
+                        itemIndices: list,
+                        presentationMode: .detached(windowId: request.id)
+                    )
+                    .id(request.id)
                 } else {
-                    ContentUnavailableView(
+                    TroveEmptyStateView(
                         TroveL10n.t("menu.detached_compare_empty_title", fallback: "未打开对比视图"),
                         systemImage: "rectangle.split.2x1",
                         description: Text(TroveL10n.t("menu.detached_compare_empty_desc", fallback: "在主窗口选择 2 张及以上素材即可在此副屏实时对比审片。"))
@@ -970,6 +1250,12 @@ private struct DetachedStageContentView: View {
                 MoodboardCanvasView(appState: appState)
             }
         }
+        .background(
+            StageHostWindowAccessor(ref: hostWindowRef) { win in
+                windowManager.attachDetachedStageWindow(win, id: request.id)
+            }
+            .allowsHitTesting(false)
+        )
         .onAppear {
             windowManager.registerDetachedStageWindow(id: request.id, kind: kind)
             if kind == .lightbox, windowManager.detachedLightboxItemIdx == nil {
@@ -983,18 +1269,18 @@ private struct DetachedStageContentView: View {
         .onDisappear {
             windowManager.unregisterDetachedStageWindow(id: request.id)
         }
-        .onChange(of: selectionState.primarySelectedIndex) { _, nextPrimary in
+        .troveOnChange(of: selectionState.primarySelectedIndex) { _, nextPrimary in
             if kind == .lightbox, let nextPrimary, !appState.isItemHiddenInLockedVault(itemIdx: nextPrimary) {
                 windowManager.detachedLightboxItemIdx = nextPrimary
             }
         }
-        .onChange(of: selectionState.selectedItemIndices) { _, nextSelection in
+        .troveOnChange(of: selectionState.selectedItemIndices) { _, nextSelection in
             if kind == .compare && nextSelection.count >= 2 {
                 let visible = appState.orderedSelectedIndices().filter { !appState.isItemHiddenInLockedVault(itemIdx: $0) }
                 windowManager.detachedCompareIndices = visible.isEmpty ? nil : Array(visible.prefix(4))
             }
         }
-        .onChange(of: appState.libraryPath) { _, _ in
+        .troveOnChange(of: appState.libraryPath) { _, _ in
             if kind == .lightbox {
                 windowManager.detachedLightboxItemIdx = nil
             } else if kind == .compare {
@@ -1059,7 +1345,7 @@ private struct TroveMenuBarAssistantView: View {
         } else {
             openWindow(id: "library", value: windowManager.preferredMainWindowSessionId)
         }
-        NSApp.activate()
+        NSApp.troveActivate()
     }
 }
 

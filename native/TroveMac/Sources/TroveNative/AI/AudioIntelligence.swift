@@ -39,8 +39,14 @@ enum AudioTranscriptionStatus: Equatable, Sendable {
     /// True when the failure can be resolved directly in macOS System Settings (Speech Privacy or Dictation).
     var canOpenSystemSettings: Bool {
         switch self {
-        case .permissionDenied, .offlineModelUnavailable:
+        case .permissionDenied:
             return true
+        case .offlineModelUnavailable:
+            #if arch(x86_64)
+            return false
+            #else
+            return true
+            #endif
         default:
             return false
         }
@@ -51,7 +57,11 @@ enum AudioTranscriptionStatus: Equatable, Sendable {
         case .permissionDenied:
             return "打开语音识别权限设置…"
         case .offlineModelUnavailable:
+            #if arch(x86_64)
+            return nil
+            #else
             return "打开系统听写设置…"
+            #endif
         default:
             return nil
         }
@@ -63,7 +73,9 @@ enum AudioTranscriptionStatus: Equatable, Sendable {
         case .permissionDenied:
             AudioIntelligence.openSpeechPrivacySettings()
         case .offlineModelUnavailable:
+            #if !arch(x86_64)
             AudioIntelligence.openDictationSettings()
+            #endif
         default:
             break
         }
@@ -85,6 +97,15 @@ enum AudioTranscriptionStatus: Equatable, Sendable {
                 fallback: "未获得 macOS 语音识别权限：请前往「系统设置 → 隐私与安全性 → 语音识别」勾选允许 Trove 后重试"
             )
         case .offlineModelUnavailable(let loc):
+            #if arch(x86_64)
+            _ = loc
+            return TroveL10n.t(
+                "audio.ai.status.intel_on_device_unsupported",
+                fallback: TroveL10n.isEnglish
+                    ? "Apple's on-device Speech Recognition requires Apple Silicon (M1 or later) and is not available on Intel Macs. Local SoundAnalysis acoustic tagging remains available."
+                    : "Apple 端侧离线语音识别需要 Apple 芯片（M1 及以上），Intel Mac 暂不支持离线语音转写（本地声学标签分析仍可正常使用）。"
+            )
+            #else
             return String(
                 format: TroveL10n.t(
                     "audio.ai.status.offline_model_missing",
@@ -92,6 +113,7 @@ enum AudioTranscriptionStatus: Equatable, Sendable {
                 ),
                 loc
             )
+            #endif
         case .unsupportedFormat(let detail):
             return String(
                 format: TroveL10n.t("audio.ai.status.unsupported", fallback: "端侧语音识别不支持此音频文件：%@"),
@@ -167,10 +189,22 @@ enum AudioIntelligence {
     static let maxTranscriptionSeconds: TimeInterval = 1800.0
     private static let cacheVersion: Int = 1
 
-    /// Container/codec extensions that Apple's on-device `SFSpeechURLRecognitionRequest` cannot decode directly.
+    /// Truly non-waveform symbolic formats (MIDI) that carry no PCM audio track for speech recognition.
+    /// Container formats such as FLAC / MKV / WebM / OGG / Opus / WMA are safely probed via AVFoundation /
+    /// AVAudioFile and transcoded to temporary PCM `.caf` / `.m4a` when decodable on macOS.
     static let unsupportedSpeechCodecExts: Set<String> = [
-        "ogg", "opus", "flac", "mkv", "webm", "wma", "mid", "midi",
+        "mid", "midi",
     ]
+
+    /// Audio/video container extensions supported directly by `SFSpeechURLRecognitionRequest` without transcoding.
+    static let directSpeechNativeExts: Set<String> = [
+        "wav", "m4a", "mp3", "aac", "aif", "aiff", "caf", "mp4", "mov", "m4v",
+    ]
+
+    /// Candidate audio/video extensions eligible for safe AVFoundation audio-track probing & batch transcription.
+    static var transcribableMediaExts: Set<String> {
+        TroveFormat.audioExts.union(AssetTaxonomy.videoExts).subtracting(unsupportedSpeechCodecExts)
+    }
 
     /// Opens macOS System Settings directly to Privacy & Security → Speech Recognition.
     @MainActor
@@ -213,6 +247,16 @@ enum AudioIntelligence {
             }
         }
         return out
+    }
+
+    /// True when the current Mac architecture supports Apple's offline on-device Speech Recognition.
+    /// On Intel (`x86_64`), Apple Speech does not ship on-device offline models (`supportsOnDeviceRecognition == false`).
+    static var isOnDeviceSpeechSupportedOnCurrentMac: Bool {
+        #if arch(x86_64)
+        return !availableOnDeviceLocaleIdentifiers().isEmpty
+        #else
+        return true
+        #endif
     }
 
     static func formatDurationSummary(_ seconds: Double) -> String {
@@ -441,10 +485,11 @@ enum AudioIntelligence {
         return (AVURLAsset(url: url), url)
     }
 
-    /// Exports a `[startSec, startSec + durationSec]` audio slice from `asset` into a temporary `.m4a`
-    /// file using `AVAssetExportSession` (falling back to `AVAssetReader` + `AVAssetWriter` linear PCM `.caf`).
+    /// Exports a `[startSec, startSec + durationSec]` audio slice from `asset` (or `sourceFileURL` via `AVAudioFile`)
+    /// into a temporary `.m4a` / 16 kHz mono PCM `.caf` file suitable for Apple on-device Speech & SoundAnalysis.
     private static func exportAudioChunkToTempFile(
         asset: AVAsset,
+        sourceFileURL: URL? = nil,
         startSec: Double,
         durationSec: Double
     ) async -> URL? {
@@ -459,7 +504,7 @@ enum AudioIntelligence {
         if let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) {
             session.timeRange = timeRange
             do {
-                try await session.export(to: m4aURL, as: .m4a)
+                try await session.troveExport(to: m4aURL, as: .m4a)
                 if FileManager.default.fileExists(atPath: m4aURL.path) {
                     return m4aURL
                 }
@@ -468,7 +513,7 @@ enum AudioIntelligence {
             }
         }
 
-        // Fallback path: AVAssetReader -> AVAssetWriter PCM CAF for formats where M4A preset is unavailable
+        // Fallback path A: AVAssetReader -> AVAssetWriter PCM CAF for containers where M4A preset is unavailable
         let cafURL = tmpDir.appendingPathComponent("trove_speech_chunk_\(UUID().uuidString).caf")
         let fallbackOK: Bool = await Task.detached(priority: .utility) { () -> Bool in
             guard let tracks = try? await asset.loadTracks(withMediaType: .audio),
@@ -521,12 +566,88 @@ enum AudioIntelligence {
             return cafURL
         }
         try? FileManager.default.removeItem(at: cafURL)
+
+        // Fallback path B: CoreAudio `AVAudioFile` slice export (covers FLAC / CAF / OGG-CoreAudio containers).
+        if let sourceFileURL {
+            let audioFileCafURL = tmpDir.appendingPathComponent("trove_speech_avf_\(UUID().uuidString).caf")
+            let avfOK: Bool = await Task.detached(priority: .utility) { () -> Bool in
+                guard let inFile = try? AVAudioFile(forReading: sourceFileURL) else { return false }
+                let sr = inFile.processingFormat.sampleRate
+                guard sr > 0, inFile.length > 0 else { return false }
+                let startFrame = AVAudioFramePosition(max(0.0, startSec) * sr)
+                guard startFrame < inFile.length else { return false }
+                let desiredFrames = AVAudioFramePosition(max(0.2, durationSec) * sr)
+                let framesToRead = min(inFile.length - startFrame, desiredFrames)
+                guard framesToRead > 0 else { return false }
+
+                inFile.framePosition = startFrame
+                guard let outFile = try? AVAudioFile(
+                    forWriting: audioFileCafURL,
+                    settings: inFile.processingFormat.settings,
+                    commonFormat: inFile.processingFormat.commonFormat,
+                    interleaved: inFile.processingFormat.isInterleaved
+                ) else { return false }
+
+                let chunkFrames: AVAudioFrameCount = 32_768
+                guard let buf = AVAudioPCMBuffer(pcmFormat: inFile.processingFormat, frameCapacity: chunkFrames) else {
+                    return false
+                }
+                var remaining = framesToRead
+                while remaining > 0 && !Task.isCancelled {
+                    let count = AVAudioFrameCount(min(AVAudioFramePosition(chunkFrames), remaining))
+                    do {
+                        try inFile.read(into: buf, frameCount: count)
+                        if buf.frameLength == 0 { break }
+                        try outFile.write(from: buf)
+                        remaining -= AVAudioFramePosition(buf.frameLength)
+                    } catch {
+                        return false
+                    }
+                }
+                return !Task.isCancelled && FileManager.default.fileExists(atPath: audioFileCafURL.path)
+            }.value
+            if avfOK {
+                return audioFileCafURL
+            }
+            try? FileManager.default.removeItem(at: audioFileCafURL)
+        }
         return nil
     }
 
+    /// Safely probes whether `asset` / `url` contains a decodable audio track via `AVFoundation` / `AVAudioFile`.
+    private static func probePlayableAudioContainer(
+        asset: AVAsset,
+        url: URL?
+    ) async -> (hasAudioTrack: Bool, durationSec: Double?, needsTranscode: Bool) {
+        let extLower = url?.pathExtension.lowercased() ?? ""
+        let nativeDirect = !extLower.isEmpty && directSpeechNativeExts.contains(extLower)
+
+        let avTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        if !avTracks.isEmpty {
+            let dur = await probeAudioDurationSeconds(asset: asset, url: url)
+            return (true, dur, !nativeDirect)
+        }
+
+        if let url {
+            let avFileDur: Double? = await Task.detached(priority: .utility) { () -> Double? in
+                guard let file = try? AVAudioFile(forReading: url),
+                      file.processingFormat.sampleRate > 0,
+                      file.length > 0
+                else { return nil }
+                let sec = Double(file.length) / file.processingFormat.sampleRate
+                return (sec.isFinite && sec > 0) ? sec : nil
+            }.value
+            if let avFileDur {
+                return (true, avFileDur, !nativeDirect)
+            }
+        }
+        return (false, nil, true)
+    }
+
     /// Detailed on-device speech transcription surfacing explicit TCC, offline model, cloud-only,
-    /// format, and timeout diagnostics. Supports chunked 90s sliding-window transcription up to 30 min
-    /// and `apple-photos://` resolution. Strictly enforces `requiresOnDeviceRecognition = true`.
+    /// format, and timeout diagnostics. Supports chunked 90s sliding-window transcription up to 30 min,
+    /// safe AVFoundation container probing + transcoding (FLAC/MKV/WebM/etc.), and `apple-photos://` resolution.
+    /// Strictly enforces `requiresOnDeviceRecognition = true`.
     static func transcribeOnDeviceDetailed(
         audioPath: String,
         aiPrivacy: Int,
@@ -543,18 +664,23 @@ enum AudioIntelligence {
             return .missingOrCloudFile
         }
 
-        // 2.5. Early codec pre-check for containers unsupported by Apple on-device Speech.
+        // 2.5. Reject purely symbolic MIDI files upfront; probe all other containers safely via AVFoundation.
         if let localURL = source.localFileURL {
             let extLower = localURL.pathExtension.lowercased()
             if unsupportedSpeechCodecExts.contains(extLower) {
                 return .unsupportedFormat(
-                    ".\(extLower.uppercased()) 编码/封装暂不被 Apple 端侧语音识别直接支持，请先转为 WAV / M4A / MP3 / MOV 后再转写"
+                    ".\(extLower.uppercased()) 为乐谱控制文件（不含音频波形），无法执行端侧语音转写"
                 )
             }
         }
 
-        // 2.6. Probe duration; reject only if exceeding 30-minute chunked cap.
-        let durationSec = await probeAudioDurationSeconds(asset: source.asset, url: source.localFileURL)
+        // 2.6. Probe audio track & duration via AVFoundation / AVAudioFile; reject only if undecodable or > 30m.
+        let containerProbe = await probePlayableAudioContainer(asset: source.asset, url: source.localFileURL)
+        guard containerProbe.hasAudioTrack else {
+            let extLabel = source.localFileURL?.pathExtension.uppercased() ?? "MEDIA"
+            return .unsupportedFormat("未能通过 AVFoundation 在此 .\(extLabel) 文件中探测到可解码音轨")
+        }
+        let durationSec = containerProbe.durationSec
         if let durationSec, durationSec > maxTranscriptionSeconds {
             return .durationLimitExceeded(durationSec: durationSec, maxSec: maxTranscriptionSeconds)
         }
@@ -569,6 +695,14 @@ enum AudioIntelligence {
 
         if Task.isCancelled { return .cancelled }
 
+        #if arch(x86_64)
+        // On Intel Macs, Apple Speech does not support offline on-device recognition (`supportsOnDeviceRecognition == false`).
+        // Fail fast before triggering a pointless Speech TCC dialog, surfacing the honest Intel-specific status message.
+        if SFSpeechRecognizer(locale: locale)?.supportsOnDeviceRecognition != true {
+            return .offlineModelUnavailable(localeIdentifier: locale.identifier)
+        }
+        #endif
+
         // 4. Verify Speech authorization without triggering TCC SIGABRT in unbundled CLI binaries.
         guard await ensureSpeechAuthorizationSafely() else {
             return .permissionDenied
@@ -581,8 +715,11 @@ enum AudioIntelligence {
             return .offlineModelUnavailable(localeIdentifier: locale.identifier)
         }
 
-        // Fast path: direct single-shot recognition for local files <= 120s.
-        if let localURL = source.localFileURL, (durationSec ?? 0) <= singleShotMaxSeconds {
+        // Fast path: direct single-shot recognition for Speech-native local files <= 120s.
+        if let localURL = source.localFileURL,
+           !containerProbe.needsTranscode,
+           (durationSec ?? 0) <= singleShotMaxSeconds
+        {
             let request = SFSpeechURLRecognitionRequest(url: localURL)
             request.requiresOnDeviceRecognition = true
             request.shouldReportPartialResults = false
@@ -590,7 +727,8 @@ enum AudioIntelligence {
             return await runOnDeviceRecognition(recognizer: recognizer, request: request, localeIdentifier: locale.identifier)
         }
 
-        // Chunked 90-second sliding-window path for long audio (>120s up to 30m) or non-file AVCompositions (Apple Photos).
+        // Chunked 90-second sliding-window path for long audio (>120s up to 30m), transcoded containers
+        // (FLAC / MKV / WebM / etc.), or non-file AVCompositions (Apple Photos).
         let totalDur = max(durationSec ?? chunkWindowSeconds, 0.5)
         var allSegments: [TranscriptSegment] = []
         var chunkStart: Double = 0.0
@@ -607,11 +745,12 @@ enum AudioIntelligence {
             let chunkDur = min(chunkWindowSeconds, totalDur - chunkStart)
             guard let tempURL = await exportAudioChunkToTempFile(
                 asset: source.asset,
+                sourceFileURL: source.localFileURL,
                 startSec: chunkStart,
                 durationSec: chunkDur
             ) else {
                 if allSegments.isEmpty {
-                    return .unsupportedFormat("无法切片导出长音频片段进行端侧语音识别")
+                    return .unsupportedFormat("无法切片导出音频片段进行端侧语音识别")
                 }
                 break
             }
@@ -689,12 +828,14 @@ enum AudioIntelligence {
 
         let targetURL: URL
         var tempCleanupURL: URL? = nil
-        if let direct = source.localFileURL {
+        let directExt = source.localFileURL?.pathExtension.lowercased() ?? ""
+        if let direct = source.localFileURL, directSpeechNativeExts.contains(directExt) {
             targetURL = direct
         } else {
-            let dur = await probeAudioDurationSeconds(asset: source.asset, url: nil) ?? 60.0
+            let dur = await probeAudioDurationSeconds(asset: source.asset, url: source.localFileURL) ?? 60.0
             guard let exported = await exportAudioChunkToTempFile(
                 asset: source.asset,
+                sourceFileURL: source.localFileURL,
                 startSec: 0,
                 durationSec: min(60.0, max(1.0, dur))
             ) else {

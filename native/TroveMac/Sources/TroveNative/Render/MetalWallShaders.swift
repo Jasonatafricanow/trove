@@ -305,9 +305,11 @@ struct MarqueeUniforms {
     float4 accentLinear;
 };
 
+#if __METAL_VERSION__ >= 300
 struct TextureSlot {
     texture2d<float> tex;
 };
+#endif
 
 struct CardVertexOut {
     float4 position     [[position]];
@@ -413,6 +415,7 @@ inline float2 applyQuarterTurnUV(float2 uv, uint qTurns) {
     return uv;
 }
 
+#if __METAL_VERSION__ >= 300
 inline float4 sampleTierBindless(
     int kind,
     int idx,
@@ -431,7 +434,7 @@ inline float4 sampleTierBindless(
 ) {
     float4 s = float4(0.0);
     if (kind == 1) {
-        // L0 ASTC 8x8 tiles are rasterized natively in Display P3 (sRGB transfer -> Linear Display P3).
+        // L0 ASTC 8x8 / BC7 tiles are rasterized natively in Display P3 (sRGB transfer -> Linear Display P3).
         float2 suv = atlasUv.xy + clamp(uv, 0.0, 1.0) * atlasUv.zw;
         s = l0Atlas.sample(useNearest ? nearestSamp : l0Samp, suv, uint(max(0, idx)));
     } else if (kind == 2) {
@@ -449,6 +452,29 @@ inline float4 sampleTierBindless(
         }
     }
     return s;
+}
+#endif
+
+inline float4 sampleTierAtlasOnly(
+    int kind,
+    int idx,
+    float2 uv,
+    float4 atlasUv,
+    bool useNearest,
+    texture2d_array<float> l0Atlas,
+    texture2d_array<float> l1Atlas,
+    sampler l0Samp,
+    sampler l1Samp,
+    sampler nearestSamp
+) {
+    float2 suv = atlasUv.xy + clamp(uv, 0.0, 1.0) * atlasUv.zw;
+    if (kind == 1) {
+        return l0Atlas.sample(useNearest ? nearestSamp : l0Samp, suv, uint(max(0, idx)));
+    }
+    if (kind == 2) {
+        return l1Atlas.sample(useNearest ? nearestSamp : l1Samp, suv, uint(max(0, idx)));
+    }
+    return float4(0.0);
 }
 
 // MARK: - Pass 1: Lightweight Separated Analytic Shadow Pass (Zero Texture Sampling)
@@ -619,6 +645,7 @@ vertex CardVertexOut troveCardVertexSingle(
     return buildCardVertex(vid, instance, frame, false, false);
 }
 
+#if __METAL_VERSION__ >= 300
 inline float4 sampleDualTextureBindless(
     CardVertexOut in,
     uint flags,
@@ -656,6 +683,42 @@ inline float4 sampleDualTextureBindless(
         return sBase;
     }
     float4 sHi = sampleTierBindless(hiKind, hiIdx, in.uv, in.hiAtlasUv, hiP3, useNearest, uvRot, l0Atlas, l1Atlas, texSlots, texSamp, l0Samp, l1Samp, nearestSamp);
+    return mix(sBase, sHi, promoteT);
+}
+#endif
+
+inline float4 sampleDualTextureAtlasOnly(
+    CardVertexOut in,
+    uint flags,
+    texture2d_array<float> l0Atlas,
+    texture2d_array<float> l1Atlas,
+    sampler l0Samp,
+    sampler l1Samp,
+    sampler nearestSamp,
+    thread bool &hasTexture
+) {
+    int baseKind = int(in.texIndices.x + 0.5);
+    int baseIdx  = int(in.texIndices.y + 0.5);
+    int hiKind   = int(in.texIndices.z + 0.5);
+    int hiIdx    = int(in.texIndices.w + 0.5);
+    float promoteT = clamp(in.extra.x, 0.0, 1.0);
+    bool useNearest = (flags & (1u << 22)) != 0u;
+
+    bool hasBase = (baseKind == 1 || baseKind == 2);
+    bool hasHi   = (hiKind == 1 || hiKind == 2);
+    hasTexture = hasBase || hasHi;
+    if (!hasTexture) {
+        return float4(0.0);
+    }
+
+    if (hasHi && (!hasBase || promoteT >= 0.995)) {
+        return sampleTierAtlasOnly(hiKind, hiIdx, in.uv, in.hiAtlasUv, useNearest, l0Atlas, l1Atlas, l0Samp, l1Samp, nearestSamp);
+    }
+    float4 sBase = sampleTierAtlasOnly(baseKind, baseIdx, in.uv, in.baseAtlasUv, useNearest, l0Atlas, l1Atlas, l0Samp, l1Samp, nearestSamp);
+    if (!hasHi || promoteT <= 0.005) {
+        return sBase;
+    }
+    float4 sHi = sampleTierAtlasOnly(hiKind, hiIdx, in.uv, in.hiAtlasUv, useNearest, l0Atlas, l1Atlas, l0Samp, l1Samp, nearestSamp);
     return mix(sBase, sHi, promoteT);
 }
 
@@ -969,6 +1032,7 @@ inline float4 shadeCardMicroBody(
 }
 
 // Early-SDF-Reject Hero Fragment: rejects outer AA/ring-less pixels BEFORE sampling textures!
+#if __METAL_VERSION__ >= 300
 fragment float4 troveCardFragmentBindless(
     CardVertexOut in [[stage_in]],
     texture2d_array<float> l0Atlas [[texture(0)]],
@@ -1037,6 +1101,79 @@ fragment float4 troveMicroOpaqueFragmentBindless(
     uint flags = in.packedFlags;
     bool hasTexture = false;
     float4 sampled = sampleDualTextureBindless(in, flags, l0Atlas, l1Atlas, texSlots, texSamp, l0Samp, l1Samp, nearestSamp, hasTexture);
+    float isDark = frame.themeParams.x;
+    float3 neutralBase = isDark > 0.5 ? float3(0.036, 0.039, 0.047) : float3(0.955, 0.960, 0.972);
+    float3 cardBg = mix(neutralBase, in.tintAndFade.rgb, isDark > 0.5 ? 0.18 : 0.14);
+    float3 cardRgb = compositeCardRgb(cardBg, sampled, hasTexture, in.uv, in.tintAndFade.a, flags, frame);
+    if ((flags & 1u) != 0u) { cardRgb *= 0.55; }
+    if (((flags >> 4u) & 3u) == 2u) { cardRgb *= 0.62; }
+    if (in.hoverT > 0.01) { cardRgb += float3(isDark > 0.5 ? 0.024 : 0.012) * in.hoverT; }
+    return float4(cardRgb, 1.0);
+}
+#endif
+
+// Tier 1 Non-Bindless Instanced L0/L1 Atlas Fragments (Intel UHD/Iris iGPUs & non-bindless fallback — ZERO TextureSlot buffer!)
+fragment float4 troveCardFragmentAtlasInstanced(
+    CardVertexOut in [[stage_in]],
+    texture2d_array<float> l0Atlas [[texture(0)]],
+    texture2d_array<float> l1Atlas [[texture(1)]],
+    constant FrameUniforms &frame [[buffer(2)]],
+    sampler l0Samp [[sampler(1)]],
+    sampler l1Samp [[sampler(2)]],
+    sampler nearestSamp [[sampler(3)]]
+) {
+    float d, aa, cardMask;
+    float4 outerChrome;
+    if (!evalCardMaskAndRing(in, 0.45, false, frame, d, aa, cardMask, outerChrome)) {
+        discard_fragment();
+    }
+
+    uint flags = in.packedFlags;
+    bool hasTexture = false;
+    float4 sampled = float4(0.0);
+    if (cardMask > 0.002) {
+        sampled = sampleDualTextureAtlasOnly(in, flags, l0Atlas, l1Atlas, l0Samp, l1Samp, nearestSamp, hasTexture);
+    }
+    return shadeCardHeroBody(in, d, aa, cardMask, outerChrome, sampled, hasTexture, flags, frame);
+}
+
+fragment float4 troveMicroFragmentAtlasInstanced(
+    CardVertexOut in [[stage_in]],
+    texture2d_array<float> l0Atlas [[texture(0)]],
+    texture2d_array<float> l1Atlas [[texture(1)]],
+    constant FrameUniforms &frame [[buffer(2)]],
+    sampler l0Samp [[sampler(1)]],
+    sampler l1Samp [[sampler(2)]],
+    sampler nearestSamp [[sampler(3)]]
+) {
+    float d, aa, cardMask;
+    float4 outerChrome;
+    if (!evalCardMaskAndRing(in, 0.40, true, frame, d, aa, cardMask, outerChrome)) {
+        discard_fragment();
+    }
+
+    uint flags = in.packedFlags;
+    bool hasTexture = false;
+    float4 sampled = float4(0.0);
+    if (cardMask > 0.002) {
+        sampled = sampleDualTextureAtlasOnly(in, flags, l0Atlas, l1Atlas, l0Samp, l1Samp, nearestSamp, hasTexture);
+    }
+    return shadeCardMicroBody(in, d, aa, cardMask, outerChrome, sampled, hasTexture, flags, frame);
+}
+
+[[early_fragment_tests]]
+fragment float4 troveMicroOpaqueFragmentAtlasInstanced(
+    CardVertexOut in [[stage_in]],
+    texture2d_array<float> l0Atlas [[texture(0)]],
+    texture2d_array<float> l1Atlas [[texture(1)]],
+    constant FrameUniforms &frame [[buffer(2)]],
+    sampler l0Samp [[sampler(1)]],
+    sampler l1Samp [[sampler(2)]],
+    sampler nearestSamp [[sampler(3)]]
+) {
+    uint flags = in.packedFlags;
+    bool hasTexture = false;
+    float4 sampled = sampleDualTextureAtlasOnly(in, flags, l0Atlas, l1Atlas, l0Samp, l1Samp, nearestSamp, hasTexture);
     float isDark = frame.themeParams.x;
     float3 neutralBase = isDark > 0.5 ? float3(0.036, 0.039, 0.047) : float3(0.955, 0.960, 0.972);
     float3 cardBg = mix(neutralBase, in.tintAndFade.rgb, isDark > 0.5 ? 0.18 : 0.14);

@@ -1,6 +1,6 @@
-/* Trove 采集 v3 —— 工具条图标弹层：
- * 总开关 + 批量/框选/区域截图/可见截图/书签/离线归档/色板入口 + 8770–8779 健康探活与版本兼容提示
- * + GET /api/tags 标签自动补全（复用 shared.js）+ 离线队列展示与手动补发。
+/* Trove 采集 v4 —— 工具条图标弹层：
+ * 总开关 + 批量/框选/区域截图/可见截图/滚屏全页长图/视频截帧/纯净 Markdown/书签/离线归档/色板入口
+ * + 8770–8779 健康探活与版本兼容提示 + GET /api/tags 标签自动补全（复用 shared.js）+ 离线队列展示与手动补发。
  */
 'use strict';
 
@@ -88,7 +88,7 @@ function paint(on) {
   const s = q('state');
   s.textContent = on ? tr('stateEnabled', 'On') : tr('stateDisabled', 'Off');
   s.className = 'state' + (on ? '' : ' off');
-  ['batch', 'sel', 'capRegion', 'capVisible', 'bookmark', 'archivePage', 'extractPalette'].forEach(function (id) {
+  ['batch', 'sel', 'capRegion', 'capVisible', 'capFullPage', 'capVideoFrame', 'readerMarkdown', 'bookmark', 'archivePage', 'extractPalette'].forEach(function (id) {
     const btn = q(id);
     if (btn) btn.disabled = !on;
   });
@@ -287,11 +287,15 @@ async function send(action, closeOnOk) {
   ['sel', 'startSelect', true],
   ['capRegion', 'startCaptureRegion', true],
   ['capVisible', 'captureVisible', false],
+  ['capFullPage', 'startCaptureFullPage', true],
+  ['capVideoFrame', 'startCaptureVideoFrame', false],
+  ['readerMarkdown', 'startReaderMarkdown', false],
   ['bookmark', 'collectBookmark', false],
   ['archivePage', 'startWebArchive', false],
   ['extractPalette', 'startExtractPalette', false]
 ].forEach(function (spec) {
-  q(spec[0]).addEventListener('click', function () { send(spec[1], spec[2]); });
+  const btn = q(spec[0]);
+  if (btn) btn.addEventListener('click', function () { send(spec[1], spec[2]); });
 });
 
 SHARED.attachTagAutocomplete(q('quickTags'), {

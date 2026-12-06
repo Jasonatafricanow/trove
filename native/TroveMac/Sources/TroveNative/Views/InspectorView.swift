@@ -57,21 +57,21 @@ struct InspectorView: View {
     @ViewState private var cachedBatchDownloadedIds: [String] = []
     @ViewState private var lastSubmittedURLKey: String? = nil
     @ViewState private var isCommittingURL: Bool = false
+    @ViewState private var showVisualRadarPopover: Bool = false
+    @ViewState private var selectedExtendedMeta: WallCardExtendedMeta? = nil
+    @ViewState private var selectedExtendedMetaItemId: String = ""
 
     private var animationsEnabled: Bool {
         appState.displayOptions.enableAnimations
     }
 
     var body: some View {
-        ScrollView {
-            inspectorBodyContent
-        }
-        .environment(\.troveShouldPersistPreferences, appState.shouldPersistUserPreferences)
-        .troveGlassPanel(edge: .trailing)
-        .inspectorColumnWidth(
-            min: TroveGlassTokens.inspectorMinWidth,
-            ideal: TroveGlassTokens.inspectorIdealWidth,
-            max: TroveGlassTokens.inspectorMaxWidth
+        applyInspectorColumnWidth(
+            to: ScrollView {
+                inspectorBodyContent
+            }
+            .environment(\.troveShouldPersistPreferences, appState.shouldPersistUserPreferences)
+            .troveGlassPanel(edge: .trailing)
         )
         .sheet(item: Binding(
             get: { expandedAIPromptMeta.map { ExpandedPromptWrapper(meta: $0) } },
@@ -88,10 +88,32 @@ struct InspectorView: View {
                 appState.ensureInspectorPreviewLoadedIfNeeded()
             }
         }
-        .onChange(of: selectionState.selectedItemIndices) { _, nextSel in
+        .task(id: "\(inspector.selectedItemIdx.map(String.init) ?? "")|\(appState.libraryPath)|\(appState.libHandle?.rev ?? 0)") {
+            guard selectionState.selectedItemIndices.count <= 1,
+                  let idx = inspector.selectedItemIdx ?? selectionState.primarySelectedIndex,
+                  let lib = appState.libHandle
+            else {
+                selectedExtendedMeta = nil
+                selectedExtendedMetaItemId = ""
+                return
+            }
+            let fetched: (id: String, meta: WallCardExtendedMeta?) = await Task.detached(priority: .utility) {
+                let iid = lib.itemId(itemIdx: idx) ?? ""
+                let slab = lib.itemsCardExtendedMetaSlab(
+                    itemIndices: [idx],
+                    fieldsMask: CardMetaSlabMask.sparseRAMMask
+                )
+                return (iid, slab.first ?? nil)
+            }.value
+            guard !Task.isCancelled else { return }
+            selectedExtendedMetaItemId = fetched.id
+            selectedExtendedMeta = fetched.meta
+        }
+        .troveOnChange(of: selectionState.selectedItemIndices) { _, nextSel in
             batchTriage = .none
             batchAnnotationDraft = ""
             lastSubmittedURLKey = nil
+            showVisualRadarPopover = false
             clearCopiedHex()
             resetIntelligenceTasks()
             if nextSel.count > 1 {
@@ -100,22 +122,22 @@ struct InspectorView: View {
                 clearBatchMetricsCache()
             }
         }
-        .onChange(of: selectionState.primarySelectedIndex) { _, _ in
+        .troveOnChange(of: selectionState.primarySelectedIndex) { _, _ in
             lastSubmittedURLKey = nil
             clearCopiedHex()
             resetIntelligenceTasks()
         }
-        .onChange(of: appState.layoutRevision) { _, _ in
+        .troveOnChange(of: appState.layoutRevision) { _, _ in
             if selectionState.selectedItemIndices.count > 1 {
                 refreshBatchMetricsCache(debounce: true)
             }
         }
-        .onChange(of: appState.extendedMeta.revision) { _, _ in
+        .troveOnChange(of: appState.extendedMeta.revision) { _, _ in
             if selectionState.selectedItemIndices.count > 1 {
                 refreshBatchMetricsCache(debounce: true)
             }
         }
-        .onChange(of: inspector.urlDraft) { _, nextDraft in
+        .troveOnChange(of: inspector.urlDraft) { _, nextDraft in
             let trimmed = nextDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             if let key = lastSubmittedURLKey, !key.hasSuffix("|\(trimmed)") {
                 lastSubmittedURLKey = nil
@@ -126,6 +148,19 @@ struct InspectorView: View {
             batchMetricsTask = nil
             clearCopiedHex()
             resetIntelligenceTasks()
+        }
+    }
+
+    @ViewBuilder
+    private func applyInspectorColumnWidth<V: View>(to view: V) -> some View {
+        if #available(macOS 14.0, *) {
+            view.inspectorColumnWidth(
+                min: TroveGlassTokens.inspectorMinWidth,
+                ideal: TroveGlassTokens.inspectorIdealWidth,
+                max: TroveGlassTokens.inspectorMaxWidth
+            )
+        } else {
+            view
         }
     }
 
@@ -700,18 +735,54 @@ struct InspectorView: View {
             exifMetadataSection(exif: exif)
         }
 
+        let activeSlabMeta: WallCardExtendedMeta? = (selectedExtendedMetaItemId == iid) ? selectedExtendedMeta : nil
         let hasC2PAProvenance = traits.contains(.hasC2PA)
             || (domainMeta?.hasC2PA == true)
             || ((detail["hasC2PA"] as? Bool) == true)
             || ((detail["has_c2pa"] as? Bool) == true)
+            || (activeSlabMeta?.c2pa != nil)
 
-        if let aiMeta = TroveLibraryHandle.parseAIMeta(from: detail), !aiMeta.isEmpty {
+        if let extSlab = activeSlabMeta, (extSlab.quality != nil || extSlab.aiEnrichment != nil) {
+            TroveGlassDivider()
+            InspectorExtendedMetaHighlightsSection(
+                appState: appState,
+                extendedMeta: extSlab,
+                animationsEnabled: animationsEnabled
+            )
+        }
+
+        let parsedAIMeta = TroveLibraryHandle.parseAIMeta(from: detail)
+        if let aiMeta = parsedAIMeta, !aiMeta.isEmpty {
             TroveGlassDivider()
             aiMetadataSection(aiMeta: aiMeta, hasC2PA: hasC2PAProvenance)
-        } else if hasC2PAProvenance {
-            TroveGlassDivider()
-            c2paProvenanceBannerSection
         }
+
+        InspectorC2PAProvenanceSection(
+            appState: appState,
+            itemId: iid,
+            hintHasC2PA: hasC2PAProvenance,
+            slabSummary: activeSlabMeta?.c2pa,
+            animationsEnabled: animationsEnabled
+        )
+
+        TroveGlassDivider()
+        InspectorRevisionChainSection(
+            appState: appState,
+            itemId: iid,
+            slabRevisionCount: activeSlabMeta?.revisionCount,
+            animationsEnabled: animationsEnabled
+        )
+
+        TroveGlassDivider()
+        InspectorAssetLineageSection(
+            appState: appState,
+            itemId: iid,
+            normExt: normExt,
+            links: parsedLinks,
+            slabLinkCount: activeSlabMeta?.linkCount,
+            hasAIMeta: !(parsedAIMeta?.isEmpty ?? true),
+            animationsEnabled: animationsEnabled
+        )
 
         TroveGlassDivider()
         InspectorIntelligenceSection(
@@ -730,6 +801,16 @@ struct InspectorView: View {
             onRunKNN: { runKNN(for: itemIdx) },
             onRunSingleOCR: { runSingleOCR(for: itemIdx) }
         )
+
+        TroveGlassDivider()
+        InspectorVisualRadarSection(
+            appState: appState,
+            itemIdx: itemIdx,
+            aiAllowed: detailPrivacy.aiIndexingAllowed
+        ) { weights in
+            closeLightboxIfOpenForNavigation()
+            appState.findVisualRadarSimilar(itemIdx: itemIdx, weights: weights)
+        }
 
         TroveGlassDivider()
         InspectorSmartCullingAndVLMCard(
@@ -853,6 +934,16 @@ struct InspectorView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
+                if selectedExtendedMetaItemId == iid, let c2paSlab = selectedExtendedMeta?.c2pa {
+                    InspectorC2PABadgePill(
+                        sourceType: c2paSlab.digitalSourceType,
+                        verifiedChain: false,
+                        issuer: c2paSlab.issuer
+                    )
+                    .equatable()
+                    .padding(.top, 2)
+                }
+
                 if privacy.isProtected {
                     FlowLayout(spacing: 5, lineSpacing: 4) {
                         if privacy.noAI {
@@ -921,6 +1012,12 @@ struct InspectorView: View {
                         Label(TroveL10n.t("inspector.s2.menu.find_visual_similar", fallback: "查找相似画面"), systemImage: "sparkles")
                     }
                     Button {
+                        showVisualRadarPopover = true
+                    } label: {
+                        Label(TroveL10n.t("inspector.s2.menu.visual_radar", fallback: "多维视觉雷达…"), systemImage: "scope")
+                    }
+                    .disabled(!privacy.aiIndexingAllowed)
+                    Button {
                         appState.openExportSheet()
                     } label: {
                         Label(TroveL10n.t("inspector.s2.menu.export", fallback: "导出素材…"), systemImage: "square.and.arrow.up")
@@ -988,6 +1085,23 @@ struct InspectorView: View {
                 .troveMotion(TroveMotion.hover, value: isMoreMenuHovered, enabled: animationsEnabled)
                 .help(TroveL10n.t("inspector.s2.menu.more_actions", fallback: "更多操作"))
                 .accessibilityLabel(TroveL10n.t("inspector.s2.menu.more_actions", fallback: "更多操作"))
+                .popover(isPresented: $showVisualRadarPopover, arrowEdge: .trailing) {
+                    VisualRadarControlView(
+                        appState: appState,
+                        semanticEngine: appState.semanticEngine,
+                        vision: appState.vision,
+                        aiModels: appState.aiModels,
+                        itemIdx: itemIdx,
+                        aiAllowed: privacy.aiIndexingAllowed,
+                        isPopover: true
+                    ) { weights in
+                        showVisualRadarPopover = false
+                        closeLightboxIfOpenForNavigation()
+                        appState.findVisualRadarSimilar(itemIdx: itemIdx, weights: weights)
+                    }
+                    .padding(12)
+                    .frame(minWidth: 272, idealWidth: 292, maxWidth: 320)
+                }
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -2857,16 +2971,16 @@ private struct InspectorTagAutocompleteInput: View {
                     .focused($isFocused)
                     .disabled(isDisabled)
                     .troveNoFocusRing()
-                    .onChange(of: text) { _, _ in
+                    .troveOnChange(of: text) { _, _ in
                         dismissedForText = nil
                         highlightedIndex = -1
                     }
-                    .onChange(of: isFocused) { _, focused in
+                    .troveOnChange(of: isFocused) { _, focused in
                         if !focused {
                             highlightedIndex = -1
                         }
                     }
-                    .onKeyPress(.downArrow) {
+                    .troveOnKeyPress(.downArrow) {
                         guard showDropdown else { return .ignored }
                         if highlightedIndex < currentSuggestions.count - 1 {
                             highlightedIndex += 1
@@ -2875,7 +2989,7 @@ private struct InspectorTagAutocompleteInput: View {
                         }
                         return .handled
                     }
-                    .onKeyPress(.upArrow) {
+                    .troveOnKeyPress(.upArrow) {
                         guard showDropdown else { return .ignored }
                         if highlightedIndex > 0 {
                             highlightedIndex -= 1
@@ -2884,7 +2998,7 @@ private struct InspectorTagAutocompleteInput: View {
                         }
                         return .handled
                     }
-                    .onKeyPress(.escape) {
+                    .troveOnKeyPress(.escape) {
                         guard showDropdown else { return .ignored }
                         dismissedForText = text
                         highlightedIndex = -1

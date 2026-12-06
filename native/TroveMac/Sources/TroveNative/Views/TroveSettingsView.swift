@@ -20,6 +20,11 @@ private struct AutoLockMinuteOption: Hashable, Identifiable {
     var id: Int { minutes }
 }
 
+private struct UpdateIntervalHourOption: Hashable, Identifiable {
+    let hours: Int
+    var id: Int { hours }
+}
+
 // MARK: - Unified Trove Liquid Glass Settings Window (`TroveSettingsView`)
 
 struct TroveSettingsView: View {
@@ -46,10 +51,17 @@ struct TroveSettingsView: View {
 
     private var appVersionLabel: String {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        #if arch(arm64)
+        let archLabel = "arm64"
+        #elseif arch(x86_64)
+        let archLabel = "x86_64"
+        #else
+        let archLabel = ""
+        #endif
         if let short, !short.isEmpty {
-            return "Trove \(short)"
+            return archLabel.isEmpty ? "Trove \(short)" : "Trove \(short) · \(archLabel)"
         }
-        return "Trove"
+        return archLabel.isEmpty ? "Trove" : "Trove · \(archLabel)"
     }
 
     var body: some View {
@@ -57,7 +69,7 @@ struct TroveSettingsView: View {
             sidebarContent
                 .frame(minWidth: 204)
                 .navigationSplitViewColumnWidth(min: 204, ideal: 222, max: 256)
-                .toolbar(removing: .sidebarToggle)
+                .troveToolbarRemoving(.sidebarToggle)
         } detail: {
             detailContent
                 .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
@@ -78,7 +90,7 @@ struct TroveSettingsView: View {
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
         }
-        .onKeyPress(.escape) {
+        .troveOnKeyPress(.escape) {
             if !searchQuery.isEmpty {
                 searchQuery = ""
                 return .handled
@@ -182,7 +194,7 @@ struct TroveSettingsView: View {
             .padding(.horizontal, 10)
             .padding(.top, 9)
             .padding(.bottom, 8)
-            .onChange(of: searchQuery) { _, _ in
+            .troveOnChange(of: searchQuery) { _, _ in
                 let matches = filteredTabs
                 if !matches.isEmpty && !matches.contains(appState.selectedSettingsTab) {
                     appState.selectedSettingsTab = matches[0]
@@ -546,7 +558,7 @@ enum TroveSettingsHelpers {
                 targetWin.deminiaturize(nil)
             }
             targetWin.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            NSApp.troveActivate()
             return
         }
         if let mainWin = mgr.existingMainLibraryWindow(includeMiniaturized: true) {
@@ -554,11 +566,11 @@ enum TroveSettingsHelpers {
                 mainWin.deminiaturize(nil)
             }
             mainWin.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            NSApp.troveActivate()
             return
         }
         mgr.openWindowInvoker?(targetId)
-        NSApp.activate()
+        NSApp.troveActivate()
     }
 }
 
@@ -1109,6 +1121,9 @@ private struct GeneralSettingsPane: View {
     @ObservedObject var appState: AppState
     @ObservedObject private var loginManager = TroveLaunchAtLoginManager.shared
     @ObservedObject private var updateChecker = TroveUpdateChecker.shared
+    @ObservedObject private var spotlight = CoreSpotlightIndexer.shared
+    @ObservedObject private var externalEditWatcher = ExternalEditWatcher.shared
+    @ObservedObject private var cliInstaller = TroveCLIInstaller.shared
     @ViewState private var isSyncingXmp: Bool = false
     @ViewState private var lastXmpSyncSummary: String? = nil
 
@@ -1125,6 +1140,7 @@ private struct GeneralSettingsPane: View {
             appearanceLanguageSection
             appBehaviorSection
             privacySection
+            systemIntegrationSection
             librarySection
             if appState.libHandle != nil && appState.libraryKind == .inPlaceFolder {
                 inPlaceXmpSection
@@ -1133,6 +1149,7 @@ private struct GeneralSettingsPane: View {
         }
         .onAppear {
             loginManager.refreshStatus()
+            cliInstaller.refreshStatus()
         }
     }
 
@@ -1218,12 +1235,38 @@ private struct GeneralSettingsPane: View {
             if TroveUpdateChecker.isUpdateFeedConfigured {
                 TroveSettingsRowDivider()
 
+                SettingsToggleRow(
+                    title: TroveL10n.t("settings.update.auto_check_title", fallback: "自动定时静默检查更新"),
+                    subtitle: TroveL10n.t(
+                        "settings.update.auto_check_subtitle",
+                        fallback: "基于 Appcast v2 数字签名与 SHA-256 校验，仅在检测到新版本时提醒"
+                    ),
+                    isOn: $updateChecker.autoCheckEnabled
+                )
+
+                if updateChecker.autoCheckEnabled {
+                    TroveSettingsRowDivider()
+                    TroveSettingsRow(TroveL10n.t("settings.update.interval_title", fallback: "检查频率")) {
+                        TroveSettingsMenuPicker(
+                            options: TroveUpdateChecker.checkIntervalHourOptions.map(UpdateIntervalHourOption.init),
+                            selection: Binding(
+                                get: { UpdateIntervalHourOption(hours: updateChecker.checkIntervalHours) },
+                                set: { updateChecker.checkIntervalHours = $0.hours }
+                            ),
+                            title: { TroveUpdateChecker.checkIntervalLabel(for: $0.hours) },
+                            accessibilityLabelText: TroveL10n.t("settings.update.interval_title", fallback: "检查频率")
+                        )
+                    }
+                }
+
+                TroveSettingsRowDivider()
+
                 TroveSettingsRow(
                     TroveL10n.t("settings.update.row_title", fallback: "软件更新"),
                     subtitle: updateChecker.statusSummaryText
                 ) {
                     HStack(spacing: 8) {
-                        if updateChecker.isChecking {
+                        if updateChecker.isBusy {
                             ProgressView().controlSize(.small)
                         }
                         TroveGlassPillButton(
@@ -1232,7 +1275,7 @@ private struct GeneralSettingsPane: View {
                                 : TroveL10n.t("update.action.check_now", fallback: "立即检查更新"),
                             systemImage: "arrow.triangle.2.circlepath",
                             style: .subtle,
-                            isDisabled: updateChecker.isChecking,
+                            isDisabled: updateChecker.isBusy,
                             compact: true
                         ) {
                             Task { @MainActor in
@@ -1242,7 +1285,8 @@ private struct GeneralSettingsPane: View {
                     }
                 }
 
-                if let rel = updateChecker.availableRelease {
+                switch updateChecker.state {
+                case .updateAvailable(let rel):
                     TroveSettingsInlineNotice(
                         icon: "arrow.down.circle.fill",
                         tint: .accentColor,
@@ -1259,16 +1303,81 @@ private struct GeneralSettingsPane: View {
                                 style: .subtle,
                                 compact: true
                             ) { updateChecker.openReleaseNotes() }
-                            TroveGlassPillButton(
-                                title: TroveL10n.t("update.action.download", fallback: "打开下载页"),
-                                style: .accent,
-                                compact: true
-                            ) { updateChecker.openDownloadPage() }
+                            if updateChecker.canInstallInApp {
+                                TroveGlassPillButton(
+                                    title: TroveL10n.t("update.action.download_and_verify", fallback: "应用内下载并校验"),
+                                    systemImage: "arrow.down.circle",
+                                    style: .accent,
+                                    compact: true
+                                ) { updateChecker.downloadAndVerifyUpdate(rel) }
+                            } else {
+                                TroveGlassPillButton(
+                                    title: TroveL10n.t("update.action.download", fallback: "打开下载页"),
+                                    style: .accent,
+                                    compact: true
+                                ) { updateChecker.openDownloadPage() }
+                            }
                         }
                     }
                     .padding(.horizontal, 14)
                     .padding(.bottom, 12)
-                } else if case .failed(let errMsg) = updateChecker.state {
+
+                case .downloading(_, let progress, _, _):
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            ProgressView(value: progress)
+                                .progressViewStyle(.linear)
+                                .controlSize(.small)
+                            Text("\(Int((progress * 100.0).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            TroveGlassPillButton(
+                                title: TroveL10n.t("common.cancel", fallback: "取消"),
+                                style: .subtle,
+                                compact: true
+                            ) { updateChecker.cancelDownload() }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
+
+                case .verifying(_, let stage):
+                    TroveSettingsInlineNotice(
+                        icon: "checkmark.shield",
+                        tint: .accentColor,
+                        message: TroveL10n.f("update.notice.verifying", fallback: "正在执行安全校验：%@…", stage)
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
+
+                case .readyToInstall(let rel, _, _):
+                    TroveSettingsInlineNotice(
+                        icon: "checkmark.seal.fill",
+                        tint: .green,
+                        message: TroveL10n.f(
+                            "update.notice.ready_install",
+                            fallback: "Trove v%@ 已通过 SHA-256 与代码签名双重校验，可安全替换并重启",
+                            rel.version
+                        )
+                    ) {
+                        HStack(spacing: 6) {
+                            TroveGlassPillButton(
+                                title: TroveL10n.t("action.reveal_finder", fallback: "在 Finder 中显示"),
+                                style: .subtle,
+                                compact: true
+                            ) { updateChecker.revealStagedUpdateInFinder() }
+                            TroveGlassPillButton(
+                                title: TroveL10n.t("update.action.install_relaunch", fallback: "立即安装并重启"),
+                                systemImage: "arrow.triangle.2.circlepath.circle.fill",
+                                style: .accent,
+                                compact: true
+                            ) { updateChecker.installStagedUpdateAndRelaunch() }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
+
+                case .failed(let errMsg):
                     TroveSettingsInlineNotice(
                         icon: "exclamationmark.triangle.fill",
                         tint: .orange,
@@ -1279,7 +1388,7 @@ private struct GeneralSettingsPane: View {
                                 title: TroveL10n.t("common.retry", fallback: "重试"),
                                 systemImage: "arrow.clockwise",
                                 style: .accent,
-                                isDisabled: updateChecker.isChecking,
+                                isDisabled: updateChecker.isBusy,
                                 compact: true
                             ) {
                                 Task { @MainActor in
@@ -1297,6 +1406,9 @@ private struct GeneralSettingsPane: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.bottom, 12)
+
+                case .idle, .checking, .upToDate, .installing:
+                    EmptyView()
                 }
             }
         }
@@ -1389,6 +1501,178 @@ private struct GeneralSettingsPane: View {
                     }
                 }
             }
+        }
+    }
+
+    private var systemIntegrationSection: some View {
+        let spotlightSubtitle: String = {
+            if !CoreSpotlightIndexer.isSystemIndexingAvailable {
+                return TroveL10n.t("spotlight.status.unavailable", fallback: "当前系统环境不支持 Spotlight 索引")
+            }
+            if spotlight.isIndexing {
+                return TroveL10n.t("spotlight.status.indexing", fallback: "正在增量同步 Spotlight 索引…")
+            }
+            if spotlight.indexedItemCount > 0 || spotlight.excludedPrivateCount > 0 {
+                return TroveL10n.f(
+                    "spotlight.status.synced_fmt",
+                    fallback: "已索引 %d 项非私密素材（已隔离 %d 项私密素材）",
+                    spotlight.indexedItemCount,
+                    spotlight.excludedPrivateCount
+                )
+            }
+            return TroveL10n.t(
+                "settings.spotlight.subtitle",
+                fallback: "将标题、标签、备注、OCR 与 VLM 语义增量同步至 macOS Spotlight，严格过滤全部私密空间资产"
+            )
+        }()
+
+        let cliStatusBadge: (label: String, style: AIStatusBadge.Style) = {
+            switch cliInstaller.status {
+            case .installed:
+                return (TroveL10n.t("cli.badge.installed", fallback: "已安装"), .active)
+            case .installedOtherTrove:
+                return (TroveL10n.t("cli.badge.other_trove", fallback: "指向其他 Trove"), .warning)
+            case .conflictNonTrove:
+                return (TroveL10n.t("cli.badge.conflict", fallback: "路径冲突"), .warning)
+            case .notInstalled:
+                return (TroveL10n.t("cli.badge.not_installed", fallback: "未安装"), .neutral)
+            }
+        }()
+
+        return TroveSettingsSection(
+            TroveL10n.t("settings.system_ops.section", fallback: "系统集成与命令行工具"),
+            footer: TroveL10n.t(
+                "settings.system_ops.footer",
+                fallback: "全部系统集成均使用原生 macOS 框架零第三方依赖构建；私密空间资产永远不会进入 Spotlight 索引，原位文件夹库永远不会触发原盘写回。"
+            )
+        ) {
+            SettingsToggleRow(
+                title: TroveL10n.t("settings.spotlight.title", fallback: "macOS Spotlight 增量搜索集成"),
+                subtitle: spotlightSubtitle,
+                isOn: $spotlight.isEnabled,
+                disabled: !CoreSpotlightIndexer.isSystemIndexingAvailable
+            )
+
+            HStack(spacing: 8) {
+                if spotlight.isIndexing {
+                    ProgressView().controlSize(.small)
+                }
+                TroveGlassPillButton(
+                    title: TroveL10n.t("settings.spotlight.rebuild_btn", fallback: "重建 Spotlight 索引"),
+                    systemImage: "arrow.triangle.2.circlepath",
+                    style: .subtle,
+                    isDisabled: !CoreSpotlightIndexer.isSystemIndexingAvailable || spotlight.isIndexing || appState.libHandle == nil,
+                    compact: true
+                ) {
+                    spotlight.rebuildIndex(for: appState)
+                }
+
+                TroveGlassPillButton(
+                    title: TroveL10n.t("settings.spotlight.clear_btn", fallback: "清除索引"),
+                    systemImage: "trash",
+                    style: .subtle,
+                    isDisabled: !CoreSpotlightIndexer.isSystemIndexingAvailable || spotlight.isIndexing,
+                    compact: true
+                ) {
+                    spotlight.clearIndex(for: appState)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
+
+            TroveSettingsRowDivider()
+
+            SettingsToggleRow(
+                title: TroveL10n.t("settings.ext_edit.title", fallback: "托管库外部编辑自动版本留痕"),
+                subtitle: externalEditWatcher.lastCapturedSummary ?? TroveL10n.t(
+                    "settings.ext_edit.subtitle",
+                    fallback: "检测外部应用保存 .trovelib 素材后自动留存历史版本并刷新缩略图（In-Place 与只读库自动跳过）"
+                ),
+                isOn: $externalEditWatcher.isEnabled
+            )
+
+            TroveSettingsRowDivider()
+
+            TroveSettingsRow(
+                TroveL10n.t("settings.cli.title", fallback: "trove 命令行工具 (CLI)"),
+                subtitle: TroveL10n.f(
+                    "settings.cli.subtitle_fmt",
+                    fallback: "将单包内置 trove 软链至 %@，支持终端直接检索与批量导出",
+                    cliInstaller.selectedLocation.displayLabel
+                )
+            ) {
+                HStack(spacing: 8) {
+                    AIStatusBadge(cliStatusBadge.label, style: cliStatusBadge.style)
+                    TroveGlassSegmentedControl(
+                        options: TroveCLIInstallLocation.allCases,
+                        selection: $cliInstaller.selectedLocation,
+                        title: { $0.shortLabel },
+                        compact: true,
+                        animationsEnabled: animationsEnabled
+                    )
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    TroveGlassPillButton(
+                        title: cliInstaller.status == .installed(
+                            linkPath: cliInstaller.selectedLocation.targetURL.path,
+                            targetPath: cliInstaller.bundledCLIPath
+                        )
+                            ? TroveL10n.t("cli.action.reinstall", fallback: "重新安装 CLI")
+                            : TroveL10n.t("cli.action.install", fallback: "一键安装 CLI"),
+                        systemImage: "terminal",
+                        style: .accent,
+                        isDisabled: !cliInstaller.isBundledCLIAvailable,
+                        compact: true
+                    ) {
+                        _ = cliInstaller.install(appState: appState)
+                    }
+
+                    TroveGlassPillButton(
+                        title: TroveL10n.t("cli.action.uninstall", fallback: "卸载 CLI"),
+                        systemImage: "trash",
+                        style: .destructive,
+                        isDisabled: !cliInstaller.status.isInstalledForTrove,
+                        compact: true
+                    ) {
+                        _ = cliInstaller.uninstall(appState: appState)
+                    }
+
+                    TroveGlassPillButton(
+                        title: cliInstaller.copiedCommandFeedback
+                            ? TroveL10n.t("cli.action.copied", fallback: "已复制命令")
+                            : TroveL10n.t("cli.action.copy_cmd", fallback: "复制安装命令"),
+                        systemImage: cliInstaller.copiedCommandFeedback ? "checkmark" : "doc.on.doc",
+                        style: .subtle,
+                        compact: true
+                    ) {
+                        cliInstaller.copyInstallCommand(appState: appState)
+                    }
+                    Spacer()
+                }
+
+                if let msg = cliInstaller.lastMessage, !msg.isEmpty {
+                    TroveSettingsInlineNotice(
+                        icon: cliInstaller.lastMessageIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                        tint: cliInstaller.lastMessageIsError ? .orange : .green,
+                        message: msg
+                    )
+                } else if cliInstaller.selectedLocation == .userLocalBin && !cliInstaller.isSelectedLocationInPATH {
+                    TroveSettingsInlineNotice(
+                        icon: "info.circle.fill",
+                        tint: .secondary,
+                        message: TroveL10n.t(
+                            "cli.notice.path_hint",
+                            fallback: "提示：若终端提示找不到 trove，请将 export PATH=\"$HOME/.local/bin:$PATH\" 加入 ~/.zshrc。"
+                        )
+                    )
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 12)
         }
     }
 
@@ -1655,8 +1939,8 @@ private struct GeneralSettingsPane: View {
             TroveSettingsRow(
                 TroveL10n.t("settings.general.diagnostics_row", fallback: "故障诊断"),
                 subtitle: TroveL10n.t(
-                    "settings.general.diagnostics_subtitle",
-                    fallback: "收集脱敏运行日志与库结构摘要，不含原始媒体文件"
+                    "settings.general.diagnostics_subtitle_zip",
+                    fallback: "一键导出脱敏 .zip 诊断包（含环境配置、近期崩溃日志、SQLite/WAL 体检与采集/MCP 状态，自动剔除隐私路径与令牌）"
                 )
             ) {
                 TroveGlassPillButton(
@@ -1665,6 +1949,26 @@ private struct GeneralSettingsPane: View {
                     compact: true
                 ) {
                     TroveDiagnostics.shared.presentExportDiagnosticsPanel(appState: appState)
+                }
+            }
+
+            TroveSettingsRowDivider()
+
+            TroveSettingsRow(
+                TroveL10n.t("settings.general.onboarding_row", fallback: "欢迎与快速上手引导"),
+                subtitle: TroveL10n.t(
+                    "settings.general.onboarding_subtitle",
+                    fallback: "随时重温三模资源库、核心快捷键、隐私空间及浏览器扩展 / CLI / MCP 快捷入口"
+                )
+            ) {
+                TroveGlassPillButton(
+                    title: TroveL10n.t("settings.general.reopen_onboarding", fallback: "重新打开引导…"),
+                    systemImage: "sparkles",
+                    style: .subtle,
+                    compact: true
+                ) {
+                    TroveSettingsHelpers.bringMainLibraryWindowToFront(for: appState.windowSessionId)
+                    FirstRunOnboardingController.shared.present()
                 }
             }
         }
@@ -1711,7 +2015,7 @@ private struct BrowsingSettingsPane: View {
             shortcutsSection
         }
         .onAppear { refreshCacheStats() }
-        .onChange(of: appState.windowSessionId) { _, _ in
+        .troveOnChange(of: appState.windowSessionId) { _, _ in
             refreshCacheStats()
         }
     }
@@ -2131,7 +2435,7 @@ private struct IntelligenceSettingsPane: View {
 
             SettingsToggleRow(
                 title: TroveL10n.t("settings.ai.thermal_pause", fallback: "高热状态自动暂停后台 AI"),
-                subtitle: TroveL10n.t("settings.ai.thermal_pause.subtitle", fallback: "监听 Apple Silicon 温度，过热时自动暂停并在降温后恢复"),
+                subtitle: TroveL10n.t("settings.ai.thermal_pause.subtitle", fallback: "监听 Mac 系统温度，过热时自动暂停并在降温后恢复"),
                 isOn: $scheduler.autoPauseOnThermalPressure
             )
 
@@ -2342,7 +2646,7 @@ private struct IntelligenceSettingsPane: View {
     private var modelsAndStudioSection: some View {
         TroveSettingsSection(
             TroveL10n.t("settings.ai.models_studio_section", fallback: "本地模型与智能中心"),
-            footer: TroveL10n.t("settings.ai.models_studio_footer", fallback: "所有智能分析均在本地 Apple 芯片上离线完成；标记为禁止 AI 索引的文件夹会被自动跳过，且绝不修改原始文件。")
+            footer: TroveL10n.t("settings.ai.models_studio_footer", fallback: "所有智能分析均在本机 Mac 上离线完成；标记为禁止 AI 索引的文件夹会被自动跳过，且绝不修改原始文件。")
         ) {
             TroveSettingsRow(TroveL10n.t("settings.ai.shared_models_dir", fallback: "共享模型目录")) {
                 HStack(spacing: 8) {

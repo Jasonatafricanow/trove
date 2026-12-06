@@ -1,4 +1,4 @@
-/* Trove 采集 v3 —— B站（Bilibili）站点高画质适配器 */
+/* Trove 采集 v4 —— B站（Bilibili）站点高画质适配器（原图 + MSE 视频截帧与时间戳参考） */
 (function () {
   'use strict';
   const T = window.Trove;
@@ -20,6 +20,32 @@
       titleSel: '.bili-video-card__info--tit, .opus-module-title, .bili-rich-text__content',
       docTitleSel: 'h1.video-title, h1.title, h1',
       authorSel: '.bili-video-card__info--author, .bili-dyn-title__text, .up-name'
+    },
+    videoMetaOf: function (video, ctx) {
+      const titleEl = document.querySelector('h1.video-title, .video-title, h1.title');
+      const upEl = document.querySelector('.up-name, .up-info-container .name, a.up-name');
+      const title = ((titleEl && titleEl.textContent) || document.title || 'Bilibili')
+        .replace(/_哔哩哔哩_bilibili\s*$/i, '').replace(/\s+/g, ' ').trim();
+      const author = upEl ? String(upEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      let baseUrl = location.href;
+      let tsUrl = location.href;
+      const sec = (ctx && typeof ctx.sec === 'number') ? ctx.sec : Math.floor((video && video.currentTime) || 0);
+      try {
+        const u = new URL(location.href);
+        const keepP = u.searchParams.get('p');
+        const clean = new URL(u.origin + u.pathname);
+        if (keepP) clean.searchParams.set('p', keepP);
+        baseUrl = clean.href;
+        if (sec > 0) clean.searchParams.set('t', String(sec));
+        tsUrl = clean.href;
+      } catch (e) {}
+      return {
+        site: 'bilibili',
+        title: title,
+        author: author,
+        pageUrl: baseUrl,
+        timestampUrl: tsUrl
+      };
     }
   });
 })();

@@ -135,8 +135,8 @@ mod macos_imageio {
     type CGImageRef = *const c_void;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_CF_NUMBER_INT_TYPE: i32 = 9;
-    const K_CF_NUMBER_FLOAT64_TYPE: i32 = 13;
+    const K_CF_NUMBER_INT_TYPE: CFIndex = 9;
+    const K_CF_NUMBER_FLOAT64_TYPE: CFIndex = 13;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -158,7 +158,7 @@ mod macos_imageio {
         ) -> CFStringRef;
         fn CFNumberCreate(
             allocator: CFAllocatorRef,
-            the_type: i32,
+            the_type: CFIndex,
             value_ptr: *const c_void,
         ) -> CFNumberRef;
         fn CFDictionaryCreate(

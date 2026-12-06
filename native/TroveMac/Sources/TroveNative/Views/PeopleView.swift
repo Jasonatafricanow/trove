@@ -443,26 +443,26 @@ struct PeopleView: View {
             thresholdDraft = faceEngine.clusterThreshold
             hasAmbientAudioDock = AmbientAudioEngine.shared.currentAssetId != nil
         }
-        .onChange(of: ObjectIdentifier(faceEngine)) { _, _ in
+        .troveOnChange(of: ObjectIdentifier(faceEngine)) { _, _ in
             coarseObserver.bind(faceEngine: faceEngine, aiModels: aiModels)
             refreshCachedPeopleState(using: coarseObserver.state.people, pruneSelectionToVisible: true)
         }
-        .onChange(of: ObjectIdentifier(aiModels)) { _, _ in
+        .troveOnChange(of: ObjectIdentifier(aiModels)) { _, _ in
             coarseObserver.bind(faceEngine: faceEngine, aiModels: aiModels)
         }
-        .onChange(of: coarseObserver.state.people) { _, nextPeople in
+        .troveOnChange(of: coarseObserver.state.people) { _, nextPeople in
             refreshCachedPeopleState(using: nextPeople, pruneSelectionToVisible: true)
         }
-        .onChange(of: appState.peopleBrowseState.filterText) { _, _ in
+        .troveOnChange(of: appState.peopleBrowseState.filterText) { _, _ in
             refreshCachedPeopleState(pruneSelectionToVisible: true)
         }
-        .onChange(of: appState.peopleBrowseState.activeTab) { _, _ in
+        .troveOnChange(of: appState.peopleBrowseState.activeTab) { _, _ in
             refreshCachedPeopleState(pruneSelectionToVisible: true)
         }
-        .onChange(of: appState.peopleBrowseState.sortMode) { _, _ in
+        .troveOnChange(of: appState.peopleBrowseState.sortMode) { _, _ in
             refreshCachedPeopleState()
         }
-        .onChange(of: privacyVault.stateRevision) { _, _ in
+        .troveOnChange(of: privacyVault.stateRevision) { _, _ in
             refreshCachedPeopleState(pruneSelectionToVisible: true)
         }
         .sheet(item: $renamingPerson) { person in
@@ -881,7 +881,7 @@ struct PeopleView: View {
         if !coarse.isFaceReady {
             PeopleModelDownloadEmptyStateView(appState: appState, aiModels: aiModels)
         } else {
-            ContentUnavailableView {
+            TroveEmptyStateView {
                 Label(TroveL10n.t("people.empty.title", fallback: "尚无人物"), systemImage: "person.2")
             } description: {
                 Text(TroveL10n.t("people.empty.desc", fallback: "扫描资源库中的照片，自动在本地识别并聚合相同人物。"))
@@ -899,7 +899,7 @@ struct PeopleView: View {
     }
 
     private func filteredEmptyState(hiddenCount: Int) -> some View {
-        ContentUnavailableView {
+        TroveEmptyStateView {
             Label(
                 hasSearchQuery
                     ? TroveL10n.t("people.empty.search_title", fallback: "未找到匹配的人物")
@@ -1326,7 +1326,7 @@ private struct PeopleScanningEmptyStateView: View {
     @ObservedObject var faceEngine: FaceRecognitionEngine
 
     var body: some View {
-        ContentUnavailableView {
+        TroveEmptyStateView {
             Label(TroveL10n.t("people.scan.empty_title", fallback: "正在扫描人物"), systemImage: "person.2")
         } description: {
             VStack(spacing: 8) {
@@ -1360,7 +1360,7 @@ private struct PeopleModelDownloadEmptyStateView: View {
         let p = aiModels.downloadProgress
         let auraSizeMB = AIModelManager.spec(for: AIModelManager.faceAuraFaceId)?.approxSizeMB ?? 130
 
-        ContentUnavailableView {
+        TroveEmptyStateView {
             Label(
                 p.isActive
                     ? TroveL10n.t("people.model.installing_title", fallback: "正在安装人物识别模型")
@@ -1703,7 +1703,7 @@ struct IgnoredFacesTrashSheet: View {
                 }
 
                 if list.isEmpty {
-                    ContentUnavailableView {
+                    TroveEmptyStateView {
                         Label(TroveL10n.t("people.trash.empty_title", fallback: "已忽略人脸回收站为空"), systemImage: "checkmark.circle")
                     } description: {
                         Text(TroveL10n.t("people.trash.empty_desc", fallback: "你在人物管理中标记为「忽略误检」的人脸会暂存在此，随时可以恢复。"))
@@ -1786,7 +1786,7 @@ struct IgnoredFacesTrashSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
         }
-        .onChange(of: list.map(\.row)) { _, validRows in
+        .troveOnChange(of: list.map(\.row)) { _, validRows in
             selectedRows.formIntersection(Set(validRows))
         }
         .frame(minWidth: 560, idealWidth: 640, minHeight: 420, idealHeight: 480)

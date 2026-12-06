@@ -316,3 +316,157 @@ pub fn call_loopback_semantic_search(
         indexed_count,
     })
 }
+
+/// Outcome of calling `POST http://127.0.0.1:<port>/api/collect` over loopback.
+#[derive(Debug, Clone)]
+pub enum CollectBridgeOutcome {
+    Ok(Value),
+    Unavailable {
+        code: String,
+        message: String,
+        hint: String,
+    },
+}
+
+/// Invoke `POST http://127.0.0.1:<port>/api/collect` strictly over loopback (zero `ureq`,
+/// pure stdlib `TcpStream`), delegating URL enlargement (14-site rules), 184-ext check,
+/// SSRF IP pinning, and dedup to the running `TroveNative.app` `trove-ingest` engine.
+pub fn call_loopback_collect(
+    host: &str,
+    port: u16,
+    token: Option<&str>,
+    request_body: &Value,
+) -> CollectBridgeOutcome {
+    let host_norm = host.trim().to_ascii_lowercase();
+    if !matches!(host_norm.as_str(), "127.0.0.1" | "localhost" | "[::1]") || port == 0 {
+        return CollectBridgeOutcome::Unavailable {
+            code: "invalid_gui_url".into(),
+            message: format!("拒绝连接非本机地址：{host}:{port}"),
+            hint: "仅允许连接本机 127.0.0.1 / localhost 回环端口。".into(),
+        };
+    }
+
+    let addr: SocketAddr = if host_norm == "[::1]" {
+        ([0, 0, 0, 0, 0, 0, 0, 1], port).into()
+    } else {
+        ([127, 0, 0, 1], port).into()
+    };
+
+    let mut stream =
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(CONNECT_TIMEOUT_SECS)) {
+            Ok(s) => s,
+            Err(_) => {
+                return CollectBridgeOutcome::Unavailable {
+                    code: "gui_not_running".into(),
+                    message: format!(
+                        "无法连接本机 TroveNative.app 采集服务（127.0.0.1:{port} 未响应）"
+                    ),
+                    hint: "请启动 TroveNative.app 并打开同一资源库后再调用 collect_url；或先将文件下载到 MCP roots 允许目录后调用 import_from_root。".into(),
+                };
+            }
+        };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let body = serde_json::to_vec(request_body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut req = format!(
+        "POST /api/collect HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n",
+        body.len()
+    );
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean: String = tok.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        if !clean.is_empty() {
+            req.push_str(&format!("X-Trove-Token: {clean}\r\n"));
+        }
+    }
+    req.push_str("\r\n");
+    let mut frame = Vec::with_capacity(req.len() + body.len());
+    frame.extend_from_slice(req.as_bytes());
+    frame.extend_from_slice(&body);
+
+    if stream.write_all(&frame).is_err() || stream.flush().is_err() {
+        return CollectBridgeOutcome::Unavailable {
+            code: "bridge_io_error".into(),
+            message: "向本机 TroveNative.app 采集服务发送请求失败".into(),
+            hint: "请确认 TroveNative.app 正在运行并重试。".into(),
+        };
+    }
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+                    return CollectBridgeOutcome::Unavailable {
+                        code: "response_too_large".into(),
+                        message: "采集桥接响应体过大".into(),
+                        hint: "请减少单次 collect_url 的条目数量后重试。".into(),
+                    };
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => break,
+        }
+    }
+
+    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return CollectBridgeOutcome::Unavailable {
+            code: "invalid_response".into(),
+            message: "本机采集服务返回了不完整的 HTTP 响应".into(),
+            hint: "请确认 TroveNative.app 正在运行并重试。".into(),
+        };
+    };
+
+    let head = std::str::from_utf8(&raw[..hdr_end]).unwrap_or("");
+    let status_code: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
+    let body_bytes = &raw[hdr_end + 4..];
+    let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+
+    if status_code != 200 {
+        let code = parsed
+            .get("code")
+            .or_else(|| parsed.get("reason"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if status_code == 401 {
+                "auth_required"
+            } else if status_code == 429 {
+                "collect_busy"
+            } else {
+                "collect_failed"
+            })
+            .to_string();
+        let message = parsed
+            .get("message")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("本机采集服务返回 HTTP {status_code}"));
+        let hint = if code == "auth_required" {
+            actionable_hint_for_code("auth_required")
+        } else if code == "collect_busy" {
+            "当前已有并发采集任务进行中，请稍后重试。".into()
+        } else {
+            "请确认 URL 可公网访问、格式在 184 项支持白名单内，且 TroveNative.app 已打开可写库。".into()
+        };
+        return CollectBridgeOutcome::Unavailable {
+            code,
+            message,
+            hint,
+        };
+    }
+
+    let data = parsed.get("data").cloned().unwrap_or(parsed);
+    CollectBridgeOutcome::Ok(data)
+}

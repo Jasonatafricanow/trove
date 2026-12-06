@@ -368,8 +368,8 @@ struct AmbientAudioDockView: View {
             }
             .buttonStyle(.plain)
             .troveNoFocusRing()
-            .help("关闭错误提示")
-            .accessibilityLabel("关闭错误提示")
+            .help(TroveL10n.t("audio.dock.dismiss_error", fallback: "关闭错误提示"))
+            .accessibilityLabel(TroveL10n.t("audio.dock.dismiss_error", fallback: "关闭错误提示"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)

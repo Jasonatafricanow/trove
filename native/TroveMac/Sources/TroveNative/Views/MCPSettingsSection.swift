@@ -80,8 +80,62 @@ private final class MCPProcessRefBox: @unchecked Sendable {
     }
 }
 
+// MARK: - MCP 2.5 Toolset & Controlled `--allow-root` Allowlist Types
+
+enum MCPToolset: String, CaseIterable, Identifiable, Codable, Sendable {
+    case core = "core"
+    case curate = "curate"
+    case full = "full"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .core: return TroveL10n.t("mcp.toolset.core_short", fallback: "核心 (core)")
+        case .curate: return TroveL10n.t("mcp.toolset.curate_short", fallback: "整理 (curate)")
+        case .full: return TroveL10n.t("mcp.toolset.full_short", fallback: "全量 (full)")
+        }
+    }
+
+    var detailDescription: String {
+        switch self {
+        case .core:
+            return TroveL10n.t("mcp.toolset.core_desc", fallback: "精简核心检索与详情工具（--toolset core），显著降低 Agent 上下文 Token 占用。")
+        case .curate:
+            return TroveL10n.t("mcp.toolset.curate_desc", fallback: "开放检索、标签、文件夹、叠放与审片工具（--toolset curate），适合日常整理。")
+        case .full:
+            return TroveL10n.t("mcp.toolset.full_desc", fallback: "默认全量 MCP 2.5 工具集（含 4×4 拼板、多库切换、情绪板与受控导出/采集）。")
+        }
+    }
+}
+
+enum MCPAllowRootValidationError: LocalizedError, Equatable, Sendable {
+    case emptyPath
+    case notDirectory
+    case forbiddenSystemDirectory
+    case insideActiveLibrary
+    case duplicatePath
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyPath:
+            return TroveL10n.t("mcp.roots.err.empty", fallback: "请选取有效的本地文件夹")
+        case .notDirectory:
+            return TroveL10n.t("mcp.roots.err.not_dir", fallback: "所选路径不存在或不是普通文件夹")
+        case .forbiddenSystemDirectory:
+            return TroveL10n.t("mcp.roots.err.system_dir", fallback: "禁止将系统目录、根目录或用户主目录整体加入 --allow-root 白名单")
+        case .insideActiveLibrary:
+            return TroveL10n.t("mcp.roots.err.inside_lib", fallback: "禁止将当前资源库包体或其内部目录加入 --allow-root 白名单")
+        case .duplicatePath:
+            return TroveL10n.t("mcp.roots.err.duplicate", fallback: "该目录已在 --allow-root 白名单中")
+        }
+    }
+}
+
 enum MCPConfigManager {
     static let writePolicyDefaultsKey = "trove.mcp.writePolicy"
+    static let toolsetDefaultsKey = "trove.mcp.toolset"
+    static let allowRootsDefaultsKey = "trove.mcp.allowRoots"
 
     static let preferredInstalledExecutablePaths: [String] = [
         "/Applications/Trove.app/Contents/MacOS/TroveNative",
@@ -109,6 +163,90 @@ enum MCPConfigManager {
 
     static func saveWritePolicy(_ policy: MCPWritePolicy) {
         UserDefaults.standard.set(policy.rawValue, forKey: writePolicyDefaultsKey)
+    }
+
+    static func loadToolset() -> MCPToolset {
+        let raw = UserDefaults.standard.string(forKey: toolsetDefaultsKey) ?? ""
+        return MCPToolset(rawValue: raw) ?? .full
+    }
+
+    static func saveToolset(_ toolset: MCPToolset) {
+        UserDefaults.standard.set(toolset.rawValue, forKey: toolsetDefaultsKey)
+    }
+
+    static func loadAllowRoots() -> [String] {
+        let raw = UserDefaults.standard.stringArray(forKey: allowRootsDefaultsKey) ?? []
+        var out: [String] = []
+        var seen = Set<String>()
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let std = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL.path
+            if seen.insert(std).inserted {
+                out.append(std)
+            }
+        }
+        return out
+    }
+
+    static func saveAllowRoots(_ roots: [String]) {
+        UserDefaults.standard.set(roots, forKey: allowRootsDefaultsKey)
+    }
+
+    static func validateAllowRootPath(
+        _ rawPath: String,
+        currentLibraryPath: String?,
+        existingRoots: [String]
+    ) -> Result<String, MCPAllowRootValidationError> {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.emptyPath) }
+
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded).standardizedFileURL
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+              isDir.boolValue,
+              !ImportPipelineController.isPackageDirectory(url)
+        else {
+            return .failure(.notDirectory)
+        }
+
+        let canon = ImportPipelineController.canonicalNormalizedPath(url)
+        let homeCanon = ImportPipelineController.canonicalNormalizedPath(FileManager.default.homeDirectoryForCurrentUser)
+        let forbiddenExact: Set<String> = [
+            "/", "/System", "/Library", "/Applications", "/Users", "/Volumes",
+            "/usr", "/bin", "/sbin", "/etc", "/private", "/private/etc", "/private/var", "/var",
+            homeCanon,
+        ]
+        if forbiddenExact.contains(canon)
+            || canon.hasPrefix("/System/")
+            || canon.hasPrefix("/Library/")
+            || canon.hasPrefix("/usr/")
+            || canon.hasPrefix("/bin/")
+            || canon.hasPrefix("/sbin/")
+            || canon.hasPrefix("/private/etc/")
+        {
+            return .failure(.forbiddenSystemDirectory)
+        }
+
+        let extLower = url.pathExtension.lowercased()
+        if extLower == "trovelib" || extLower == "library" {
+            return .failure(.insideActiveLibrary)
+        }
+        if let libPath = currentLibraryPath?.trimmingCharacters(in: .whitespacesAndNewlines), !libPath.isEmpty {
+            let libCanon = ImportPipelineController.canonicalNormalizedPath(URL(fileURLWithPath: libPath))
+            if canon == libCanon || canon.hasPrefix(libCanon + "/") {
+                return .failure(.insideActiveLibrary)
+            }
+        }
+
+        if existingRoots.contains(where: {
+            ImportPipelineController.canonicalNormalizedPath(URL(fileURLWithPath: $0)) == canon
+        }) {
+            return .failure(.duplicatePath)
+        }
+
+        return .success(url.path)
     }
 
     private static func rawRunningExecutablePath() -> String {
@@ -192,26 +330,51 @@ enum MCPConfigManager {
     static func entrypointCommandString(
         executablePath: String,
         libraryPath: String?,
-        policy: MCPWritePolicy
+        policy: MCPWritePolicy,
+        toolset: MCPToolset = .full,
+        allowRoots: [String] = []
     ) -> String {
-        var parts: [String] = [shellQuote(executablePath), "--mcp"]
-        if let lib = libraryPath?.trimmingCharacters(in: .whitespacesAndNewlines), !lib.isEmpty {
-            parts.append("--lib")
-            parts.append(shellQuote(lib))
-        }
-        if policy.allowsWrite {
-            parts.append("--allow-write")
+        var parts: [String] = [shellQuote(executablePath)]
+        let args = mcpArguments(
+            libraryPath: libraryPath,
+            policy: policy,
+            toolset: toolset,
+            allowRoots: allowRoots
+        )
+        for arg in args {
+            if arg.hasPrefix("--") {
+                parts.append(arg)
+            } else {
+                parts.append(shellQuote(arg))
+            }
         }
         return parts.joined(separator: " ")
     }
 
-    static func mcpArguments(libraryPath: String?, policy: MCPWritePolicy) -> [String] {
+    static func mcpArguments(
+        libraryPath: String?,
+        policy: MCPWritePolicy,
+        toolset: MCPToolset = .full,
+        allowRoots: [String] = []
+    ) -> [String] {
         var args: [String] = ["--mcp"]
         if let lib = libraryPath?.trimmingCharacters(in: .whitespacesAndNewlines), !lib.isEmpty {
             args.append(contentsOf: ["--lib", lib])
         }
         if policy.allowsWrite {
             args.append("--allow-write")
+        }
+        if toolset != .full {
+            args.append(contentsOf: ["--toolset", toolset.rawValue])
+        }
+        var seenRoots = Set<String>()
+        for rawRoot in allowRoots {
+            let trimmed = rawRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let std = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL.path
+            if seenRoots.insert(std).inserted {
+                args.append(contentsOf: ["--allow-root", std])
+            }
         }
         return args
     }
@@ -220,11 +383,18 @@ enum MCPConfigManager {
         for client: MCPClientKind = .claudeDesktop,
         executablePath: String,
         libraryPath: String?,
-        policy: MCPWritePolicy
+        policy: MCPWritePolicy,
+        toolset: MCPToolset = .full,
+        allowRoots: [String] = []
     ) -> [String: Any] {
         var entry: [String: Any] = [
             "command": executablePath,
-            "args": mcpArguments(libraryPath: libraryPath, policy: policy),
+            "args": mcpArguments(
+                libraryPath: libraryPath,
+                policy: policy,
+                toolset: toolset,
+                allowRoots: allowRoots
+            ),
         ]
         if client.includesStdioTypeField {
             entry["type"] = "stdio"
@@ -245,9 +415,16 @@ enum MCPConfigManager {
     static func tomlServerSection(
         executablePath: String,
         libraryPath: String?,
-        policy: MCPWritePolicy
+        policy: MCPWritePolicy,
+        toolset: MCPToolset = .full,
+        allowRoots: [String] = []
     ) -> String {
-        let args = mcpArguments(libraryPath: libraryPath, policy: policy)
+        let args = mcpArguments(
+            libraryPath: libraryPath,
+            policy: policy,
+            toolset: toolset,
+            allowRoots: allowRoots
+        )
             .map { tomlQuoted($0) }
             .joined(separator: ", ")
         return """
@@ -261,13 +438,17 @@ enum MCPConfigManager {
         for client: MCPClientKind = .claudeDesktop,
         executablePath: String,
         libraryPath: String?,
-        policy: MCPWritePolicy
+        policy: MCPWritePolicy,
+        toolset: MCPToolset = .full,
+        allowRoots: [String] = []
     ) -> String {
         if client.configFormat == .toml {
             return tomlServerSection(
                 executablePath: executablePath,
                 libraryPath: libraryPath,
-                policy: policy
+                policy: policy,
+                toolset: toolset,
+                allowRoots: allowRoots
             )
         }
         let root: [String: Any] = [
@@ -276,7 +457,9 @@ enum MCPConfigManager {
                     for: client,
                     executablePath: executablePath,
                     libraryPath: libraryPath,
-                    policy: policy
+                    policy: policy,
+                    toolset: toolset,
+                    allowRoots: allowRoots
                 ),
             ],
         ]
@@ -401,6 +584,8 @@ enum MCPConfigManager {
         executablePath: String,
         libraryPath: String?,
         policy: MCPWritePolicy,
+        toolset: MCPToolset = .full,
+        allowRoots: [String] = [],
         targetURLOverride: URL? = nil
     ) -> Result<MCPConfigWriteResult, MCPConfigWriteError> {
         let targetURL = (targetURLOverride ?? client.defaultConfigURL).standardizedFileURL
@@ -413,7 +598,9 @@ enum MCPConfigManager {
                 fileExists: fileExists,
                 executablePath: executablePath,
                 libraryPath: libraryPath,
-                policy: policy
+                policy: policy,
+                toolset: toolset,
+                allowRoots: allowRoots
             )
         }
 
@@ -478,7 +665,9 @@ enum MCPConfigManager {
             for: client,
             executablePath: executablePath,
             libraryPath: libraryPath,
-            policy: policy
+            policy: policy,
+            toolset: toolset,
+            allowRoots: allowRoots
         )
         rootDict[serversKey] = serversDict
 
@@ -513,13 +702,17 @@ enum MCPConfigManager {
         fileExists: Bool,
         executablePath: String,
         libraryPath: String?,
-        policy: MCPWritePolicy
+        policy: MCPWritePolicy,
+        toolset: MCPToolset = .full,
+        allowRoots: [String] = []
     ) -> Result<MCPConfigWriteResult, MCPConfigWriteError> {
         let fm = FileManager.default
         let sectionBlock = tomlServerSection(
             executablePath: executablePath,
             libraryPath: libraryPath,
-            policy: policy
+            policy: policy,
+            toolset: toolset,
+            allowRoots: allowRoots
         )
         let sectionLines = sectionBlock.components(separatedBy: .newlines)
 
@@ -770,9 +963,16 @@ enum MCPConfigManager {
     nonisolated static func testEntrypoint(
         executablePath: String,
         libraryPath: String?,
-        policy: MCPWritePolicy
+        policy: MCPWritePolicy,
+        toolset: MCPToolset = .full,
+        allowRoots: [String] = []
     ) async -> MCPEntrypointTestResult {
-        let args = mcpArguments(libraryPath: libraryPath, policy: policy)
+        let args = mcpArguments(
+            libraryPath: libraryPath,
+            policy: policy,
+            toolset: toolset,
+            allowRoots: allowRoots
+        )
         let hasLibraryPath = !(libraryPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -985,6 +1185,8 @@ final class MCPSettingsController: ObservableObject {
 
     @Published var selectedClient: MCPClientKind = .claudeDesktop
     @Published var writePolicy: MCPWritePolicy
+    @Published var toolset: MCPToolset
+    @Published var allowRoots: [String]
     @Published var copiedCommandFeedback: Bool = false
     @Published var copiedJSONFeedback: Bool = false
     @Published var lastActionMessage: String? = nil
@@ -998,12 +1200,15 @@ final class MCPSettingsController: ObservableObject {
     @Published private(set) var targetConfigExistsCache: Bool = false
     @Published private(set) var hasTroveEntryCache: Bool = false
     @Published private(set) var revealableConfigURLCache: URL? = nil
+    @Published private(set) var configuredClientsCache: [MCPClientKind] = []
 
     private var cachedExecResolution: MCPExecutablePathResolution? = nil
     private var probeTask: Task<Void, Never>? = nil
 
     private init() {
         self.writePolicy = MCPConfigManager.loadWritePolicy()
+        self.toolset = MCPConfigManager.loadToolset()
+        self.allowRoots = MCPConfigManager.loadAllowRoots()
         refreshClientConfigProbe()
     }
 
@@ -1013,6 +1218,69 @@ final class MCPSettingsController: ObservableObject {
         if shouldPersist {
             MCPConfigManager.saveWritePolicy(policy)
         }
+    }
+
+    func setToolset(_ nextToolset: MCPToolset, shouldPersist: Bool) {
+        guard toolset != nextToolset else { return }
+        toolset = nextToolset
+        if shouldPersist {
+            MCPConfigManager.saveToolset(nextToolset)
+        }
+    }
+
+    @discardableResult
+    func addAllowRoot(
+        _ rawPath: String,
+        currentLibraryPath: String?,
+        shouldPersist: Bool,
+        appState: AppState? = nil
+    ) -> Result<String, MCPAllowRootValidationError> {
+        let validation = MCPConfigManager.validateAllowRootPath(
+            rawPath,
+            currentLibraryPath: currentLibraryPath,
+            existingRoots: allowRoots
+        )
+        switch validation {
+        case .success(let normalized):
+            allowRoots.append(normalized)
+            if shouldPersist {
+                MCPConfigManager.saveAllowRoots(allowRoots)
+            }
+            appState?.showToast(
+                TroveL10n.f("mcp.roots.toast.added", fallback: "已添加 --allow-root 白名单目录：%@", URL(fileURLWithPath: normalized).lastPathComponent),
+                severity: .success
+            )
+            return .success(normalized)
+        case .failure(let err):
+            appState?.showToast(err.localizedDescription, severity: .warning)
+            return .failure(err)
+        }
+    }
+
+    func removeAllowRoot(_ path: String, shouldPersist: Bool) {
+        allowRoots.removeAll { $0 == path }
+        if shouldPersist {
+            MCPConfigManager.saveAllowRoots(allowRoots)
+        }
+    }
+
+    func promptAddAllowRootPanel(appState: AppState) {
+        let panel = NSOpenPanel()
+        panel.title = TroveL10n.t("mcp.roots.panel.title", fallback: "选取受控交付与回流目录（--allow-root）")
+        panel.message = TroveL10n.t("mcp.roots.panel.msg", fallback: "仅授权特定工作目录供 MCP export_to_root / import_from_root 使用，严禁选取系统目录或当前资源库内部。")
+        panel.prompt = TroveL10n.t("mcp.roots.panel.prompt", fallback: "加入白名单")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        _ = addAllowRoot(
+            url.path,
+            currentLibraryPath: appState.libraryPath.isEmpty ? nil : appState.libraryPath,
+            shouldPersist: appState.shouldPersistUserPreferences,
+            appState: appState
+        )
     }
 
     func selectClient(_ client: MCPClientKind) {
@@ -1036,7 +1304,9 @@ final class MCPSettingsController: ObservableObject {
         MCPConfigManager.entrypointCommandString(
             executablePath: executableResolution().effectivePath,
             libraryPath: libraryPath,
-            policy: writePolicy
+            policy: writePolicy,
+            toolset: toolset,
+            allowRoots: allowRoots
         )
     }
 
@@ -1045,7 +1315,9 @@ final class MCPSettingsController: ObservableObject {
             for: selectedClient,
             executablePath: executableResolution().effectivePath,
             libraryPath: libraryPath,
-            policy: writePolicy
+            policy: writePolicy,
+            toolset: toolset,
+            allowRoots: allowRoots
         )
     }
 
@@ -1066,6 +1338,9 @@ final class MCPSettingsController: ObservableObject {
                 }
                 return exists ? defaultURL : nil
             }()
+            let configuredAll = MCPClientKind.allCases.filter {
+                MCPConfigManager.hasTroveServerEntry(client: $0)
+            }
             if Task.isCancelled { return }
             await MainActor.run { [weak self] in
                 guard let self,
@@ -1081,6 +1356,9 @@ final class MCPSettingsController: ObservableObject {
                 }
                 if self.revealableConfigURLCache != revealable {
                     self.revealableConfigURLCache = revealable
+                }
+                if self.configuredClientsCache != configuredAll {
+                    self.configuredClientsCache = configuredAll
                 }
             }
         }
@@ -1140,13 +1418,17 @@ final class MCPSettingsController: ObservableObject {
     func writeSelectedClientConfig(appState: AppState, libraryPath: String?) {
         let client = selectedClient
         let policy = writePolicy
+        let currentToolset = toolset
+        let currentRoots = allowRoots
         let effectiveExecPath = executableResolution().effectivePath
         Task.detached(priority: .userInitiated) {
             let result = MCPConfigManager.writeClientConfig(
                 client: client,
                 executablePath: effectiveExecPath,
                 libraryPath: libraryPath,
-                policy: policy
+                policy: policy,
+                toolset: currentToolset,
+                allowRoots: currentRoots
             )
             await MainActor.run {
                 self.configRevision &+= 1
@@ -1179,6 +1461,63 @@ final class MCPSettingsController: ObservableObject {
                     self.lastActionFileURL = nil
                     self.lastActionMessage = err.localizedDescription
                     appState.showToast(err.localizedDescription)
+                }
+                self.refreshClientConfigProbe()
+            }
+        }
+    }
+
+    func syncAllConfiguredClients(appState: AppState, libraryPath: String?) {
+        let targets = configuredClientsCache
+        guard !targets.isEmpty else { return }
+        let policy = writePolicy
+        let currentToolset = toolset
+        let currentRoots = allowRoots
+        let effectiveExecPath = executableResolution().effectivePath
+        Task.detached(priority: .userInitiated) {
+            var updated: [String] = []
+            var failed: [String] = []
+            for client in targets {
+                let res = MCPConfigManager.writeClientConfig(
+                    client: client,
+                    executablePath: effectiveExecPath,
+                    libraryPath: libraryPath,
+                    policy: policy,
+                    toolset: currentToolset,
+                    allowRoots: currentRoots
+                )
+                switch res {
+                case .success:
+                    updated.append(client.displayName)
+                case .failure:
+                    failed.append(client.displayName)
+                }
+            }
+            let finalUpdated = updated
+            let finalFailed = failed
+            await MainActor.run {
+                self.configRevision &+= 1
+                if finalFailed.isEmpty {
+                    let msg = TroveL10n.f(
+                        "mcp.toast.synced_all_ok",
+                        fallback: "已同步更新 %d 个已配置的 AI 客户端（%@）",
+                        finalUpdated.count,
+                        finalUpdated.joined(separator: "、")
+                    )
+                    self.lastActionIsError = false
+                    self.lastActionMessage = msg
+                    appState.showToast(msg, severity: .success)
+                } else {
+                    let msg = TroveL10n.f(
+                        "mcp.toast.synced_all_partial",
+                        fallback: "已更新 %d 个客户端，%d 个失败（%@）",
+                        finalUpdated.count,
+                        finalFailed.count,
+                        finalFailed.joined(separator: "、")
+                    )
+                    self.lastActionIsError = true
+                    self.lastActionMessage = msg
+                    appState.showToast(msg, severity: .warning)
                 }
                 self.refreshClientConfigProbe()
             }
@@ -1244,11 +1583,15 @@ final class MCPSettingsController: ObservableObject {
         lastTestResult = nil
         let execPath = executableResolution().effectivePath
         let policy = writePolicy
+        let currentToolset = toolset
+        let currentRoots = allowRoots
         Task { @MainActor in
             let result = await MCPConfigManager.testEntrypoint(
                 executablePath: execPath,
                 libraryPath: libraryPath,
-                policy: policy
+                policy: policy,
+                toolset: currentToolset,
+                allowRoots: currentRoots
             )
             self.isTestingEntrypoint = false
             self.lastTestResult = result
@@ -1413,11 +1756,11 @@ struct MCPSettingsTab: View {
 
     private var serviceOverviewSection: some View {
         TroveSettingsSection(
-            TroveL10n.t("mcp.sec.service", fallback: "内置 MCP 2.0 服务"),
+            TroveL10n.t("mcp.sec.service_v25", fallback: "内置 MCP 2.5 服务"),
             footer: overviewFooter
         ) {
             TroveSettingsRow(TroveL10n.t("mcp.proto.label", fallback: "协议与工具集")) {
-                Text(TroveL10n.t("mcp.proto.value", fallback: "MCP 2.0 · stdio JSON-RPC · 19 只读 / 59 全量工具"))
+                Text(TroveL10n.t("mcp.proto.value_v25", fallback: "MCP 2.5 · stdio JSON-RPC · 23 只读 / core·curate·full 分级工具集"))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -1536,6 +1879,96 @@ struct MCPSettingsTab: View {
                     compact: true,
                     animationsEnabled: appState.displayOptions.enableAnimations
                 )
+            }
+
+            TroveSettingsRowDivider()
+
+            TroveSettingsRow(
+                TroveL10n.t("mcp.toolset.label", fallback: "工具集分级 (--toolset)"),
+                subtitle: controller.toolset.detailDescription
+            ) {
+                TroveGlassSegmentedControl(
+                    options: MCPToolset.allCases,
+                    selection: Binding(
+                        get: { controller.toolset },
+                        set: { next in
+                            controller.setToolset(
+                                next,
+                                shouldPersist: appState.shouldPersistUserPreferences
+                            )
+                        }
+                    ),
+                    title: { $0.shortLabel },
+                    compact: true,
+                    animationsEnabled: appState.displayOptions.enableAnimations
+                )
+            }
+
+            TroveSettingsRowDivider()
+
+            TroveSettingsRow(
+                TroveL10n.t("mcp.roots.title", fallback: "受控交付与回流目录 (--allow-root)"),
+                subtitle: TroveL10n.t(
+                    "mcp.roots.subtitle",
+                    fallback: "配合 MCP roots/list 限制 export_to_root / import_from_root 仅在白名单目录内读写（需开启「允许写入」）"
+                )
+            ) {
+                TroveGlassPillButton(
+                    title: TroveL10n.t("mcp.roots.add_btn", fallback: "添加目录…"),
+                    systemImage: "folder.badge.plus",
+                    style: .subtle,
+                    compact: true
+                ) {
+                    controller.promptAddAllowRootPanel(appState: appState)
+                }
+            }
+
+            if !controller.allowRoots.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(controller.allowRoots, id: \.self) { rootPath in
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                            Text(TroveSettingsHelpers.abbreviatedPath(rootPath))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(rootPath)
+                            Spacer(minLength: 6)
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: rootPath)])
+                            } label: {
+                                Image(systemName: "arrow.up.forward.square")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(TroveL10n.t("action.reveal_finder", fallback: "在 Finder 中显示"))
+                            .accessibilityLabel(TroveL10n.t("action.reveal_finder", fallback: "在 Finder 中显示"))
+
+                            Button(role: .destructive) {
+                                controller.removeAllowRoot(
+                                    rootPath,
+                                    shouldPersist: appState.shouldPersistUserPreferences
+                                )
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(TroveL10n.t("mcp.roots.remove_help", fallback: "从 --allow-root 白名单移除"))
+                            .accessibilityLabel(TroveL10n.t("mcp.roots.remove_help", fallback: "从 --allow-root 白名单移除"))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .troveRecessedWell(cornerRadius: 8)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
             }
 
             TroveSettingsRowDivider()
@@ -1683,6 +2116,21 @@ struct MCPSettingsTab: View {
                         controller.writeSelectedClientConfig(appState: appState, libraryPath: effectiveLibraryPath)
                     }
 
+                    if controller.configuredClientsCache.count > 1 {
+                        TroveGlassPillButton(
+                            title: TroveL10n.f(
+                                "mcp.btn.sync_all_configured",
+                                fallback: "同步全部已配置客户端 (%d)",
+                                controller.configuredClientsCache.count
+                            ),
+                            systemImage: "arrow.triangle.2.circlepath",
+                            style: .subtle,
+                            compact: true
+                        ) {
+                            controller.syncAllConfiguredClients(appState: appState, libraryPath: effectiveLibraryPath)
+                        }
+                    }
+
                     TroveGlassPillButton(
                         title: controller.selectedClient.configFormat == .toml
                             ? (controller.copiedJSONFeedback ? "已复制 TOML" : "复制 TOML 配置")
@@ -1794,8 +2242,8 @@ struct MCPSettingsSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             AISectionHeader(
-                TroveL10n.t("mcp.card.title", fallback: "内置 MCP 2.0 服务（AI Agent 接入）"),
-                subtitle: TroveL10n.t("mcp.card.sub", fallback: "原地 --mcp · 19 只读 / 59 全量工具")
+                TroveL10n.t("mcp.card.title_v25", fallback: "内置 MCP 2.5 服务（AI Agent 接入）"),
+                subtitle: TroveL10n.t("mcp.card.sub_v25", fallback: "原地 --mcp · 23 只读 / core·curate·full 分级工具集")
             ) {
                 headerStatusBadge
             }
@@ -1948,6 +2396,54 @@ struct MCPSettingsSection: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Text(TroveL10n.t("mcp.toolset.label", fallback: "工具集分级 (--toolset)"))
+                    .font(.callout.weight(.medium))
+                Spacer(minLength: 8)
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { controller.toolset },
+                        set: { controller.setToolset($0, shouldPersist: appState.shouldPersistUserPreferences) }
+                    )
+                ) {
+                    ForEach(MCPToolset.allCases) { tier in
+                        Text(tier.shortLabel).tag(tier)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .frame(width: 240)
+            }
+            .padding(.top, 4)
+
+            Text(controller.toolset.detailDescription)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Text(
+                    TroveL10n.f(
+                        "mcp.roots.card_summary",
+                        fallback: "受控 --allow-root 白名单目录：%d 个",
+                        controller.allowRoots.count
+                    )
+                )
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    controller.promptAddAllowRootPanel(appState: appState)
+                } label: {
+                    Label(TroveL10n.t("mcp.roots.add_btn", fallback: "添加目录…"), systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            .padding(.top, 2)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

@@ -422,6 +422,121 @@ pub struct WatchStat {
     pub ws: u32,
 }
 
+/// Compact per-asset Vision quality metrics (`asset_quality`) kept sparsely in RAM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetQualityRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aesthetic_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharp_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur_score: Option<f32>,
+    #[serde(default)]
+    pub eyes_closed: bool,
+    #[serde(default)]
+    pub is_utility: bool,
+}
+
+/// Sparse per-asset VLM enrichment metadata (`asset_ai_enrichment`) kept in RAM.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetAiEnrichmentRow {
+    #[serde(default)]
+    pub caption: String,
+    #[serde(default)]
+    pub style: String,
+    #[serde(default)]
+    pub lighting: String,
+    #[serde(default)]
+    pub mood: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadow_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+/// Compact per-asset revision count, link count, and `asset_links.link_kind` 7-bit mask.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevLinkSummary {
+    pub rev_count: u16,
+    pub link_count: u16,
+    pub link_kinds_mask: u8,
+}
+
+/// Compact per-asset C2PA provenance summary extracted from `asset_domain_meta.meta_json["c2pa"]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct C2paSummary {
+    /// Canonical classification: `"camera" | "ai_generated" | "edited" | "unknown"`.
+    pub digital_source_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+}
+
+/// Map canonical `asset_links.link_kind` string into its 7-bit bitmask position (`0..=6`).
+#[inline]
+pub fn link_kind_to_bit(raw: &str) -> u8 {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prompt_output" => 1 << 0,
+        "workflow_output" => 1 << 1,
+        "model_sample" => 1 << 2,
+        "book_excerpt" => 1 << 3,
+        "lut_reference" => 1 << 4,
+        "derived_from" => 1 << 5,
+        "related" => 1 << 6,
+        _ => 0,
+    }
+}
+
+/// Normalize a C2PA `digitalSourceType` value to the canonical #24 contract enum.
+#[inline]
+pub fn normalize_c2pa_source_type(raw: Option<&str>) -> &'static str {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "camera" | "digitalcapture" | "digital_capture" => "camera",
+        "ai_generated" | "aigenerated" | "ai" | "trainedalgorithmicmedia" => "ai_generated",
+        "edited" | "composite" => "edited",
+        _ => "unknown",
+    }
+}
+
+/// Fast-path extraction of `C2paSummary` from `asset_domain_meta.meta_json["c2pa"]`.
+/// Performs a substring pre-check so non-C2PA rows incur zero JSON parsing overhead.
+pub fn extract_c2pa_summary_from_meta_json(meta_json: Option<&str>) -> Option<C2paSummary> {
+    let raw = meta_json?;
+    if !raw.contains("\"c2pa\"") {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let c2pa = val.get("c2pa")?.as_object()?;
+    if c2pa.get("hasC2pa").or_else(|| c2pa.get("has_c2pa")).and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let src = normalize_c2pa_source_type(
+        c2pa.get("digitalSourceType")
+            .or_else(|| c2pa.get("digital_source_type"))
+            .or_else(|| c2pa.get("src"))
+            .and_then(Value::as_str),
+    );
+    let issuer = c2pa
+        .get("issuer")
+        .or_else(|| c2pa.get("iss"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(C2paSummary {
+        digital_source_type: src.to_string(),
+        issuer,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonRow {
@@ -2513,6 +2628,17 @@ impl Store {
                     let aid = &section.trim()["asset_links:".len()..];
                     Ok(json!({ "assetId": aid, "links": self.load_asset_links(aid)? }))
                 }
+                other if other.starts_with("video_keyframes:") => {
+                    let aid = &section.trim()["video_keyframes:".len()..];
+                    Ok(json!({
+                        "assetId": aid,
+                        "frames": self.load_video_keyframes_for_asset(aid)?,
+                    }))
+                }
+                other if other.starts_with("c2pa:") => {
+                    let aid = &section.trim()["c2pa:".len()..];
+                    self.load_c2pa_for_asset(aid)
+                }
                 other if other.starts_with("archive_entries:") => {
                     let aid = &section.trim()["archive_entries:".len()..];
                     let dm = self.load_asset_domain_meta(aid)?;
@@ -3018,6 +3144,448 @@ impl Store {
                 meta_json: r.get(3)?,
                 created_at_ms: r.get(4)?,
             });
+        }
+        Ok(out)
+    }
+
+    /// On-demand single-asset read of `video_keyframes` (`get("video_keyframes:<assetId>")`).
+    pub fn load_video_keyframes_for_asset(&self, asset_id: &str) -> StoreResult<Vec<Value>> {
+        let mut out = Vec::new();
+        let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT frame_idx, ts_sec, thumb_rel_path, extra_json \
+             FROM video_keyframes WHERE asset_id = ?1 ORDER BY frame_idx ASC",
+        ) else {
+            return Ok(out);
+        };
+        let mut rows = stmt.query(params![asset_id])?;
+        while let Some(r) = rows.next()? {
+            let mut obj = Map::new();
+            obj.insert("frameIdx".into(), json!(r.get::<_, i64>(0)?));
+            obj.insert("tsSec".into(), json!(r.get::<_, f64>(1)?));
+            if let Some(thumb) = r.get::<_, Option<String>>(2)? {
+                if !thumb.is_empty() {
+                    obj.insert("thumbRelPath".into(), json!(thumb));
+                }
+            }
+            if let Some(extra_raw) = r.get::<_, Option<String>>(3)? {
+                if let Ok(extra_val) = serde_json::from_str::<Value>(&extra_raw) {
+                    if !extra_val.is_null() {
+                        obj.insert("extra".into(), extra_val);
+                    }
+                }
+            }
+            out.push(Value::Object(obj));
+        }
+        Ok(out)
+    }
+
+    /// On-demand single-asset C2PA provenance read (`get("c2pa:<assetId>")`).
+    /// Reads `asset_domain_meta.meta_json["c2pa"]` with fallback to `assets.traits & HAS_C2PA`.
+    pub fn load_c2pa_for_asset(&self, asset_id: &str) -> StoreResult<Value> {
+        let dm = self.load_asset_domain_meta(asset_id)?;
+        let c2pa_obj = dm
+            .as_ref()
+            .and_then(|d| d.meta_json.as_deref())
+            .filter(|s| s.contains("\"c2pa\""))
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.get("c2pa").and_then(Value::as_object).cloned());
+
+        let mut out = Map::new();
+        out.insert("assetId".into(), json!(asset_id));
+
+        if let Some(c) = c2pa_obj {
+            let has_c2pa = c
+                .get("hasC2pa")
+                .or_else(|| c.get("has_c2pa"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            out.insert("hasC2pa".into(), json!(has_c2pa));
+            if let Some(issuer) = c
+                .get("issuer")
+                .or_else(|| c.get("iss"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert("issuer".into(), json!(issuer));
+            }
+            if has_c2pa {
+                let dst = normalize_c2pa_source_type(
+                    c.get("digitalSourceType")
+                        .or_else(|| c.get("digital_source_type"))
+                        .or_else(|| c.get("src"))
+                        .and_then(Value::as_str),
+                );
+                out.insert("digitalSourceType".into(), json!(dst));
+            } else if let Some(raw_dst) = c
+                .get("digitalSourceType")
+                .or_else(|| c.get("digital_source_type"))
+                .and_then(Value::as_str)
+            {
+                out.insert(
+                    "digitalSourceType".into(),
+                    json!(normalize_c2pa_source_type(Some(raw_dst))),
+                );
+            }
+            if let Some(cg) = c
+                .get("claimGenerator")
+                .or_else(|| c.get("claim_generator"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert("claimGenerator".into(), json!(cg));
+            }
+            let actions: Vec<String> = c
+                .get("actions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.insert("actions".into(), json!(actions));
+            if let Some(sa) = c
+                .get("signedAt")
+                .or_else(|| c.get("signed_at"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert("signedAt".into(), json!(sa));
+            }
+            let verified = c
+                .get("verifiedChain")
+                .or_else(|| c.get("verified_chain"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            out.insert("verifiedChain".into(), json!(verified));
+            return Ok(Value::Object(out));
+        }
+
+        let trait_has_c2pa = self
+            .load_asset_v3_ext(asset_id)?
+            .is_some_and(|v3| (v3.traits & trove_types::trait_bits::HAS_C2PA) != 0);
+        out.insert("hasC2pa".into(), json!(trait_has_c2pa));
+        if trait_has_c2pa {
+            out.insert("digitalSourceType".into(), json!("unknown"));
+        }
+        out.insert("actions".into(), json!([]));
+        out.insert("verifiedChain".into(), json!(false));
+        Ok(Value::Object(out))
+    }
+
+    /// Load all sparse `asset_quality` rows for in-memory `Library` projection (0 bytes when empty).
+    pub fn load_all_asset_quality(&self) -> StoreResult<HashMap<String, AssetQualityRow>> {
+        let mut out = HashMap::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT asset_id, aesthetic_score, sharp_score, blur_score, eyes_closed, is_utility \
+             FROM asset_quality",
+        ) else {
+            return Ok(out);
+        };
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            out.insert(
+                r.get::<_, String>(0)?,
+                AssetQualityRow {
+                    aesthetic_score: r.get::<_, Option<f64>>(1)?.map(|v| v as f32),
+                    sharp_score: r.get::<_, Option<f64>>(2)?.map(|v| v as f32),
+                    blur_score: r.get::<_, Option<f64>>(3)?.map(|v| v as f32),
+                    eyes_closed: r.get::<_, i64>(4)? != 0,
+                    is_utility: r.get::<_, i64>(5)? != 0,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Load sparse `asset_quality` rows for a batch of asset IDs (chunked <= 500 per query).
+    pub fn load_asset_quality_by_ids(
+        &self,
+        ids: &[String],
+    ) -> StoreResult<HashMap<String, AssetQualityRow>> {
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in ids.chunks(500) {
+            let ph = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT asset_id, aesthetic_score, sharp_score, blur_score, eyes_closed, is_utility \
+                 FROM asset_quality WHERE asset_id IN ({ph})"
+            );
+            let Ok(mut stmt) = self.conn.prepare(&sql) else {
+                break;
+            };
+            let pvec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let mut rows = stmt.query(pvec.as_slice())?;
+            while let Some(r) = rows.next()? {
+                out.insert(
+                    r.get::<_, String>(0)?,
+                    AssetQualityRow {
+                        aesthetic_score: r.get::<_, Option<f64>>(1)?.map(|v| v as f32),
+                        sharp_score: r.get::<_, Option<f64>>(2)?.map(|v| v as f32),
+                        blur_score: r.get::<_, Option<f64>>(3)?.map(|v| v as f32),
+                        eyes_closed: r.get::<_, i64>(4)? != 0,
+                        is_utility: r.get::<_, i64>(5)? != 0,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load all sparse `asset_ai_enrichment` rows for in-memory `Library` projection.
+    pub fn load_all_asset_ai_enrichment(
+        &self,
+    ) -> StoreResult<HashMap<String, AssetAiEnrichmentRow>> {
+        let mut out = HashMap::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT asset_id, caption, style, lighting, mood, shadow_tags_json, model_id \
+             FROM asset_ai_enrichment",
+        ) else {
+            return Ok(out);
+        };
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let shadow_tags: Vec<String> = r
+                .get::<_, Option<String>>(5)?
+                .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                .unwrap_or_default();
+            out.insert(
+                r.get::<_, String>(0)?,
+                AssetAiEnrichmentRow {
+                    caption: r.get::<_, String>(1)?,
+                    style: r.get::<_, String>(2)?,
+                    lighting: r.get::<_, String>(3)?,
+                    mood: r.get::<_, String>(4)?,
+                    shadow_tags,
+                    model_id: r.get(6)?,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Load sparse `asset_ai_enrichment` rows for a batch of asset IDs.
+    pub fn load_asset_ai_enrichment_by_ids(
+        &self,
+        ids: &[String],
+    ) -> StoreResult<HashMap<String, AssetAiEnrichmentRow>> {
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in ids.chunks(500) {
+            let ph = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT asset_id, caption, style, lighting, mood, shadow_tags_json, model_id \
+                 FROM asset_ai_enrichment WHERE asset_id IN ({ph})"
+            );
+            let Ok(mut stmt) = self.conn.prepare(&sql) else {
+                break;
+            };
+            let pvec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let mut rows = stmt.query(pvec.as_slice())?;
+            while let Some(r) = rows.next()? {
+                let shadow_tags: Vec<String> = r
+                    .get::<_, Option<String>>(5)?
+                    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                    .unwrap_or_default();
+                out.insert(
+                    r.get::<_, String>(0)?,
+                    AssetAiEnrichmentRow {
+                        caption: r.get::<_, String>(1)?,
+                        style: r.get::<_, String>(2)?,
+                        lighting: r.get::<_, String>(3)?,
+                        mood: r.get::<_, String>(4)?,
+                        shadow_tags,
+                        model_id: r.get(6)?,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load all sparse shadow tags (`asset_tags` where `is_shadow = 1`) grouped by `asset_id`.
+    pub fn load_all_shadow_tags(&self) -> StoreResult<HashMap<String, Vec<String>>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT at.asset_id, t.name \
+             FROM asset_tags at JOIN tags t ON t.id = at.tag_id \
+             WHERE at.is_shadow = 1",
+        ) else {
+            return Ok(out);
+        };
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            out.entry(r.get::<_, String>(0)?)
+                .or_default()
+                .push(r.get::<_, String>(1)?);
+        }
+        Ok(out)
+    }
+
+    /// Load sparse shadow tags (`asset_tags` where `is_shadow = 1`) for a batch of asset IDs.
+    pub fn load_shadow_tags_by_ids(
+        &self,
+        ids: &[String],
+    ) -> StoreResult<HashMap<String, Vec<String>>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in ids.chunks(500) {
+            let ph = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT at.asset_id, t.name \
+                 FROM asset_tags at JOIN tags t ON t.id = at.tag_id \
+                 WHERE at.is_shadow = 1 AND at.asset_id IN ({ph})"
+            );
+            let Ok(mut stmt) = self.conn.prepare(&sql) else {
+                break;
+            };
+            let pvec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let mut rows = stmt.query(pvec.as_slice())?;
+            while let Some(r) = rows.next()? {
+                out.entry(r.get::<_, String>(0)?)
+                    .or_default()
+                    .push(r.get::<_, String>(1)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load sparse revision counts (`asset_members.role='revision'`) and link counts/kinds
+    /// (`asset_links` bidirectional) across the library (0 heap entries when empty).
+    pub fn load_all_rev_link_summaries(&self) -> StoreResult<HashMap<String, RevLinkSummary>> {
+        let mut out: HashMap<String, RevLinkSummary> = HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT parent_asset_id, COUNT(*) \
+             FROM asset_members WHERE role = 'revision' \
+             GROUP BY parent_asset_id",
+        ) {
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let aid: String = r.get(0)?;
+                let cnt = r.get::<_, i64>(1)?.clamp(0, u16::MAX as i64) as u16;
+                if cnt > 0 {
+                    out.entry(aid).or_default().rev_count = cnt;
+                }
+            }
+        }
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT src_asset_id, dst_asset_id, link_kind FROM asset_links")
+        {
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let src: String = r.get(0)?;
+                let dst: String = r.get(1)?;
+                let kind: String = r.get(2)?;
+                let bit = link_kind_to_bit(&kind);
+                {
+                    let e = out.entry(src.clone()).or_default();
+                    e.link_count = e.link_count.saturating_add(1);
+                    e.link_kinds_mask |= bit;
+                }
+                if dst != src {
+                    let e = out.entry(dst).or_default();
+                    e.link_count = e.link_count.saturating_add(1);
+                    e.link_kinds_mask |= bit;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load sparse revision & link summaries for a batch of asset IDs.
+    pub fn load_rev_link_summaries_by_ids(
+        &self,
+        ids: &[String],
+    ) -> StoreResult<HashMap<String, RevLinkSummary>> {
+        let mut out: HashMap<String, RevLinkSummary> = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let mut uniq: Vec<&str> = Vec::with_capacity(ids.len());
+        let mut id_set: HashSet<&str> = HashSet::with_capacity(ids.len());
+        for s in ids {
+            if !s.is_empty() && id_set.insert(s.as_str()) {
+                uniq.push(s.as_str());
+            }
+        }
+        if uniq.is_empty() {
+            return Ok(out);
+        }
+        let mut seen_links: HashSet<(String, String, String)> = HashSet::new();
+        for chunk in uniq.chunks(500) {
+            let ph = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let pvec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let rev_sql = format!(
+                "SELECT parent_asset_id, COUNT(*) \
+                 FROM asset_members WHERE role = 'revision' AND parent_asset_id IN ({ph}) \
+                 GROUP BY parent_asset_id"
+            );
+            if let Ok(mut stmt) = self.conn.prepare(&rev_sql) {
+                let mut rows = stmt.query(pvec.as_slice())?;
+                while let Some(r) = rows.next()? {
+                    let aid: String = r.get(0)?;
+                    let cnt = r.get::<_, i64>(1)?.clamp(0, u16::MAX as i64) as u16;
+                    if cnt > 0 {
+                        out.entry(aid).or_default().rev_count = cnt;
+                    }
+                }
+            }
+            let link_sql = format!(
+                "SELECT DISTINCT src_asset_id, dst_asset_id, link_kind \
+                 FROM asset_links \
+                 WHERE src_asset_id IN ({ph}) OR dst_asset_id IN ({ph})"
+            );
+            if let Ok(mut stmt) = self.conn.prepare(&link_sql) {
+                let mut double_params: Vec<&dyn rusqlite::ToSql> =
+                    Vec::with_capacity(pvec.len() * 2);
+                double_params.extend_from_slice(&pvec);
+                double_params.extend_from_slice(&pvec);
+                let mut rows = stmt.query(double_params.as_slice())?;
+                while let Some(r) = rows.next()? {
+                    let src: String = r.get(0)?;
+                    let dst: String = r.get(1)?;
+                    let kind: String = r.get(2)?;
+                    if !seen_links.insert((src.clone(), dst.clone(), kind.clone())) {
+                        continue;
+                    }
+                    let bit = link_kind_to_bit(&kind);
+                    if id_set.contains(src.as_str()) {
+                        let e = out.entry(src.clone()).or_default();
+                        e.link_count = e.link_count.saturating_add(1);
+                        e.link_kinds_mask |= bit;
+                    }
+                    if dst != src && id_set.contains(dst.as_str()) {
+                        let e = out.entry(dst).or_default();
+                        e.link_count = e.link_count.saturating_add(1);
+                        e.link_kinds_mask |= bit;
+                    }
+                }
+            }
         }
         Ok(out)
     }

@@ -2417,12 +2417,19 @@ struct SmartFolderConditionRule: Identifiable, Hashable, Sendable {
     static var propertyGroups: [(title: String, properties: [String])] {
         [
             (TroveL10n.t("models.s2.cond.group.basic", fallback: "基础与分类"), [
-                "tags", "folders", "folderName", "type", "rating", "name", "annotation", "url",
+                "tags", "folders", "folderName", "type", "rating", "name", "annotation", "comments", "url",
                 "domain", "representation", "subtype", "traits", "compoundKind", "memberCount",
                 "triage", "isMissing", "aiPrivacy", "person",
             ]),
             (TroveL10n.t("models.s2.cond.group.dimensions", fallback: "尺寸、色彩与日期"), [
                 "width", "height", "fileSize", "shape", "color", "btime", "mtime", "takenAt",
+            ]),
+            (TroveL10n.t("models.v095.cond.group.ai_quality_vlm", fallback: "AI 画质与 VLM 语义"), [
+                "aestheticScore", "sharpScore", "blurScore", "eyesClosed", "isUtility",
+                "vlmCaption", "vlmStyle", "vlmLighting", "vlmMood",
+            ]),
+            (TroveL10n.t("models.v095.cond.group.provenance", fallback: "版本链、血缘与凭证 (C2PA)"), [
+                "linkKind", "revisionCount", "c2paSource",
             ]),
             (TroveL10n.t("models.s2.cond.group.exif", fallback: "摄影与 EXIF"), [
                 "camera", "lens", "colorSpace", "iso", "aperture", "focalLength", "shutter", "hasGps",
@@ -2497,8 +2504,38 @@ struct SmartFolderConditionRule: Identifiable, Hashable, Sendable {
         ("opacity", "Opacity"),
     ]
 
+    static var linkKindOptions: [(value: String, label: String)] {
+        [
+            ("prompt_output", TroveL10n.t("models.v095.link.prompt_output", fallback: "提示词产出 (prompt_output)")),
+            ("workflow_output", TroveL10n.t("models.v095.link.workflow_output", fallback: "工作流产出 (workflow_output)")),
+            ("model_sample", TroveL10n.t("models.v095.link.model_sample", fallback: "模型示例图 (model_sample)")),
+            ("book_excerpt", TroveL10n.t("models.v095.link.book_excerpt", fallback: "画册摘页 (book_excerpt)")),
+            ("lut_reference", TroveL10n.t("models.v095.link.lut_reference", fallback: "LUT 调色参考 (lut_reference)")),
+            ("derived_from", TroveL10n.t("models.v095.link.derived_from", fallback: "衍生来源 (derived_from)")),
+            ("related", TroveL10n.t("models.v095.link.related", fallback: "关联参考 (related)")),
+        ]
+    }
+
     static func enumOptions(for prop: String) -> [(value: String, label: String)]? {
         switch canonicalProperty(prop) {
+        case "eyesClosed":
+            return [
+                ("true", TroveL10n.t("models.v095.enum.eyes_closed.true", fallback: "闭眼")),
+                ("false", TroveL10n.t("models.v095.enum.eyes_closed.false", fallback: "睁眼 / 正常")),
+            ]
+        case "isUtility":
+            return [
+                ("true", TroveL10n.t("models.v095.enum.is_utility.true", fallback: "功能性杂图 / 截屏")),
+                ("false", TroveL10n.t("models.v095.enum.is_utility.false", fallback: "非杂图 / 创作素材")),
+            ]
+        case "c2paSource":
+            return [
+                ("none", TroveL10n.t("models.v095.enum.c2pa.none", fallback: "无 C2PA 凭证")),
+                ("camera", TroveL10n.t("models.v095.enum.c2pa.camera", fallback: "相机实拍 (Camera)")),
+                ("ai_generated", TroveL10n.t("models.v095.enum.c2pa.ai_generated", fallback: "AI 生成 (AI Generated)")),
+                ("edited", TroveL10n.t("models.v095.enum.c2pa.edited", fallback: "后期编辑 (Edited)")),
+                ("unknown", TroveL10n.t("models.v095.enum.c2pa.unknown", fallback: "其他签名来源 (Unknown)")),
+            ]
         case "triage":
             return [
                 ("none", TroveL10n.t("models.s2.enum.triage.none", fallback: "未标记")),
@@ -2581,7 +2618,7 @@ struct SmartFolderConditionRule: Identifiable, Hashable, Sendable {
 
     static func isSetProperty(_ prop: String) -> Bool {
         switch canonicalProperty(prop) {
-        case "tags", "folders", "person", "traits", "lora", "pbrSlots":
+        case "tags", "folders", "person", "traits", "lora", "pbrSlots", "linkKind":
             return true
         default:
             return false
@@ -2592,7 +2629,8 @@ struct SmartFolderConditionRule: Identifiable, Hashable, Sendable {
         switch canonicalProperty(prop) {
         case "width", "height", "fileSize", "duration", "iso", "aperture", "focalLength", "shutter",
              "memberCount", "bpm", "steps", "cfgScale", "audioLufs", "meshTriangles", "pageCount",
-             "fps", "videoBitrate", "videoBookmarks", "playCount", "lastViewedDays":
+             "fps", "videoBitrate", "videoBookmarks", "playCount", "lastViewedDays",
+             "aestheticScore", "sharpScore", "blurScore", "revisionCount":
             return true
         default:
             return false
@@ -2626,7 +2664,8 @@ struct SmartFolderConditionRule: Identifiable, Hashable, Sendable {
             return ["activate", "deactivate"]
         case "type", "shape", "domain", "representation", "compoundKind", "subtype",
              "triage", "hasGps", "isMissing", "aiPrivacy", "fontStyle", "fontCjk",
-             "aspectRatio", "resolutionTier", "hasAudio":
+             "aspectRatio", "resolutionTier", "hasAudio",
+             "eyesClosed", "isUtility", "c2paSource":
             return ["equal", "unequal"]
         case "color":
             return ["similar", "accuracy", "grayscale"]
@@ -2650,7 +2689,21 @@ struct SmartFolderConditionRule: Identifiable, Hashable, Sendable {
         case "folderName": return TroveL10n.t("model.cond.prop.folder_name", fallback: "文件夹名")
         case "name": return TroveL10n.t("model.sort.name", fallback: "名称")
         case "annotation": return TroveL10n.t("model.cond.prop.annotation", fallback: "注释")
+        case "comments": return TroveL10n.t("models.v095.prop.comments", fallback: "评论与时间标记")
         case "url": return TroveL10n.t("model.cond.prop.url", fallback: "来源链接")
+        // v0.9.5 AI Quality, VLM & Provenance
+        case "aestheticScore": return TroveL10n.t("models.v095.prop.aesthetic_score", fallback: "美学评分")
+        case "sharpScore": return TroveL10n.t("models.v095.prop.sharp_score", fallback: "锐度评分")
+        case "blurScore": return TroveL10n.t("models.v095.prop.blur_score", fallback: "模糊度")
+        case "eyesClosed": return TroveL10n.t("models.v095.prop.eyes_closed", fallback: "闭眼检测")
+        case "isUtility": return TroveL10n.t("models.v095.prop.is_utility", fallback: "功能性杂图")
+        case "vlmCaption": return TroveL10n.t("models.v095.prop.vlm_caption", fallback: "VLM 画面描述")
+        case "vlmStyle": return TroveL10n.t("models.v095.prop.vlm_style", fallback: "VLM 视觉风格")
+        case "vlmLighting": return TroveL10n.t("models.v095.prop.vlm_lighting", fallback: "VLM 布光方式")
+        case "vlmMood": return TroveL10n.t("models.v095.prop.vlm_mood", fallback: "VLM 氛围情绪")
+        case "linkKind": return TroveL10n.t("models.v095.prop.link_kind", fallback: "关联血缘类型")
+        case "revisionCount": return TroveL10n.t("models.v095.prop.revision_count", fallback: "历史版本数")
+        case "c2paSource": return TroveL10n.t("models.v095.prop.c2pa_source", fallback: "C2PA 内容来源")
         case "camera": return TroveL10n.t("model.cond.prop.camera", fallback: "相机")
         case "lens": return TroveL10n.t("models.s2.prop.lens", fallback: "镜头")
         case "colorSpace": return TroveL10n.t("models.s2.prop.color_space", fallback: "色彩空间")
@@ -2759,6 +2812,8 @@ struct SmartFolderConditionRule: Identifiable, Hashable, Sendable {
             return SmartFolderConditionRule(property: "traits", method: "intersection", listValues: ["hdr"])
         case "pbrSlots":
             return SmartFolderConditionRule(property: "pbrSlots", method: "intersection", listValues: ["albedo", "normal"])
+        case "linkKind":
+            return SmartFolderConditionRule(property: "linkKind", method: "union", listValues: ["model_sample"])
         case "lora":
             return SmartFolderConditionRule(property: "lora", method: "union", listValues: [])
         case "type":
@@ -2781,8 +2836,18 @@ struct SmartFolderConditionRule: Identifiable, Hashable, Sendable {
             return SmartFolderConditionRule(property: "fontActivated", method: "activate")
         case "triage":
             return SmartFolderConditionRule(property: "triage", method: "equal", stringValue: "pick")
-        case "hasGps", "isMissing", "hasAudio":
+        case "hasGps", "isMissing", "hasAudio", "eyesClosed", "isUtility":
             return SmartFolderConditionRule(property: p, method: "equal", stringValue: "true")
+        case "c2paSource":
+            return SmartFolderConditionRule(property: "c2paSource", method: "equal", stringValue: "camera")
+        case "aestheticScore":
+            return SmartFolderConditionRule(property: "aestheticScore", method: ">=", numberValue: 0.7)
+        case "sharpScore":
+            return SmartFolderConditionRule(property: "sharpScore", method: ">=", numberValue: 0.7)
+        case "blurScore":
+            return SmartFolderConditionRule(property: "blurScore", method: "<=", numberValue: 0.3)
+        case "revisionCount":
+            return SmartFolderConditionRule(property: "revisionCount", method: ">=", numberValue: 1)
         case "aiPrivacy":
             return SmartFolderConditionRule(property: "aiPrivacy", method: "equal", stringValue: "blocked")
         case "fontStyle":

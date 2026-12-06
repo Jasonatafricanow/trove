@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "default_locale": "en",
   "name": "__MSG_extName__",
-  "version": "0.9.0",
+  "version": "0.9.5",
   "description": "__MSG_extDescription__",
   "minimum_chrome_version": "114",
   "permissions": [
@@ -29,7 +29,17 @@
     "*://cdn.midjourney.com/*",
     "*://image.civitai.com/*",
     "*://image.civitai.green/*",
-    "*://images.unsplash.com/*"
+    "*://images.unsplash.com/*",
+    "*://cdn.cosmos.so/*",
+    "*://*.are.na/*",
+    "*://d2w9rnfcy7mm78.cloudfront.net/*",
+    "*://*.zcool.cn/*",
+    "*://*.zcool.com.cn/*",
+    "*://*.ytimg.com/*",
+    "*://i.vimeocdn.com/*",
+    "*://media.sketchfab.com/*",
+    "*://cdn.polyhaven.com/*",
+    "*://dl.polyhaven.org/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -91,6 +101,7 @@
         "select.js",
         "capture.js",
         "archive.js",
+        "reader.js",
         "palette.js",
         "content.js"
       ],
@@ -244,6 +255,82 @@
       ],
       "js": [
         "sites/unsplash.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://cosmos.so/*",
+        "https://*.cosmos.so/*"
+      ],
+      "js": [
+        "sites/cosmos.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://are.na/*",
+        "https://*.are.na/*"
+      ],
+      "js": [
+        "sites/arena.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.zcool.com.cn/*"
+      ],
+      "js": [
+        "sites/zcool.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.youtube.com/*",
+        "https://youtu.be/*"
+      ],
+      "js": [
+        "sites/youtube.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://vimeo.com/*",
+        "https://*.vimeo.com/*"
+      ],
+      "js": [
+        "sites/vimeo.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://sketchfab.com/*",
+        "https://*.sketchfab.com/*"
+      ],
+      "js": [
+        "sites/sketchfab.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://polyhaven.com/*",
+        "https://*.polyhaven.com/*"
+      ],
+      "js": [
+        "sites/polyhaven.js"
       ],
       "run_at": "document_idle",
       "all_frames": false

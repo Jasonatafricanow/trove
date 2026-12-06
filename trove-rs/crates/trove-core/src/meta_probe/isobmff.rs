@@ -6,12 +6,13 @@ use crate::video::{parse_iso6709_gps, VideoProbe};
 
 use super::ai::{extract_ai_from_xmp_text, parse_ai_from_video_text};
 use super::audio::{apply_audio_kv_tag, extract_ucs_from_text};
+use super::c2pa::{parse_c2pa_jumbf, MAX_C2PA_BYTES};
 use super::exif_tiff::{
     extract_content_id_from_xmp, parse_tiff_full, tiff_result_to_ai, xmp_indicates_hdr_gain_map,
 };
 use super::image::parse_icc_profile_name;
 use super::io::{combine_make_model, ByteSource};
-use super::{AudioProbeMeta, ExifMeta, MediaMetaProbe, VideoStreamMeta};
+use super::{AudioProbeMeta, C2paProbeMeta, ExifMeta, MediaMetaProbe, VideoStreamMeta};
 
 pub(crate) const HEIF_BRANDS: &[[u8; 4]] = &[
     *b"heic", *b"heix", *b"hevc", *b"hevx", *b"heim", *b"heis", *b"hevm", *b"hevs", *b"mif1",
@@ -461,6 +462,7 @@ fn read_be_var(buf: &[u8], cur: &mut usize, nbytes: u8) -> Option<u64> {
 struct IinfMeta {
     exif_item_id: Option<u32>,
     xmp_item_id: Option<u32>,
+    c2pa_item_id: Option<u32>,
     has_tmap_hdr: bool,
     has_c2pa: bool,
 }
@@ -499,9 +501,15 @@ fn scan_iinf_items(buf: &[u8]) -> IinfMeta {
                         out.xmp_item_id = Some(item_id);
                     } else if rest.windows(4).any(|w| w.eq_ignore_ascii_case(b"c2pa")) {
                         out.has_c2pa = true;
+                        if out.c2pa_item_id.is_none() {
+                            out.c2pa_item_id = Some(item_id);
+                        }
                     }
                 } else if item_type == b"c2pa" || item_type == b"jumb" {
                     out.has_c2pa = true;
+                    if out.c2pa_item_id.is_none() {
+                        out.c2pa_item_id = Some(item_id);
+                    }
                 }
             }
         }
@@ -902,6 +910,7 @@ pub(crate) struct MoovScan {
     pub(crate) lufs: Option<f64>,
     pub(crate) ucs_cat_id: Option<String>,
     pub(crate) description: Option<String>,
+    pub(crate) c2pa: Option<C2paProbeMeta>,
 }
 
 fn scan_moov_source<S: ByteSource>(
@@ -912,23 +921,30 @@ fn scan_moov_source<S: ByteSource>(
     let mut moov: Option<BoxSpan> = None;
     let mut has_c2pa = false;
     let mut c2pa_ai_hint: Option<String> = None;
+    let mut c2pa_meta: Option<C2paProbeMeta> = None;
 
     for &tb in top_boxes {
         if &tb.typ == b"moov" && moov.is_none() {
             moov = Some(tb);
         } else if &tb.typ == b"jumb" {
             has_c2pa = true;
-            if let Some(jbuf) = src.read_range(tb.body, tb.end.min(tb.body + 65_536)) {
-                let s = String::from_utf8_lossy(&jbuf);
+            if let Some(jbuf) = src.read_range(tb.body, tb.end.min(tb.body + MAX_C2PA_BYTES as u64)) {
+                if let Some(parsed) = parse_c2pa_jumbf(&jbuf) {
+                    c2pa_meta = Some(parsed);
+                }
+                let s = String::from_utf8_lossy(&jbuf[..jbuf.len().min(65_536)]);
                 if s.contains("trainedAlgorithmicMedia") || s.contains("Sora") || s.contains("OpenAI") {
                     c2pa_ai_hint = Some(s.into_owned());
                 }
             }
         } else if &tb.typ == b"uuid" && tb.end.saturating_sub(tb.body) >= 16 {
-            if let Some(ubuf) = src.read_range(tb.body, tb.end.min(tb.body + 65_536)) {
+            if let Some(ubuf) = src.read_range(tb.body, tb.end.min(tb.body + MAX_C2PA_BYTES as u64)) {
                 if ubuf.len() >= 16 && ubuf[0..16] == C2PA_JUMBF_UUID {
                     has_c2pa = true;
-                    let s = String::from_utf8_lossy(&ubuf[16..]);
+                    if let Some(parsed) = parse_c2pa_jumbf(&ubuf[16..]) {
+                        c2pa_meta = Some(parsed);
+                    }
+                    let s = String::from_utf8_lossy(&ubuf[16..ubuf.len().min(65_552)]);
                     if s.contains("trainedAlgorithmicMedia") || s.contains("Sora") || s.contains("OpenAI") {
                         c2pa_ai_hint = Some(s.into_owned());
                     }
@@ -1344,6 +1360,7 @@ fn scan_moov_source<S: ByteSource>(
         lufs: tags.lufs,
         ucs_cat_id: tags.ucs_cat_id,
         description: tags.description,
+        c2pa: c2pa_meta,
     })
 }
 
@@ -1376,10 +1393,18 @@ pub(crate) fn probe_isobmff_with_video<S: ByteSource>(
             for tb in &top_boxes {
                 if &tb.typ == b"jumb" {
                     out.has_c2pa = true;
+                    if let Some(jbuf) = src.read_range(tb.body, tb.end.min(tb.body + MAX_C2PA_BYTES as u64)) {
+                        if let Some(parsed) = parse_c2pa_jumbf(&jbuf) {
+                            out.c2pa = Some(parsed);
+                        }
+                    }
                 } else if &tb.typ == b"uuid" && tb.end.saturating_sub(tb.body) >= 16 {
-                    if let Some(u) = src.read_range(tb.body, tb.body + 16) {
-                        if u.as_slice() == C2PA_JUMBF_UUID {
+                    if let Some(u) = src.read_range(tb.body, tb.end.min(tb.body + MAX_C2PA_BYTES as u64)) {
+                        if u.len() >= 16 && &u[0..16] == C2PA_JUMBF_UUID {
                             out.has_c2pa = true;
+                            if let Some(parsed) = parse_c2pa_jumbf(&u[16..]) {
+                                out.c2pa = Some(parsed);
+                            }
                         }
                     }
                 }
@@ -1388,7 +1413,8 @@ pub(crate) fn probe_isobmff_with_video<S: ByteSource>(
         };
         let vp = scan.video;
         let mut out = MediaMetaProbe {
-            has_c2pa: vp.has_c2pa,
+            has_c2pa: vp.has_c2pa || scan.c2pa.is_some(),
+            c2pa: scan.c2pa,
             color_profile: vp.color_profile.clone(),
             live_photo_content_id: scan.content_id,
             log_color_space: vp.log_profile.clone(),
@@ -1458,6 +1484,22 @@ pub(crate) fn probe_isobmff_with_video<S: ByteSource>(
     for b in &top_boxes {
         if &b.typ == b"jumb" {
             out.has_c2pa = true;
+            if let Some(jbuf) = src.read_range(b.body, b.end.min(b.body + MAX_C2PA_BYTES as u64)) {
+                if let Some(parsed) = parse_c2pa_jumbf(&jbuf) {
+                    out.c2pa = Some(parsed);
+                }
+            }
+            continue;
+        }
+        if &b.typ == b"uuid" && b.end.saturating_sub(b.body) >= 16 {
+            if let Some(ubuf) = src.read_range(b.body, b.end.min(b.body + MAX_C2PA_BYTES as u64)) {
+                if ubuf.len() >= 16 && &ubuf[0..16] == C2PA_JUMBF_UUID {
+                    out.has_c2pa = true;
+                    if let Some(parsed) = parse_c2pa_jumbf(&ubuf[16..]) {
+                        out.c2pa = Some(parsed);
+                    }
+                }
+            }
             continue;
         }
         if &b.typ != b"meta" || b.end.saturating_sub(b.body) < 4 {
@@ -1516,7 +1558,14 @@ pub(crate) fn probe_isobmff_with_video<S: ByteSource>(
                         }
                     }
                 }
-                b"jumb" => out.has_c2pa = true,
+                b"jumb" => {
+                    out.has_c2pa = true;
+                    if let Some(jbuf) = src.read_range(child.body, child.end.min(child.body + MAX_C2PA_BYTES as u64)) {
+                        if let Some(parsed) = parse_c2pa_jumbf(&jbuf) {
+                            out.c2pa = Some(parsed);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1578,6 +1627,15 @@ pub(crate) fn probe_isobmff_with_video<S: ByteSource>(
                     }
                     if out.live_photo_content_id.is_none() {
                         out.live_photo_content_id = extract_content_id_from_xmp(&xmp);
+                    }
+                }
+            }
+            if let Some(cid) = iinf_meta.c2pa_item_id {
+                if out.c2pa.is_none() {
+                    if let Some(cpayload) = read_item(cid) {
+                        if let Some(parsed) = parse_c2pa_jumbf(&cpayload) {
+                            out.c2pa = Some(parsed);
+                        }
                     }
                 }
             }

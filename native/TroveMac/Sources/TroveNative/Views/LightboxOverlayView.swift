@@ -84,11 +84,13 @@ private struct LightboxFilmstripEntry: Identifiable, Equatable {
 struct LightboxOverlayView: View {
     @ObservedObject var appState: AppState
     let itemIdx: UInt32
+    var presentationMode: StagePresentationMode = .inline
 
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.openWindow) private var openWindow
 
     @ViewState private var mediaKind: LightboxMediaKind = .staticImage
     @ViewState private var stageKind: InspectionStageKind = .metal2DCanvas
@@ -143,7 +145,21 @@ struct LightboxOverlayView: View {
     @ViewState private var roiDragStart: CGPoint? = nil
     @ViewState private var roiDragCurrent: CGPoint? = nil
     @StateObject private var cmdKeyMonitor = TroveLocalKeyMonitor()
+    @StateObject private var hostWindowRef = StageHostWindowRef()
     @FocusState private var isFocused: Bool
+
+    @MainActor
+    private var stagePresentation: StagePresentationContext {
+        StagePresentationContext(
+            mode: presentationMode,
+            appState: appState,
+            windowManager: .shared,
+            hostWindow: hostWindowRef.window,
+            openDetachedStage: { req in
+                openWindow(id: "detached-stage", value: req)
+            }
+        )
+    }
 
     private var effectiveStageColorScheme: ColorScheme {
         appState.lightboxStageBackground.resolvedColorScheme(for: systemColorScheme)
@@ -180,7 +196,10 @@ struct LightboxOverlayView: View {
 
     @MainActor
     private var effectiveBackingScale: CGFloat {
-        let winScale = NSApp?.keyWindow?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? displayScale
+        let winScale = hostWindowRef.window?.backingScaleFactor
+            ?? NSApp?.keyWindow?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? displayScale
         return max(1.0, winScale > 0 ? winScale : max(1.0, displayScale))
     }
 
@@ -344,47 +363,54 @@ struct LightboxOverlayView: View {
             }
         }
         .background(
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear {
-                        let compact = geo.size.width < 840
-                        if isCompactHUD != compact { isCompactHUD = compact }
+            ZStack {
+                StageHostWindowAccessor(ref: hostWindowRef) { win in
+                    if case .detached(let windowId) = presentationMode {
+                        WorkspaceWindowManager.shared.attachDetachedStageWindow(win, id: windowId)
                     }
-                    .onChange(of: geo.size.width) { _, nextW in
-                        let compact = nextW < 840
-                        if isCompactHUD != compact { isCompactHUD = compact }
-                    }
+                }
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear {
+                            let compact = geo.size.width < 840
+                            if isCompactHUD != compact { isCompactHUD = compact }
+                        }
+                        .troveOnChange(of: geo.size.width) { _, nextW in
+                            let compact = nextW < 840
+                            if isCompactHUD != compact { isCompactHUD = compact }
+                        }
+                }
             }
             .allowsHitTesting(false)
         )
         .environment(\.colorScheme, effectiveStageColorScheme)
         .focusable()
         .focused($isFocused)
-        .focusEffectDisabled()
+        .troveFocusEffectDisabled()
         .onAppear(perform: handleLightboxAppear)
-        .onChange(of: itemIdx) { _, _ in handleLightboxItemChanged() }
-        .onChange(of: showCheckerboard) { _, _ in syncMetalStagePreferences() }
-        .onChange(of: appState.lightboxStageBackground) { _, _ in syncMetalStagePreferences() }
-        .onChange(of: systemColorScheme) { _, _ in syncMetalStagePreferences() }
-        .onChange(of: appState.displayOptions.hdrDisplayMode) { _, _ in syncMetalStagePreferences() }
-        .onChange(of: isCleanMode) { _, _ in syncMetalStagePreferences() }
-        .onChange(of: showFilmstrip) { _, visible in
+        .troveOnChange(of: itemIdx) { _, _ in handleLightboxItemChanged() }
+        .troveOnChange(of: showCheckerboard) { _, _ in syncMetalStagePreferences() }
+        .troveOnChange(of: appState.lightboxStageBackground) { _, _ in syncMetalStagePreferences() }
+        .troveOnChange(of: systemColorScheme) { _, _ in syncMetalStagePreferences() }
+        .troveOnChange(of: appState.displayOptions.hdrDisplayMode) { _, _ in syncMetalStagePreferences() }
+        .troveOnChange(of: isCleanMode) { _, _ in syncMetalStagePreferences() }
+        .troveOnChange(of: showFilmstrip) { _, visible in
             if visible && filmstripEntries.isEmpty {
                 rebuildFilmstripWindow()
             }
         }
-        .onChange(of: mediaKind) { _, _ in updateCommandZoomMonitorHandler() }
-        .onChange(of: stageKind) { _, _ in updateCommandZoomMonitorHandler() }
-        .onChange(of: appState.layoutRevision) { _, _ in refreshStageContextFromLibrary() }
-        .onChange(of: appState.activeReadOnlyReason) { _, _ in syncVideoWatchTrackingContext() }
+        .troveOnChange(of: mediaKind) { _, _ in updateCommandZoomMonitorHandler() }
+        .troveOnChange(of: stageKind) { _, _ in updateCommandZoomMonitorHandler() }
+        .troveOnChange(of: appState.layoutRevision) { _, _ in refreshStageContextFromLibrary() }
+        .troveOnChange(of: appState.activeReadOnlyReason) { _, _ in syncVideoWatchTrackingContext() }
         .onDisappear(perform: handleLightboxDisappear)
-        .onKeyPress(.tab) { handleTabKeyPress() }
-        .onKeyPress(.escape) { handleEscapeKeyPress() }
-        .onKeyPress(.space) { handleLightboxSpaceKey() ? .handled : .ignored }
-        .onKeyPress(.leftArrow) { handleArrowKeyPress(delta: -1) }
-        .onKeyPress(.rightArrow) { handleArrowKeyPress(delta: 1) }
-        .onKeyPress(.delete) { handleDeleteKeyPress() }
-        .onKeyPress(characters: Self.lightboxShortcutChars) { handleCharacterKeyPress($0) }
+        .troveOnKeyPress(.tab) { handleTabKeyPress() }
+        .troveOnKeyPress(.escape) { handleEscapeKeyPress() }
+        .troveOnKeyPress(.space) { handleLightboxSpaceKey() ? .handled : .ignored }
+        .troveOnKeyPress(.leftArrow) { handleArrowKeyPress(delta: -1) }
+        .troveOnKeyPress(.rightArrow) { handleArrowKeyPress(delta: 1) }
+        .troveOnKeyPress(.delete) { handleDeleteKeyPress() }
+        .troveOnKeyPress(characters: Self.lightboxShortcutChars) { handleCharacterKeyPress($0) }
     }
 
     private static let lightboxShortcutChars = CharacterSet(
@@ -395,22 +421,22 @@ struct LightboxOverlayView: View {
         HStack {
             navArrowButton(
                 systemImage: "chevron.left",
-                disabled: !appState.canStepLightbox(-1),
+                disabled: !stagePresentation.canStepLightbox(-1, from: itemIdx),
                 label: TroveL10n.t("lightbox.nav.prev", fallback: "上一张素材"),
                 helpText: TroveL10n.t("lightbox.nav.prev_help", fallback: "上一张素材 (←)")
             ) {
                 stopHighlightReelIfActive()
-                appState.stepLightbox(-1)
+                stagePresentation.stepLightbox(-1, from: itemIdx)
             }
             Spacer()
             navArrowButton(
                 systemImage: "chevron.right",
-                disabled: !appState.canStepLightbox(1),
+                disabled: !stagePresentation.canStepLightbox(1, from: itemIdx),
                 label: TroveL10n.t("lightbox.nav.next", fallback: "下一张素材"),
                 helpText: TroveL10n.t("lightbox.nav.next_help", fallback: "下一张素材 (→)")
             ) {
                 stopHighlightReelIfActive()
-                appState.stepLightbox(1)
+                stagePresentation.stepLightbox(1, from: itemIdx)
             }
         }
         .padding(.horizontal, 16)
@@ -452,14 +478,14 @@ struct LightboxOverlayView: View {
             guard let iid = itemId, !iid.isEmpty, appState.cloudSyncPolicy.autoHydrateOnLightbox else { return }
             Task { @MainActor in
                 let ok = await appState.hydrateItem(id: iid)
-                if ok && appState.lightboxItemIdx == expectedIdx {
+                if ok && stagePresentation.isCurrentLightboxItem(expectedIdx) {
                     stage?.reloadPrimaryAfterHydration()
                     loadItem()
                 }
             }
         }
         stage.onPrimaryPresented = { _ in
-            guard appState.lightboxItemIdx == expectedIdx else { return }
+            guard stagePresentation.isCurrentLightboxItem(expectedIdx) else { return }
             if !isPrimaryPresented {
                 isPrimaryPresented = true
             }
@@ -516,7 +542,7 @@ struct LightboxOverlayView: View {
         animatedController.teardown()
     }
 
-    private func handleTabKeyPress() -> KeyPress.Result {
+    private func handleTabKeyPress() -> TroveKeyPressResult {
         if ClipboardService.isTextInputFirstResponder()
             || showQuickTagPopover
             || showKnnRecsPopover
@@ -534,7 +560,7 @@ struct LightboxOverlayView: View {
         return .handled
     }
 
-    private func handleEscapeKeyPress() -> KeyPress.Result {
+    private func handleEscapeKeyPress() -> TroveKeyPressResult {
         if isRoISelectionMode {
             isRoISelectionMode = false
             roiDragStart = nil
@@ -552,7 +578,7 @@ struct LightboxOverlayView: View {
         return .handled
     }
 
-    private func handleArrowKeyPress(delta: Int) -> KeyPress.Result {
+    private func handleArrowKeyPress(delta: Int) -> TroveKeyPressResult {
         if !appState.pendingInPlaceDeleteItems.isEmpty || ClipboardService.isTextInputFirstResponder() {
             return .ignored
         }
@@ -566,12 +592,16 @@ struct LightboxOverlayView: View {
             if box.consumed { return .handled }
         }
         stopHighlightReelIfActive()
-        appState.stepLightbox(delta)
+        stagePresentation.stepLightbox(delta, from: itemIdx)
         return .handled
     }
 
-    private func handleDeleteKeyPress() -> KeyPress.Result {
+    private func handleDeleteKeyPress() -> TroveKeyPressResult {
         if !appState.pendingInPlaceDeleteItems.isEmpty || ClipboardService.isTextInputFirstResponder() {
+            return .ignored
+        }
+        if appState.scope == .trash {
+            // Unify with Wall / List / Audio Strip: Delete / ⌘⌫ in Trash never silently restores.
             return .ignored
         }
         guard appState.guardWritableForLibraryMutation() else { return .handled }
@@ -585,33 +615,28 @@ struct LightboxOverlayView: View {
             if pos > 0 { return qh.itemIdx(at: pos - 1) }
             return nil
         }()
-        if appState.scope == .trash {
-            appState.restoreSelectedFromTrash()
-            advanceLightboxAfterRemoval(fallbackNextIdx: fallbackNextIdx, allowFirstFallback: false)
-        } else {
-            // In-place mode presents InPlaceDeleteConfirmSheet first and only invokes `onConfirmed`
-            // after the user explicitly confirms hide or system trash, avoiding premature Lightbox advance.
-            appState.moveSelectedToTrash {
-                guard appState.lightboxItemIdx == deletingIdx else { return }
-                advanceLightboxAfterRemoval(fallbackNextIdx: fallbackNextIdx, allowFirstFallback: true)
-            }
+        // In-place mode presents InPlaceDeleteConfirmSheet first and only invokes `onConfirmed`
+        // after the user explicitly confirms hide or system trash, avoiding premature Lightbox advance.
+        appState.moveSelectedToTrash {
+            guard stagePresentation.isCurrentLightboxItem(deletingIdx) else { return }
+            advanceLightboxAfterRemoval(fallbackNextIdx: fallbackNextIdx, allowFirstFallback: true)
         }
         return .handled
     }
 
     private func advanceLightboxAfterRemoval(fallbackNextIdx: UInt32?, allowFirstFallback: Bool) {
-        if appState.canStepLightbox(1) {
-            appState.stepLightbox(1)
+        if stagePresentation.canStepLightbox(1, from: itemIdx) {
+            stagePresentation.stepLightbox(1, from: itemIdx)
         } else if let fallbackNextIdx, appState.queryHandle?.pos(for: fallbackNextIdx) != nil {
-            appState.openLightbox(itemIdx: fallbackNextIdx)
+            stagePresentation.navigateLightbox(to: fallbackNextIdx)
         } else if allowFirstFallback, let qh = appState.queryHandle, qh.total > 0, let first = qh.itemIdx(at: 0) {
-            appState.openLightbox(itemIdx: first)
+            stagePresentation.navigateLightbox(to: first)
         } else {
-            appState.closeLightbox()
+            stagePresentation.closeLightbox()
         }
     }
 
-    private func handleCharacterKeyPress(_ press: KeyPress) -> KeyPress.Result {
+    private func handleCharacterKeyPress(_ press: TroveKeyPressEvent) -> TroveKeyPressResult {
         if !appState.pendingInPlaceDeleteItems.isEmpty || ClipboardService.isTextInputFirstResponder() {
             return .ignored
         }
@@ -677,8 +702,8 @@ struct LightboxOverlayView: View {
             } else {
                 appState.updateSelectedItems(spec: ["star": digit])
             }
-            if autoAdvance && digit > 0 && appState.canStepLightbox(1) {
-                appState.stepLightbox(1)
+            if autoAdvance && digit > 0 && stagePresentation.canStepLightbox(1, from: itemIdx) {
+                stagePresentation.stepLightbox(1, from: itemIdx)
             }
             return .handled
         }
@@ -697,11 +722,11 @@ struct LightboxOverlayView: View {
             switch ch {
             case "p":
                 appState.setTriage(.pick, forItemIds: [iid])
-                if autoAdvance && appState.canStepLightbox(1) { appState.stepLightbox(1) }
+                if autoAdvance && stagePresentation.canStepLightbox(1, from: itemIdx) { stagePresentation.stepLightbox(1, from: itemIdx) }
                 return .handled
             case "x":
                 appState.setTriage(.reject, forItemIds: [iid])
-                if autoAdvance && appState.canStepLightbox(1) { appState.stepLightbox(1) }
+                if autoAdvance && stagePresentation.canStepLightbox(1, from: itemIdx) { stagePresentation.stepLightbox(1, from: itemIdx) }
                 return .handled
             case "u": appState.setTriage(.none, forItemIds: [iid]); return .handled
             case "b": appState.toggleShelf(itemIdx: itemIdx); return .handled
@@ -719,13 +744,13 @@ struct LightboxOverlayView: View {
         case "c":
             var pair = [itemIdx]
             if let next = appState.neighborItemIndices(around: itemIdx).first { pair.append(next) }
-            appState.closeLightbox()
-            appState.compareItemIndices = pair
+            stopHighlightReelIfActive()
+            stagePresentation.switchFromLightboxToCompare(indices: pair)
             return .handled
         case "n":
             let list = Array(Set([itemIdx] + appState.neighborItemIndices(around: itemIdx))).prefix(6).map { $0 }
-            appState.closeLightbox()
-            appState.surveyItemIndices = list
+            stopHighlightReelIfActive()
+            stagePresentation.switchFromLightboxToSurvey(indices: list)
             return .handled
         case "f":
             guard mediaKind == .staticImage else { return .ignored }
@@ -736,8 +761,8 @@ struct LightboxOverlayView: View {
         }
     }
 
-    private func handleVideoStageKey(ch: String, hasShift: Bool) -> KeyPress.Result? {
-        func postVideoAction(_ action: VideoStageShortcutAction) -> KeyPress.Result {
+    private func handleVideoStageKey(ch: String, hasShift: Bool) -> TroveKeyPressResult? {
+        func postVideoAction(_ action: VideoStageShortcutAction) -> TroveKeyPressResult {
             NotificationCenter.default.post(name: .troveVideoStageAction, object: nil, userInfo: ["action": action.rawValue])
             return .handled
         }
@@ -878,7 +903,7 @@ struct LightboxOverlayView: View {
                     readOnlyReason: appState.readOnlyReasonMessage,
                     onOpenLinkedAsset: { targetId in
                         if let idx = appState.itemIndex(forItemId: targetId) {
-                            appState.openLightbox(itemIdx: idx)
+                            stagePresentation.navigateLightbox(to: idx)
                         }
                     },
                     onSaveVirtualPayload: isVirtualAtom ? { bodyText, bodyJson in
@@ -975,6 +1000,8 @@ struct LightboxOverlayView: View {
                 Spatial3DMaterialStageView(
                     context: ctx,
                     primaryURL: URL(fileURLWithPath: path),
+                    libHandle: appState.libHandle,
+                    vaultFilter: StageVaultFilter.from(appState),
                     onOpenQuickLook: { openSystemQuickLook() },
                     onOpenDefaultApp: { appState.openSelectedInDefaultApp() },
                     onToast: toastAction
@@ -1019,7 +1046,9 @@ struct LightboxOverlayView: View {
                     onOpenQuickLook: { openSystemQuickLook() },
                     onOpenDefaultApp: { appState.openSelectedInDefaultApp() },
                     onToast: toastAction,
-                    fontLensState: appState.fontLensState
+                    fontLensState: appState.fontLensState,
+                    libHandle: appState.libHandle,
+                    vaultFilter: StageVaultFilter.from(appState)
                 )
             } else {
                 missingMediaFallback
@@ -1069,6 +1098,13 @@ struct LightboxOverlayView: View {
                             TroveL10n.t("audio.ai.indexed_toast", fallback: "语音转写与声音标签已写入全文检索"),
                             severity: .success
                         )
+                    },
+                    libHandle: appState.libHandle,
+                    vaultFilter: StageVaultFilter.from(appState),
+                    onOpenABCompare: { idxA, idxB in
+                        AmbientAudioEngine.shared.pause()
+                        appState.lightboxItemIdx = nil
+                        appState.compareItemIndices = [idxA, idxB]
                     }
                 )
             } else {
@@ -1299,7 +1335,12 @@ struct LightboxOverlayView: View {
         )
         isRoISelectionMode = false
         let targetIdx = itemIdx
-        appState.closeLightbox()
+        stagePresentation.closeLightbox()
+        if stagePresentation.isDetached,
+           let mainWin = WorkspaceWindowManager.shared.window(for: appState.windowSessionId)
+        {
+            mainWin.makeKeyAndOrderFront(nil)
+        }
         appState.searchByImageRegion(itemIdx: targetIdx, normalizedRect: normRect)
     }
 
@@ -1374,8 +1415,8 @@ struct LightboxOverlayView: View {
             ) {
                 if let next = appState.highlightReel.advanceNext(), next.itemIdx >= 0 {
                     let targetIdx = UInt32(next.itemIdx)
-                    if appState.lightboxItemIdx != targetIdx {
-                        appState.openLightbox(itemIdx: targetIdx)
+                    if !stagePresentation.isCurrentLightboxItem(targetIdx) {
+                        stagePresentation.navigateLightbox(to: targetIdx)
                     }
                 } else {
                     appState.stopHighlightReel()
@@ -1927,8 +1968,8 @@ struct LightboxOverlayView: View {
                 ) {
                     if let iid = brief?.id {
                         appState.setTriage(triage == .pick ? .none : .pick, forItemIds: [iid])
-                        if autoAdvance && triage != .pick && appState.canStepLightbox(1) {
-                            appState.stepLightbox(1)
+                        if autoAdvance && triage != .pick && stagePresentation.canStepLightbox(1, from: itemIdx) {
+                            stagePresentation.stepLightbox(1, from: itemIdx)
                         }
                     }
                 }
@@ -1946,8 +1987,8 @@ struct LightboxOverlayView: View {
                 ) {
                     if let iid = brief?.id {
                         appState.setTriage(triage == .reject ? .none : .reject, forItemIds: [iid])
-                        if autoAdvance && triage != .reject && appState.canStepLightbox(1) {
-                            appState.stepLightbox(1)
+                        if autoAdvance && triage != .reject && stagePresentation.canStepLightbox(1, from: itemIdx) {
+                            stagePresentation.stepLightbox(1, from: itemIdx)
                         }
                     }
                 }
@@ -1992,7 +2033,9 @@ struct LightboxOverlayView: View {
                     ) { f in
                         if let iid = brief?.id {
                             appState.addItems(ids: [iid], toFolder: f.id)
-                            if autoAdvance && appState.canStepLightbox(1) { appState.stepLightbox(1) }
+                            if autoAdvance && stagePresentation.canStepLightbox(1, from: itemIdx) {
+                                stagePresentation.stepLightbox(1, from: itemIdx)
+                            }
                         }
                     } label: {
                         LightboxCircularMenuLabel(
@@ -2098,8 +2141,8 @@ struct LightboxOverlayView: View {
                         } else {
                             appState.updateSelectedItems(spec: ["star": nextStar])
                         }
-                        if autoAdvance && currentStar != n && appState.canStepLightbox(1) {
-                            appState.stepLightbox(1)
+                        if autoAdvance && currentStar != n && stagePresentation.canStepLightbox(1, from: itemIdx) {
+                            stagePresentation.stepLightbox(1, from: itemIdx)
                         }
                     } label: {
                         Image(systemName: n <= currentStar ? "star.fill" : "star")
@@ -2333,7 +2376,7 @@ struct LightboxOverlayView: View {
                                 if entry.idx != itemIdx {
                                     stopHighlightReelIfActive()
                                 }
-                                appState.openLightbox(itemIdx: entry.idx)
+                                stagePresentation.navigateLightbox(to: entry.idx)
                             } label: {
                                 LightboxFilmstripThumbCell(
                                     itemId: entry.itemId,
@@ -2358,7 +2401,7 @@ struct LightboxOverlayView: View {
                 .onAppear {
                     proxy.scrollTo(itemIdx, anchor: .center)
                 }
-                .onChange(of: itemIdx) { _, next in
+                .troveOnChange(of: itemIdx) { _, next in
                     troveWithAnimation(enabled: appState.displayOptions.enableAnimations, reduceMotion: reduceMotion, .easeOut(duration: 0.16)) {
                         proxy.scrollTo(next, anchor: .center)
                     }
@@ -2549,18 +2592,9 @@ struct LightboxOverlayView: View {
                 if PrivacyVaultController.shared.isPrivacyShieldActive {
                     return false
                 }
-                // Ignore events targeting panels (e.g. QLPreviewPanel), modal sheets, Settings, or unrelated windows.
-                guard let win = event.window, !(win is NSPanel), win.attachedSheet == nil else {
-                    return false
-                }
-                let winId = win.identifier?.rawValue.lowercased() ?? ""
-                if winId.contains("settings") {
-                    return false
-                }
-                if let hostWin = appState.wallView?.window ?? appState.listView?.window,
-                   win !== hostWin,
-                   !winId.contains("detached")
-                {
+                // Strictly bind local monitor to THIS stage's host window so detached Lightbox
+                // never hijacks Space / ⌘1 / ⌘0 / ⌘I / ⌥←→ from the main workspace window.
+                guard let win = event.window, stagePresentation.ownsKeyEventWindow(win) else {
                     return false
                 }
                 // ⌘I always toggles Inspector cleanly in every stage (even when video/audio bind bare I to In-point).
@@ -2588,7 +2622,7 @@ struct LightboxOverlayView: View {
                 }
                 if isOptionArrowKey {
                     stopHighlightReelIfActive()
-                    appState.stepLightbox(event.keyCode == 123 ? -1 : 1)
+                    stagePresentation.stepLightbox(event.keyCode == 123 ? -1 : 1, from: itemIdx)
                     return true
                 }
                 if isSpaceKey {
@@ -2730,7 +2764,7 @@ struct LightboxOverlayView: View {
 
     private func closeLightboxAndStopReel() {
         stopHighlightReelIfActive()
-        appState.closeLightbox()
+        stagePresentation.closeLightbox()
     }
 
     private func resetTransform() {
@@ -2772,7 +2806,7 @@ struct LightboxOverlayView: View {
             return appState.cloudProvider.isDataless(path: op)
         }()
         cachedIsOriginalDataless = isOrigDataless
-        cachedPositionText = appState.lightboxPositionText()
+        cachedPositionText = stagePresentation.lightboxPositionText(for: itemIdx)
         let itemFlags = lib.itemPrivacyFlags(itemIdx: itemIdx)
         cachedItemAIPrivacy = itemFlags.noAI ? Int(ItemPrivacyFlags.noAI.rawValue) : 0
         cachedFolderAIAllowed = appState.isAIIndexingAllowed(itemIdx: itemIdx)
@@ -2836,7 +2870,7 @@ struct LightboxOverlayView: View {
             return appState.cloudProvider.isDataless(path: op)
         }()
         cachedIsOriginalDataless = isOrigDataless
-        cachedPositionText = appState.lightboxPositionText()
+        cachedPositionText = stagePresentation.lightboxPositionText(for: itemIdx)
         let itemFlags = lib.itemPrivacyFlags(itemIdx: itemIdx)
         cachedItemAIPrivacy = itemFlags.noAI ? Int(ItemPrivacyFlags.noAI.rawValue) : 0
         cachedFolderAIAllowed = appState.isAIIndexingAllowed(itemIdx: itemIdx)
@@ -3041,7 +3075,7 @@ struct LightboxOverlayView: View {
                 let exactPx = MediaImageDecoder.probeOrientedPixelSize(atPath: op)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    guard appState.lightboxItemIdx == expectedIdx else { return }
+                    guard stagePresentation.isCurrentLightboxItem(expectedIdx) else { return }
                     self.mediaKind = .animatedImage
                     self.stageKind = .animatedRaster
                     self.isPrimaryPresented = true
@@ -3102,7 +3136,7 @@ struct LightboxOverlayView: View {
 
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard appState.lightboxItemIdx == targetIdx else { return }
+                guard stagePresentation.isCurrentLightboxItem(targetIdx) else { return }
                 knnRecs = recs
             }
         }
@@ -3724,13 +3758,13 @@ private struct Lightbox2DInspectStripHost: View {
         .onAppear {
             refreshSVGPaletteIfNeeded()
         }
-        .onChange(of: originalPath) { _, _ in
+        .troveOnChange(of: originalPath) { _, _ in
             refreshSVGPaletteIfNeeded()
         }
-        .onChange(of: controller.isSVGAsset) { _, _ in
+        .troveOnChange(of: controller.isSVGAsset) { _, _ in
             refreshSVGPaletteIfNeeded()
         }
-        .onChange(of: svgRecolorMode) { _, next in
+        .troveOnChange(of: svgRecolorMode) { _, next in
             controller.setSVGRecolorMode(next)
         }
         .onDisappear {
@@ -4503,7 +4537,7 @@ private struct LightboxWebBookmarkCardView: View {
         )
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14), radius: 24, y: 10)
         .onAppear { loadBookmarkURL() }
-        .onChange(of: filePath) { _, _ in loadBookmarkURL() }
+        .troveOnChange(of: filePath) { _, _ in loadBookmarkURL() }
     }
 
     private func loadBookmarkURL() {

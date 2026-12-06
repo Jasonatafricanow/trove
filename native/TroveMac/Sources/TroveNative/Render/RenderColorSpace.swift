@@ -10,6 +10,15 @@ enum RenderColorSpace {
     static let sRGB: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
         ?? CGColorSpaceCreateDeviceRGB()
 
+    static let extendedLinearDisplayP3: CGColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+        ?? displayP3
+
+    /// IEEE-754 half-float premultiplied-last RGBA16F layout for `.rgba16Float` Extended Linear Display P3 textures.
+    static let rgba16FloatBitmapInfo: UInt32 =
+        CGBitmapInfo.floatComponents.rawValue
+        | CGBitmapInfo.byteOrder16Little.rawValue
+        | CGImageAlphaInfo.premultipliedLast.rawValue
+
     /// `bgra8Unorm` / `bgra8Unorm_srgb` premultiplied-first little-endian layout used by Metal textures.
     static let bgra32BitmapInfo: UInt32 =
         CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue

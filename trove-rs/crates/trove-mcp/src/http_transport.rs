@@ -8,13 +8,14 @@
 //! - Pure `std::net` implementation (zero async runtime bloat).
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use trove_core::net_guard::{
     ct_eq, loopback_host_allowed, origin_sec_fetch_allowed, OriginPolicy,
 };
@@ -24,8 +25,90 @@ const MAX_HEADER_LINES: usize = 128;
 pub const MAX_REQUEST_LINE_BYTES: usize = 8192;
 pub const MAX_HEADER_LINE_BYTES: usize = 8192;
 pub const MAX_HTTP_CONCURRENT_CONNS: usize = 8;
+pub const MAX_HTTP_SESSIONS: usize = 64;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Bounded, thread-safe registry of active Streamable HTTP `Mcp-Session-Id` values.
+#[derive(Debug, Default)]
+pub struct HttpSessionRegistry {
+    active: Mutex<VecDeque<String>>,
+}
+
+impl HttpSessionRegistry {
+    pub fn new() -> Self {
+        Self {
+            active: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Generate a high-entropy `Mcp-Session-Id` (128-bit OS randomness with monotonic fallback)
+    /// and register it in the bounded active session ring.
+    pub fn mint_session(&self) -> String {
+        let mut bytes = [0u8; 16];
+        let mut filled = false;
+        if let Ok(mut f) = File::open("/dev/urandom") {
+            if f.read_exact(&mut bytes).is_ok() {
+                filled = true;
+            }
+        }
+        if !filled {
+            let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let pid = std::process::id() as u64;
+            let lo = (nanos as u64) ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let hi = ((nanos >> 64) as u64) ^ (pid.wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ seq;
+            bytes[..8].copy_from_slice(&hi.to_be_bytes());
+            bytes[8..].copy_from_slice(&lo.to_be_bytes());
+        }
+        let mut sid = String::with_capacity(10 + 32);
+        sid.push_str("trove_mcp_");
+        for b in bytes {
+            sid.push_str(&format!("{b:02x}"));
+        }
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= MAX_HTTP_SESSIONS {
+            guard.pop_front();
+        }
+        guard.push_back(sid.clone());
+        sid
+    }
+
+    /// Constant-time membership check for an incoming `Mcp-Session-Id`.
+    pub fn contains(&self, candidate: &str) -> bool {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .any(|s| constant_time_eq(s.as_bytes(), trimmed.as_bytes()))
+    }
+
+    /// Terminate an active `Mcp-Session-Id` (`DELETE /mcp`). Returns `true` if it existed.
+    pub fn remove(&self, candidate: &str) -> bool {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard
+            .iter()
+            .position(|s| constant_time_eq(s.as_bytes(), trimmed.as_bytes()))
+        {
+            guard.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum LineReadError {
@@ -150,6 +233,7 @@ fn write_http_response(
     content_type: &str,
     body: &[u8],
     protocol_version: Option<&str>,
+    session_id: Option<&str>,
 ) {
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
@@ -163,6 +247,9 @@ fn write_http_response(
     if let Some(pv) = protocol_version {
         head.push_str(&format!("MCP-Protocol-Version: {pv}\r\n"));
     }
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        head.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
+    }
     head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
     if !body.is_empty() {
@@ -172,9 +259,28 @@ fn write_http_response(
 }
 
 pub fn handle_http_connection<F>(
+    stream: TcpStream,
+    bound_port: u16,
+    expected_token: Option<&str>,
+    dispatch_jsonrpc: F,
+) where
+    F: FnMut(&Value) -> Option<Value>,
+{
+    let local_sessions = HttpSessionRegistry::new();
+    handle_http_connection_with_sessions(
+        stream,
+        bound_port,
+        expected_token,
+        &local_sessions,
+        dispatch_jsonrpc,
+    );
+}
+
+pub fn handle_http_connection_with_sessions<F>(
     mut stream: TcpStream,
     bound_port: u16,
     expected_token: Option<&str>,
+    sessions: &HttpSessionRegistry,
     mut dispatch_jsonrpc: F,
 ) where
     F: FnMut(&Value) -> Option<Value>,
@@ -198,6 +304,7 @@ pub fn handle_http_connection<F>(
                 "application/json; charset=utf-8",
                 br#"{"error":"request line too long"}"#,
                 None,
+                None,
             );
             return;
         }
@@ -208,6 +315,7 @@ pub fn handle_http_connection<F>(
                 "Bad Request",
                 "application/json; charset=utf-8",
                 br#"{"error":"invalid utf-8 in request line"}"#,
+                None,
                 None,
             );
             return;
@@ -221,6 +329,7 @@ pub fn handle_http_connection<F>(
             "Bad Request",
             "application/json; charset=utf-8",
             br#"{"error":"invalid request line"}"#,
+            None,
             None,
         );
         return;
@@ -241,6 +350,7 @@ pub fn handle_http_connection<F>(
                     "application/json; charset=utf-8",
                     br#"{"error":"header line too long"}"#,
                     None,
+                    None,
                 );
                 return;
             }
@@ -251,6 +361,7 @@ pub fn handle_http_connection<F>(
                     "Bad Request",
                     "application/json; charset=utf-8",
                     br#"{"error":"invalid utf-8 in header"}"#,
+                    None,
                     None,
                 );
                 return;
@@ -275,6 +386,7 @@ pub fn handle_http_connection<F>(
             "application/json; charset=utf-8",
             br#"{"error":"too many headers"}"#,
             None,
+            None,
         );
         return;
     }
@@ -287,6 +399,7 @@ pub fn handle_http_connection<F>(
             "Forbidden",
             "application/json; charset=utf-8",
             br#"{"error":"forbidden: Host must be 127.0.0.1 / localhost / [::1]"}"#,
+            None,
             None,
         );
         return;
@@ -305,6 +418,7 @@ pub fn handle_http_connection<F>(
             "application/json; charset=utf-8",
             br#"{"error":"forbidden: cross-origin request rejected"}"#,
             None,
+            None,
         );
         return;
     }
@@ -317,6 +431,7 @@ pub fn handle_http_connection<F>(
             "Unauthorized",
             "application/json; charset=utf-8",
             br#"{"error":"unauthorized: invalid or missing X-Trove-Token"}"#,
+            None,
             None,
         );
         return;
@@ -339,6 +454,7 @@ pub fn handle_http_connection<F>(
             "application/json; charset=utf-8",
             br#"{"error":"request body too large"}"#,
             None,
+            None,
         );
         return;
     }
@@ -351,9 +467,15 @@ pub fn handle_http_connection<F>(
             "application/json; charset=utf-8",
             br#"{"error":"incomplete request body"}"#,
             None,
+            None,
         );
         return;
     }
+
+    let incoming_sid = headers
+        .get("mcp-session-id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
 
     match (method, path) {
         ("GET", "/health") => {
@@ -366,17 +488,45 @@ pub fn handle_http_connection<F>(
                 "application/json; charset=utf-8",
                 &bytes,
                 Some("2025-03-26"),
+                None,
             );
         }
         ("DELETE", "/mcp") | ("DELETE", "/") => {
-            write_http_response(
-                &mut stream,
-                200,
-                "OK",
-                "application/json; charset=utf-8",
-                br#"{"closed":true}"#,
-                Some("2025-03-26"),
-            );
+            if let Some(sid) = incoming_sid {
+                if !sessions.remove(sid) {
+                    write_http_response(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        "application/json; charset=utf-8",
+                        br#"{"error":"unknown or expired Mcp-Session-Id"}"#,
+                        Some("2025-03-26"),
+                        None,
+                    );
+                    return;
+                }
+                let payload = json!({"closed": true, "sessionId": sid});
+                let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| br#"{"closed":true}"#.to_vec());
+                write_http_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    &bytes,
+                    Some("2025-03-26"),
+                    None,
+                );
+            } else {
+                write_http_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    br#"{"closed":true}"#,
+                    Some("2025-03-26"),
+                    None,
+                );
+            }
         }
         ("POST", "/mcp") | ("POST", "/") => {
             let parsed: Value = match serde_json::from_slice(&body) {
@@ -395,17 +545,56 @@ pub fn handle_http_connection<F>(
                         "application/json; charset=utf-8",
                         &bytes,
                         Some("2025-03-26"),
+                        None,
                     );
                     return;
                 }
             };
+
+            let is_init = match &parsed {
+                Value::Object(o) => o.get("method").and_then(|v| v.as_str()) == Some("initialize"),
+                Value::Array(arr) => arr
+                    .iter()
+                    .any(|item| item.get("method").and_then(|v| v.as_str()) == Some("initialize")),
+                _ => false,
+            };
+
+            // Validate incoming `Mcp-Session-Id` on non-initialize calls (per MCP Streamable HTTP spec).
+            if !is_init {
+                if let Some(sid) = incoming_sid {
+                    if !sessions.contains(sid) {
+                        write_http_response(
+                            &mut stream,
+                            404,
+                            "Not Found",
+                            "application/json; charset=utf-8",
+                            br#"{"error":"invalid or expired Mcp-Session-Id"}"#,
+                            Some("2025-03-26"),
+                            None,
+                        );
+                        return;
+                    }
+                }
+            }
+
             if let Some(arr) = parsed.as_array() {
                 let mut responses = Vec::new();
+                let mut init_succeeded = false;
                 for item in arr {
+                    let item_is_init =
+                        item.get("method").and_then(|v| v.as_str()) == Some("initialize");
                     if let Some(resp) = dispatch_jsonrpc(item) {
+                        if item_is_init && resp.get("result").is_some() {
+                            init_succeeded = true;
+                        }
                         responses.push(resp);
                     }
                 }
+                let out_sid: Option<String> = if init_succeeded {
+                    Some(sessions.mint_session())
+                } else {
+                    incoming_sid.map(str::to_string)
+                };
                 if responses.is_empty() {
                     write_http_response(
                         &mut stream,
@@ -414,6 +603,7 @@ pub fn handle_http_connection<F>(
                         "application/json; charset=utf-8",
                         b"",
                         Some("2025-03-26"),
+                        out_sid.as_deref(),
                     );
                 } else {
                     let bytes = serde_json::to_vec(&Value::Array(responses)).unwrap();
@@ -424,6 +614,7 @@ pub fn handle_http_connection<F>(
                         "application/json; charset=utf-8",
                         &bytes,
                         Some("2025-03-26"),
+                        out_sid.as_deref(),
                     );
                 }
             } else {
@@ -435,6 +626,11 @@ pub fn handle_http_connection<F>(
                             .and_then(|v| v.as_str())
                             .unwrap_or("2025-03-26")
                             .to_string();
+                        let out_sid: Option<String> = if is_init && resp.get("result").is_some() {
+                            Some(sessions.mint_session())
+                        } else {
+                            incoming_sid.map(str::to_string)
+                        };
                         let bytes = serde_json::to_vec(&resp).unwrap();
                         write_http_response(
                             &mut stream,
@@ -443,6 +639,7 @@ pub fn handle_http_connection<F>(
                             "application/json; charset=utf-8",
                             &bytes,
                             Some(&pv),
+                            out_sid.as_deref(),
                         );
                     }
                     None => {
@@ -453,6 +650,7 @@ pub fn handle_http_connection<F>(
                             "application/json; charset=utf-8",
                             b"",
                             Some("2025-03-26"),
+                            incoming_sid,
                         );
                     }
                 }
@@ -466,6 +664,7 @@ pub fn handle_http_connection<F>(
                 "application/json; charset=utf-8",
                 br#"{"error":"not found; use POST /mcp or GET /health"}"#,
                 None,
+                None,
             );
         }
     }
@@ -475,10 +674,31 @@ pub fn handle_http_connection<F>(
 /// returning `503 Service Unavailable` immediately when all slots are busy so slow/stalled
 /// clients never block the accept loop or exhaust threads.
 pub fn spawn_http_connection_bounded<F>(
+    stream: TcpStream,
+    bound_port: u16,
+    expected_token: Option<Arc<str>>,
+    active_slots: &Arc<AtomicUsize>,
+    dispatcher: &Arc<Mutex<F>>,
+) where
+    F: FnMut(&Value) -> Option<Value> + Send + 'static,
+{
+    let sessions = Arc::new(HttpSessionRegistry::new());
+    spawn_http_connection_bounded_with_sessions(
+        stream,
+        bound_port,
+        expected_token,
+        active_slots,
+        &sessions,
+        dispatcher,
+    );
+}
+
+pub fn spawn_http_connection_bounded_with_sessions<F>(
     mut stream: TcpStream,
     bound_port: u16,
     expected_token: Option<Arc<str>>,
     active_slots: &Arc<AtomicUsize>,
+    sessions: &Arc<HttpSessionRegistry>,
     dispatcher: &Arc<Mutex<F>>,
 ) where
     F: FnMut(&Value) -> Option<Value> + Send + 'static,
@@ -493,18 +713,26 @@ pub fn spawn_http_connection_bounded<F>(
             "application/json; charset=utf-8",
             br#"{"error":"server busy: too many concurrent connections"}"#,
             None,
+            None,
         );
         return;
     };
     let disp = Arc::clone(dispatcher);
+    let sess_reg = Arc::clone(sessions);
     let spawn_res = thread::Builder::new()
         .name("trove-mcp-http".into())
         .spawn(move || {
             let _guard = slot_guard;
-            handle_http_connection(stream, bound_port, expected_token.as_deref(), |msg| {
-                let mut f = disp.lock().unwrap_or_else(|e| e.into_inner());
-                (*f)(msg)
-            });
+            handle_http_connection_with_sessions(
+                stream,
+                bound_port,
+                expected_token.as_deref(),
+                &sess_reg,
+                |msg| {
+                    let mut f = disp.lock().unwrap_or_else(|e| e.into_inner());
+                    (*f)(msg)
+                },
+            );
         });
     if spawn_res.is_err() {
         // `slot_guard` already dropped if move didn't happen or inside thread failure.
@@ -535,13 +763,15 @@ where
     );
     let token_arc: Option<Arc<str>> = expected_token.map(Arc::from);
     let active_slots = Arc::new(AtomicUsize::new(0));
+    let sessions = Arc::new(HttpSessionRegistry::new());
     let dispatcher = Arc::new(Mutex::new(dispatch_jsonrpc));
     for stream in listener.incoming().flatten() {
-        spawn_http_connection_bounded(
+        spawn_http_connection_bounded_with_sessions(
             stream,
             bound_port,
             token_arc.clone(),
             &active_slots,
+            &sessions,
             &dispatcher,
         );
     }

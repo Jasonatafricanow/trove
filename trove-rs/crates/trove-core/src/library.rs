@@ -10,10 +10,14 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+pub use trove_store::read::{
+    AssetAiEnrichmentRow, AssetQualityRow, C2paSummary, RevLinkSummary,
+};
 use trove_store::read::{
-    propagate_folder_privacy, AssetAiMetaRow, AssetDeltaProjection, AssetExifRow, AssetV2ExtRow,
-    FolderPrivacyFlags, FolderRow, ParallelChunkReader, SavedFilterRow, SmartFolderRow,
-    StoreMetaSnapshot, TagGroupRow, TagRow, WatchStat,
+    extract_c2pa_summary_from_meta_json, propagate_folder_privacy, AssetAiMetaRow,
+    AssetDeltaProjection, AssetExifRow, AssetV2ExtRow, FolderPrivacyFlags, FolderRow,
+    ParallelChunkReader, SavedFilterRow, SmartFolderRow, StoreMetaSnapshot, TagGroupRow, TagRow,
+    WatchStat,
 };
 pub use trove_store::{is_cloud_synced_path, scan_sync_conflict_files, XmpMode};
 use trove_store::{
@@ -243,6 +247,16 @@ pub struct Library {
     pub video_bookmark_text_by_id: HashMap<String, String>,
     /// Sparse per-asset watch footprint (`asset_id -> WatchStat`); 0 heap bytes for unwatched items.
     pub watch_stats_by_id: HashMap<String, WatchStat>,
+    /// Sparse per-asset Vision quality metrics (`asset_quality`); 0 heap bytes when empty.
+    pub quality_by_id: HashMap<String, AssetQualityRow>,
+    /// Sparse per-asset VLM enrichment metadata (`asset_ai_enrichment`); 0 heap bytes when empty.
+    pub ai_enrichment_by_id: HashMap<String, AssetAiEnrichmentRow>,
+    /// Sparse per-asset shadow tags (`asset_tags` with `is_shadow = 1`); 0 heap bytes when empty.
+    pub shadow_tags_by_id: HashMap<String, Vec<String>>,
+    /// Sparse per-asset revision/link counts & 7-bit link_kind mask; 0 heap bytes when empty.
+    pub rev_links_by_id: HashMap<String, RevLinkSummary>,
+    /// Sparse per-asset C2PA provenance summary (`meta_json["c2pa"]` / `HAS_C2PA`); 0 heap bytes when empty.
+    pub c2pa_by_id: HashMap<String, C2paSummary>,
     /// Private vault root folder IDs persisted in `workflow_kv` (`section = 'vault_folders'`).
     pub vault_folder_ids: HashSet<String>,
     /// Expanded vault folder IDs (roots + all descendants), recomputed in `rebuild_folder_caches`.
@@ -471,6 +485,11 @@ impl Library {
             payload_text_by_id: HashMap::new(),
             video_bookmark_text_by_id: HashMap::new(),
             watch_stats_by_id: HashMap::new(),
+            quality_by_id: HashMap::new(),
+            ai_enrichment_by_id: HashMap::new(),
+            shadow_tags_by_id: HashMap::new(),
+            rev_links_by_id: HashMap::new(),
+            c2pa_by_id: HashMap::new(),
             vault_folder_ids: HashSet::new(),
             effective_vault_folder_ids: HashSet::new(),
             nfo_text_by_id: HashMap::new(),
@@ -478,6 +497,62 @@ impl Library {
             rev_delta_log: VecDeque::with_capacity(REV_DELTA_LOG_CAP),
             default_order_cache: OnceLock::new(),
         }
+    }
+
+    /// Read-only sparse RAM lookup for `#78 card_meta_slab` bit 7 (`quality`) — zero SQLite query.
+    #[inline]
+    pub fn quality_meta_for(&self, idx: usize) -> Option<&AssetQualityRow> {
+        if self.quality_by_id.is_empty() {
+            return None;
+        }
+        let rec = self.records.get(idx)?;
+        self.quality_by_id.get(&rec.id)
+    }
+
+    /// Read-only sparse RAM lookup for `#78 card_meta_slab` bit 8 (`aiEnrichment`) — zero SQLite query.
+    #[inline]
+    pub fn ai_enrichment_for(&self, idx: usize) -> Option<&AssetAiEnrichmentRow> {
+        if self.ai_enrichment_by_id.is_empty() {
+            return None;
+        }
+        let rec = self.records.get(idx)?;
+        self.ai_enrichment_by_id.get(&rec.id)
+    }
+
+    /// Read-only sparse RAM lookup for `#78 card_meta_slab` bit 9 (`revLinks`) — zero SQLite query.
+    /// Returns `Some((rev_count, link_count))` iff at least one count is non-zero.
+    #[inline]
+    pub fn rev_link_counts_for(&self, idx: usize) -> Option<(u16, u16)> {
+        if self.rev_links_by_id.is_empty() {
+            return None;
+        }
+        let rec = self.records.get(idx)?;
+        let s = self.rev_links_by_id.get(&rec.id)?;
+        if s.rev_count == 0 && s.link_count == 0 {
+            None
+        } else {
+            Some((s.rev_count, s.link_count))
+        }
+    }
+
+    /// Read-only sparse RAM lookup for revision count, link count, and 7-bit `link_kinds_mask`.
+    #[inline]
+    pub fn rev_link_summary_for(&self, idx: usize) -> Option<&RevLinkSummary> {
+        if self.rev_links_by_id.is_empty() {
+            return None;
+        }
+        let rec = self.records.get(idx)?;
+        self.rev_links_by_id.get(&rec.id)
+    }
+
+    /// Read-only sparse RAM lookup for `#78 card_meta_slab` bit 10 (`c2pa`) — zero SQLite query.
+    #[inline]
+    pub fn c2pa_summary_for(&self, idx: usize) -> Option<&C2paSummary> {
+        if self.c2pa_by_id.is_empty() {
+            return None;
+        }
+        let rec = self.records.get(idx)?;
+        self.c2pa_by_id.get(&rec.id)
     }
 
     pub(crate) fn extract_video_bookmark_summary(val: &Value) -> (u16, String) {
@@ -651,11 +726,20 @@ impl Library {
 
     /// Rescan library & catalog directories for cloud-sync conflict files and refresh sync flags.
     pub fn refresh_sync_state(&mut self) {
-        let mut dirs: Vec<&Path> = vec![self.path.as_path()];
+        let mut dirs: Vec<&Path> = Vec::with_capacity(2);
         let cat_parent = self.catalog_path.as_deref().and_then(Path::parent);
-        if let Some(cp) = cat_parent {
-            if cp != self.path.as_path() {
+        if self.mode == LibraryMode::InPlace {
+            // In-Place iron law: ONLY scan the out-of-library `STATE_DIR/inplace/<id>/` catalog dir,
+            // never the user's mounted original directory (`self.path`).
+            if let Some(cp) = cat_parent {
                 dirs.push(cp);
+            }
+        } else {
+            dirs.push(self.path.as_path());
+            if let Some(cp) = cat_parent {
+                if cp != self.path.as_path() {
+                    dirs.push(cp);
+                }
             }
         }
         let mut found = Vec::new();
@@ -967,7 +1051,7 @@ impl Library {
         let mut store = Store::open_inplace_in_state_dir(root_dir, state_dir, &open_opts)
             .map_err(|e| format!("open in-place library failed: {e}"))?;
         let is_offline = store.is_offline();
-        if !is_offline {
+        if !is_offline && !store.has_sync_conflict() {
             let need_scan = match opts.initial_scan {
                 Some(true) => true,
                 Some(false) => false,
@@ -1536,10 +1620,14 @@ impl Library {
                 }
             }
         }
+        let mut c2pa_trait_ids: Vec<String> = Vec::new();
         if let Ok(v3_map) = store.load_sparse_asset_v3_ext() {
             for (aid, v3_row) in &v3_map {
                 if let Some(&idx) = id_to_idx.get(aid) {
                     records[idx].apply_v3_ext(v3_row);
+                }
+                if (v3_row.traits & trove_types::trait_bits::HAS_C2PA) != 0 {
+                    c2pa_trait_ids.push(aid.clone());
                 }
             }
         }
@@ -1553,7 +1641,28 @@ impl Library {
                 ) {
                     lib.nfo_text_by_id.insert(aid.clone(), nfo_txt);
                 }
+                if let Some(c2pa) = extract_c2pa_summary_from_meta_json(dm_row.meta_json.as_deref()) {
+                    lib.c2pa_by_id.insert(aid.clone(), c2pa);
+                }
             }
+        }
+        for aid in c2pa_trait_ids {
+            lib.c2pa_by_id.entry(aid).or_insert_with(|| C2paSummary {
+                digital_source_type: "unknown".to_string(),
+                issuer: None,
+            });
+        }
+        if let Ok(q_map) = store.load_all_asset_quality() {
+            lib.quality_by_id = q_map;
+        }
+        if let Ok(ai_enr_map) = store.load_all_asset_ai_enrichment() {
+            lib.ai_enrichment_by_id = ai_enr_map;
+        }
+        if let Ok(st_map) = store.load_all_shadow_tags() {
+            lib.shadow_tags_by_id = st_map;
+        }
+        if let Ok(rl_map) = store.load_all_rev_link_summaries() {
+            lib.rev_links_by_id = rl_map;
         }
         if let Ok(vb_map) = store.load_all_video_bookmarks() {
             for (aid, val) in &vb_map {
@@ -3055,6 +3164,11 @@ impl Library {
         self.index_delta(idx, -1);
         let removed_id = self.records[idx].id.clone();
         self.id_to_idx.remove(&removed_id);
+        self.quality_by_id.remove(&removed_id);
+        self.ai_enrichment_by_id.remove(&removed_id);
+        self.shadow_tags_by_id.remove(&removed_id);
+        self.rev_links_by_id.remove(&removed_id);
+        self.c2pa_by_id.remove(&removed_id);
         let last = self.records.len() - 1;
         if idx != last {
             self.index_delta(last, -1);
@@ -3195,12 +3309,30 @@ impl Library {
             });
         }
 
-        let (deltas, missing_ids, v2_exts, bm_map, ws_map, fresh_history, store_sync_safe, store_xmp_mode, store_has_cold_text): (
+        let (
+            deltas,
+            missing_ids,
+            v2_exts,
+            bm_map,
+            ws_map,
+            qual_map,
+            ai_enr_map,
+            shadow_map,
+            rev_link_map,
+            fresh_history,
+            store_sync_safe,
+            store_xmp_mode,
+            store_has_cold_text,
+        ): (
             Vec<AssetDeltaProjection>,
             Vec<String>,
             HashMap<String, AssetV2ExtRow>,
             HashMap<String, (u16, String)>,
             HashMap<String, Option<WatchStat>>,
+            HashMap<String, AssetQualityRow>,
+            HashMap<String, AssetAiEnrichmentRow>,
+            HashMap<String, Vec<String>>,
+            HashMap<String, RevLinkSummary>,
             Option<HistoryState>,
             bool,
             XmpMode,
@@ -3220,7 +3352,24 @@ impl Library {
             let mut v2_map = HashMap::new();
             let mut bm_summaries: HashMap<String, (u16, String)> = HashMap::new();
             let mut ws_updates: HashMap<String, Option<WatchStat>> = HashMap::new();
+            let mut qual_updates: HashMap<String, AssetQualityRow> = HashMap::new();
+            let mut ai_enr_updates: HashMap<String, AssetAiEnrichmentRow> = HashMap::new();
+            let mut shadow_updates: HashMap<String, Vec<String>> = HashMap::new();
+            let mut rev_link_updates: HashMap<String, RevLinkSummary> = HashMap::new();
             if !present.is_empty() {
+                let present_ids: Vec<String> = present.iter().map(|d| d.asset.id.clone()).collect();
+                qual_updates = guard
+                    .load_asset_quality_by_ids(&present_ids)
+                    .unwrap_or_default();
+                ai_enr_updates = guard
+                    .load_asset_ai_enrichment_by_ids(&present_ids)
+                    .unwrap_or_default();
+                shadow_updates = guard
+                    .load_shadow_tags_by_ids(&present_ids)
+                    .unwrap_or_default();
+                rev_link_updates = guard
+                    .load_rev_link_summaries_by_ids(&present_ids)
+                    .unwrap_or_default();
                 if let Ok(mut stmt) = guard.conn().prepare(
                     "SELECT rotation_deg, focal_x, focal_y, media_flags, frame_count, \
                             raw_preview_offset, raw_preview_len, color_profile, xmp_mtime_ns \
@@ -3262,7 +3411,21 @@ impl Library {
             } else {
                 guard.has_any_text_content().unwrap_or(false)
             };
-            (present, missing, v2_map, bm_summaries, ws_updates, h, guard.is_sync_safe_mode(), guard.xmp_mode(), has_cold)
+            (
+                present,
+                missing,
+                v2_map,
+                bm_summaries,
+                ws_updates,
+                qual_updates,
+                ai_enr_updates,
+                shadow_updates,
+                rev_link_updates,
+                h,
+                guard.is_sync_safe_mode(),
+                guard.xmp_mode(),
+                has_cold,
+            )
         };
         self.sync_safe_mode = store_sync_safe;
         self.xmp_mode = store_xmp_mode;
@@ -3330,8 +3493,60 @@ impl Library {
                 } else {
                     self.nfo_text_by_id.remove(&d.asset.id);
                 }
+                if let Some(c2pa) = extract_c2pa_summary_from_meta_json(dm_row.meta_json.as_deref()) {
+                    self.c2pa_by_id.insert(d.asset.id.clone(), c2pa);
+                } else if (rec.effective_traits() & trove_types::trait_bits::HAS_C2PA) != 0 {
+                    self.c2pa_by_id.insert(
+                        d.asset.id.clone(),
+                        C2paSummary {
+                            digital_source_type: "unknown".to_string(),
+                            issuer: None,
+                        },
+                    );
+                } else {
+                    self.c2pa_by_id.remove(&d.asset.id);
+                }
             } else {
                 self.nfo_text_by_id.remove(&d.asset.id);
+                if (rec.effective_traits() & trove_types::trait_bits::HAS_C2PA) != 0 {
+                    self.c2pa_by_id.insert(
+                        d.asset.id.clone(),
+                        C2paSummary {
+                            digital_source_type: "unknown".to_string(),
+                            issuer: None,
+                        },
+                    );
+                } else {
+                    self.c2pa_by_id.remove(&d.asset.id);
+                }
+            }
+            if let Some(q) = qual_map.get(&d.asset.id) {
+                self.quality_by_id.insert(d.asset.id.clone(), *q);
+            } else {
+                self.quality_by_id.remove(&d.asset.id);
+            }
+            if let Some(ae) = ai_enr_map.get(&d.asset.id) {
+                self.ai_enrichment_by_id.insert(d.asset.id.clone(), ae.clone());
+            } else {
+                self.ai_enrichment_by_id.remove(&d.asset.id);
+            }
+            if let Some(stags) = shadow_map.get(&d.asset.id) {
+                if stags.is_empty() {
+                    self.shadow_tags_by_id.remove(&d.asset.id);
+                } else {
+                    self.shadow_tags_by_id.insert(d.asset.id.clone(), stags.clone());
+                }
+            } else {
+                self.shadow_tags_by_id.remove(&d.asset.id);
+            }
+            if let Some(rl) = rev_link_map.get(&d.asset.id) {
+                if rl.rev_count == 0 && rl.link_count == 0 {
+                    self.rev_links_by_id.remove(&d.asset.id);
+                } else {
+                    self.rev_links_by_id.insert(d.asset.id.clone(), *rl);
+                }
+            } else {
+                self.rev_links_by_id.remove(&d.asset.id);
             }
             if let Some(ws_opt) = ws_map.get(&d.asset.id) {
                 if let Some(ws) = ws_opt {
@@ -3369,6 +3584,11 @@ impl Library {
             self.video_bookmark_text_by_id.remove(mid);
             self.watch_stats_by_id.remove(mid);
             self.nfo_text_by_id.remove(mid);
+            self.quality_by_id.remove(mid);
+            self.ai_enrichment_by_id.remove(mid);
+            self.shadow_tags_by_id.remove(mid);
+            self.rev_links_by_id.remove(mid);
+            self.c2pa_by_id.remove(mid);
         }
 
         self.apply_delta_batch(LibraryDeltaBatch {
@@ -3499,6 +3719,13 @@ impl Library {
         let drop_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let before = self.records.len();
         self.records.retain(|r| !drop_set.contains(r.id.as_str()));
+        for id in ids {
+            self.quality_by_id.remove(id);
+            self.ai_enrichment_by_id.remove(id);
+            self.shadow_tags_by_id.remove(id);
+            self.rev_links_by_id.remove(id);
+            self.c2pa_by_id.remove(id);
+        }
         let n = before - self.records.len();
         if n > 0 {
             self.reindex();
@@ -4143,11 +4370,16 @@ mod tests {
 
         let mut lib = Library::open(&lib_dir, None).unwrap();
         assert!(lib.is_cloud_synced_path, "ancestor .stfolder must be detected");
-        assert!(!lib.sync_safe_mode);
+        assert!(
+            lib.sync_safe_mode,
+            "Syncthing (.stfolder) libraries must auto-enable Sync-Safe (journal_mode=DELETE)"
+        );
         assert!(!lib.has_sync_conflict);
         assert!(lib.is_writable_state());
         assert_eq!(lib.xmp_mode, XmpMode::Off);
 
+        lib.set_sync_safe_mode(false).unwrap();
+        assert!(!lib.sync_safe_mode);
         lib.set_sync_safe_mode(true).unwrap();
         assert!(lib.sync_safe_mode);
         lib.set_xmp_mode(XmpMode::ReadWrite).unwrap();

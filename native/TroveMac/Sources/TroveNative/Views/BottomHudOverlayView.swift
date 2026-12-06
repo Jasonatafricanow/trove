@@ -594,21 +594,21 @@ private struct ZoomSliderHUD: View {
                     wallView?.setLiveZoomNormalized(Float(sliderZoomNorm), isEnded: !editing)
                 }
             )
-            .onChange(of: sliderZoomNorm) { _, next in
+            .troveOnChange(of: sliderZoomNorm) { _, next in
                 if isDragging {
                     wallView?.setLiveZoomNormalized(Float(next), isEnded: false)
                 }
             }
-            .onChange(of: liveZoomNorm) { _, _ in
+            .troveOnChange(of: liveZoomNorm) { _, _ in
                 syncSliderFromExternalState()
             }
-            .onChange(of: viewportWidth) { _, _ in
+            .troveOnChange(of: viewportWidth) { _, _ in
                 syncSliderFromExternalState()
             }
-            .onChange(of: layoutCols) { _, _ in
+            .troveOnChange(of: layoutCols) { _, _ in
                 syncSliderFromExternalState()
             }
-            .onChange(of: layoutRevision) { _, _ in
+            .troveOnChange(of: layoutRevision) { _, _ in
                 syncSliderFromExternalState()
             }
             .onAppear {

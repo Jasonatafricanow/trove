@@ -402,23 +402,38 @@ extension AppState {
         openLightbox(itemIdx: idx, highlightPersonId: highlightPersonId)
     }
 
-    func canStepLightbox(_ delta: Int) -> Bool {
+    func canStepLightbox(_ delta: Int, from currentIdx: UInt32) -> Bool {
         guard !scope.isNonWallScope,
-              let cur = lightboxItemIdx,
               let qh = queryHandle,
-              let pos = qh.pos(for: cur) else { return false }
+              let pos = qh.pos(for: currentIdx) else { return false }
         let next = pos + delta
         return next >= 0 && next < qh.total
     }
 
-    func stepLightbox(_ delta: Int) {
+    func steppedLightboxItemIndex(_ delta: Int, from currentIdx: UInt32) -> UInt32? {
         guard !scope.isNonWallScope,
-              let cur = lightboxItemIdx,
               let qh = queryHandle,
-              let pos = qh.pos(for: cur) else { return }
+              let pos = qh.pos(for: currentIdx) else { return nil }
         let nextPos = pos + delta
-        guard nextPos >= 0 && nextPos < qh.total,
-              let nextIdx = qh.itemIdx(at: nextPos) else { return }
+        guard nextPos >= 0 && nextPos < qh.total else { return nil }
+        return qh.itemIdx(at: nextPos)
+    }
+
+    func lightboxPositionText(for currentIdx: UInt32) -> String {
+        guard !scope.isNonWallScope,
+              let qh = queryHandle,
+              let pos = qh.pos(for: currentIdx) else { return "" }
+        return "\(pos + 1) / \(qh.total)"
+    }
+
+    func canStepLightbox(_ delta: Int) -> Bool {
+        guard let cur = lightboxItemIdx else { return false }
+        return canStepLightbox(delta, from: cur)
+    }
+
+    func stepLightbox(_ delta: Int) {
+        guard let cur = lightboxItemIdx,
+              let nextIdx = steppedLightboxItemIndex(delta, from: cur) else { return }
         if lightboxHighlightPersonId != nil {
             lightboxHighlightPersonId = nil
         }
@@ -427,11 +442,8 @@ extension AppState {
     }
 
     func lightboxPositionText() -> String {
-        guard !scope.isNonWallScope,
-              let cur = lightboxItemIdx,
-              let qh = queryHandle,
-              let pos = qh.pos(for: cur) else { return "" }
-        return "\(pos + 1) / \(qh.total)"
+        guard let cur = lightboxItemIdx else { return "" }
+        return lightboxPositionText(for: cur)
     }
 
     func neighborItemIndices(around itemIdx: UInt32) -> [UInt32] {
@@ -576,7 +588,7 @@ extension AppState {
             showLockedVaultBlockedToast()
             return
         }
-        var pendingCloud: [(id: String, path: String)] = []
+        var pendingCloud: [(idx: UInt32, id: String, path: String)] = []
         var openedCount = 0
         for idx in visibleTargets {
             guard let path = lib.originalPath(itemIdx: idx) ?? lib.thumbPath(itemIdx: idx), !path.isEmpty else {
@@ -588,8 +600,9 @@ extension AppState {
                 break
             }
             if cloudProvider.isDataless(path: path), let iid = lib.itemId(itemIdx: idx), !iid.isEmpty {
-                pendingCloud.append((iid, path))
+                pendingCloud.append((idx, iid, path))
             } else {
+                ExternalEditWatcher.shared.watchOpenedAsset(appState: self, itemIdx: idx, lib: lib)
                 NSWorkspace.shared.open(URL(fileURLWithPath: path))
                 openedCount += 1
             }
@@ -601,6 +614,8 @@ extension AppState {
                 for item in pendingCloud {
                     let ok = await self.hydrateItem(id: item.id)
                     if ok && self.libHandle === lib {
+                        let resolvedIdx = self.itemIndex(forItemId: item.id) ?? item.idx
+                        ExternalEditWatcher.shared.watchOpenedAsset(appState: self, itemIdx: resolvedIdx, lib: lib)
                         NSWorkspace.shared.open(URL(fileURLWithPath: item.path))
                     }
                 }
@@ -808,6 +823,40 @@ extension AppState {
     @discardableResult
     func addItemsToMoodboard(_ itemIndices: [Int], boardId: String? = nil) -> Int {
         addItemIdsToMoodboard(itemIds(forIndices: itemIndices), boardId: boardId)
+    }
+
+    /// Moves explicit item IDs (e.g. dropped onto the Sidebar Trash row) to Trash / Hidden,
+    /// strictly honoring the In-Place confirmation dialog iron law (`pendingInPlaceDeleteItems`).
+    func moveItemIdsToTrash(_ itemIds: [String]) {
+        guard let lib = libHandle else { return }
+        var uniqueIds: [String] = []
+        var seen = Set<String>()
+        for iid in itemIds where !iid.isEmpty && seen.insert(iid).inserted {
+            uniqueIds.append(iid)
+        }
+        guard !uniqueIds.isEmpty else { return }
+        guard guardWritableForLibraryMutation() else { return }
+
+        if libraryKind == .inPlaceFolder {
+            let targets: [InPlaceDeleteItem] = uniqueIds.compactMap { iid in
+                guard let idx = itemIndex(forItemId: iid) else { return nil }
+                let name = lib.itemBrief(itemIdx: idx)?.name ?? iid
+                let diskPath = lib.originalPath(itemIdx: idx)
+                return InPlaceDeleteItem(id: iid, itemIdx: idx, name: name, diskPath: diskPath)
+            }
+            guard !targets.isEmpty else { return }
+            inPlaceDeleteErrorMessage = nil
+            pendingInPlaceDeleteOnConfirmed = nil
+            pendingInPlaceDeleteItems = targets
+            return
+        }
+
+        updateItems(
+            ids: uniqueIds,
+            spec: ["isDeleted": true],
+            successToast: TroveL10n.f("sidebar.drop.trashed_fmt", fallback: "已移入废纸篓（%lld 项）", uniqueIds.count)
+        )
+        clearSelection()
     }
 
     @discardableResult
@@ -1261,5 +1310,530 @@ extension AppState {
                 showToast(toast)
             }
         }
+    }
+
+    // MARK: - v0.9.5 Action-First QuickJump, Selection Folder Move, Shelf 2.0 & Workspace Scene Presets
+
+    func openQuickJump(mode: QuickJumpLaunchMode = .standard) {
+        guard !privacyVault.isPrivacyShieldActive, libHandle != nil else { return }
+        switch mode {
+        case .standard:
+            quickJumpLaunchMode = .standard
+            showQuickJump = true
+        case .quickFileFolder:
+            guard !selectedItemIndices.isEmpty else {
+                showToast(TroveL10n.t("quickjump.v095.toast.select_before_file", fallback: "请先选中素材，再按 M 快捷归档"))
+                return
+            }
+            guard isWritable else {
+                showToast(readOnlyReasonMessage, severity: .warning)
+                return
+            }
+            quickJumpLaunchMode = .quickFileFolder
+            showQuickJump = true
+        case .quickTag:
+            guard !selectedItemIndices.isEmpty else {
+                showToast(TroveL10n.t("quickjump.v095.toast.select_before_tag", fallback: "请先选中素材，再按 T 快捷打标"))
+                return
+            }
+            guard isWritable else {
+                showToast(readOnlyReasonMessage, severity: .warning)
+                return
+            }
+            quickJumpLaunchMode = .quickTag
+            showQuickJump = true
+        }
+    }
+
+    /// Moves selected items into `folderId` (`⌥⏎` in Quick Jump): removes the active writable scope folder
+    /// (or any existing writable folders on the selected items) while adding `folderId`.
+    func moveSelectedToFolder(folderId: String) {
+        guard let lib = libHandle else { return }
+        guard guardWritableForLibraryMutation() else { return }
+        if libraryKind == .inPlaceFolder,
+           flatFolders.first(where: { $0.id == folderId })?.isPhysicalFS == true
+        {
+            showToast(
+                TroveL10n.t("libio.s2.toast.inplace_physical_readonly_move", fallback: "原位模式下磁盘物理目录为只读镜像，请归档至虚拟合集或在 Finder 中移动文件"),
+                severity: .warning
+            )
+            return
+        }
+        let ordered = orderedSelectedIndices()
+        let ids = ordered.compactMap { lib.itemId(itemIdx: $0) }.filter { !$0.isEmpty }
+        guard !ids.isEmpty else { return }
+
+        var removeFolderIds = Set<String>()
+        if let activeF = activeWritableScopeFolderId, activeF != folderId {
+            removeFolderIds.insert(activeF)
+        } else {
+            for idx in ordered {
+                guard let brief = lib.itemBrief(itemIdx: idx) else { continue }
+                for existingFid in brief.folders where existingFid != folderId {
+                    if libraryKind == .inPlaceFolder,
+                       summary.folderById[existingFid]?.isPhysicalFS == true
+                    {
+                        continue
+                    }
+                    removeFolderIds.insert(existingFid)
+                }
+            }
+        }
+        for sib in extendedMeta.siblingFolderIdsToRemove(whenAdding: folderId) where sib != folderId {
+            removeFolderIds.insert(sib)
+        }
+
+        var spec: [String: Any] = ["addFolders": [folderId]]
+        if !removeFolderIds.isEmpty {
+            spec["removeFolders"] = Array(removeFolderIds)
+        }
+        if let bp = extendedMeta.blueprint(for: folderId) {
+            if !bp.autoTags.isEmpty {
+                spec["addTags"] = bp.autoTags.map { extendedMeta.canonicalTag($0) }.filter { !$0.isEmpty }
+            }
+            if let s = bp.autoStar { spec["star"] = s }
+            if let t = bp.autoTriage {
+                extendedMeta.setTriage(t, for: ids)
+                recomputeInboxCount()
+            }
+        }
+        let targetName = summary.folderById[folderId]?.name ?? folderId
+        updateItems(
+            ids: ids,
+            spec: spec,
+            successToast: TroveL10n.f("quickjump.v095.toast.moved_to_folder", fallback: "已移动 %lld 项到「%@」", ids.count, targetName)
+        )
+    }
+
+    func removeTags(_ tags: [String], fromItemIds ids: [String]) {
+        guard guardWritableForLibraryMutation() else { return }
+        let cleaned = tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !cleaned.isEmpty, !ids.isEmpty else { return }
+        updateItems(
+            ids: ids,
+            spec: ["removeTags": cleaned],
+            successToast: TroveL10n.f("quickjump.v095.toast.tags_removed", fallback: "已移除标签 #%@", cleaned.joined(separator: ", #"))
+        )
+    }
+
+    func reorderShelfItem(id sourceId: String, before targetId: String) {
+        guard sourceId != targetId,
+              let fromIdx = shelfItemIds.firstIndex(of: sourceId),
+              let toIdx = shelfItemIds.firstIndex(of: targetId)
+        else { return }
+        var next = shelfItemIds
+        let item = next.remove(at: fromIdx)
+        let dest = fromIdx < toIdx ? toIdx : toIdx
+        let clampedDest = max(0, min(next.count, dest))
+        next.insert(item, at: clampedDest)
+        if next != shelfItemIds {
+            shelfItemIds = next
+            persistShelfItemIds()
+        }
+    }
+
+    func moveShelfItem(id itemId: String, offset: Int) {
+        guard let idx = shelfItemIds.firstIndex(of: itemId) else { return }
+        let dest = max(0, min(shelfItemIds.count - 1, idx + offset))
+        guard dest != idx else { return }
+        var next = shelfItemIds
+        let moved = next.remove(at: idx)
+        next.insert(moved, at: dest)
+        shelfItemIds = next
+        persistShelfItemIds()
+    }
+
+    /// Creates a new Moodboard laid out in exact item order (used by Drop-Shelf 2.0).
+    @discardableResult
+    func createMoodboardFromOrderedItemIds(_ itemIds: [String], suggestedName: String? = nil) -> MoodboardDoc? {
+        guard guardWritableForLibraryMutation() else { return nil }
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for iid in itemIds where !iid.isEmpty && !isItemHiddenInLockedVault(itemId: iid) && seen.insert(iid).inserted {
+            ordered.append(iid)
+        }
+        guard !ordered.isEmpty else { return nil }
+
+        let baseName = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName: String = (baseName?.isEmpty == false)
+            ? baseName!
+            : TroveL10n.f("shelf.v095.new_board_name", fallback: "暂存画板 %lld", extendedMeta.doc.moodboards.count + 1)
+
+        let cols = max(1, min(4, Int(ceil(sqrt(Double(ordered.count))))))
+        let cardW = 220.0
+        let gap = 24.0
+        var nodes: [MoodboardNode] = []
+        nodes.reserveCapacity(ordered.count)
+        var colBottomY = [Double](repeating: 48.0, count: cols)
+
+        for (i, iid) in ordered.enumerated() {
+            let col = i % cols
+            var cardH = 180.0
+            if let idx = itemIndex(forItemId: iid), let brief = libHandle?.itemBrief(itemIdx: idx),
+               let bw = brief.width, let bh = brief.height, bw > 1, bh > 1
+            {
+                let ratio = max(0.45, min(2.2, bw / bh))
+                cardH = max(110.0, min(320.0, cardW / ratio))
+            }
+            let x = 48.0 + Double(col) * (cardW + gap)
+            let y = colBottomY[col]
+            colBottomY[col] = y + cardH + gap
+            nodes.append(MoodboardNode(
+                id: "n_\(UUID().uuidString.prefix(8))",
+                itemId: iid,
+                x: x,
+                y: y,
+                w: cardW,
+                h: cardH,
+                zIndex: i + 1,
+                kind: .image
+            ))
+        }
+
+        let board = MoodboardDoc(
+            id: "mb_\(UUID().uuidString.prefix(8))",
+            name: resolvedName,
+            items: nodes
+        )
+        guard commitExtendedMeta({ extendedMeta.upsertMoodboard(board) }) else { return nil }
+        activeMoodboardId = board.id
+        setScope(.moodboards)
+        showToast(TroveL10n.f("shelf.v095.toast.board_created", fallback: "已按暂存架顺序创建情绪板「%@」（%lld 项）", resolvedName, nodes.count), severity: .success)
+        return board
+    }
+
+    // MARK: - v0.9.5 Asset Link Helper (Lineage / LUT Reference)
+
+    func createAssetLink(
+        srcId: String,
+        dstId: String,
+        linkKind: String,
+        completion: (@MainActor (Bool) -> Void)? = nil
+    ) {
+        guard !srcId.isEmpty, !dstId.isEmpty, srcId != dstId else {
+            completion?(false)
+            return
+        }
+        guard guardWritableForLibraryMutation() else {
+            completion?(false)
+            return
+        }
+        guard libraryKind != .eagleLegacy else {
+            showToast(TroveL10n.t("inspector.v095.links.legacy_unsupported", fallback: "Eagle 经典库不支持双向血缘关联，请迁移至 .trovelib 资源库"), severity: .warning)
+            completion?(false)
+            return
+        }
+        guard let lib = libHandle else {
+            completion?(false)
+            return
+        }
+        let jdir = journalDir
+        let wq = writeQueue
+        wq.async { [weak self] in
+            let res = lib.runAction(
+                name: "asset.link",
+                params: [
+                    "src_id": srcId,
+                    "dst_id": dstId,
+                    "link_kind": linkKind,
+                ],
+                dryRun: false,
+                journalDir: jdir
+            )
+            let ok = FFIJSON.isSuccess(res)
+            DispatchQueue.main.async {
+                guard let self, self.libHandle === lib else {
+                    completion?(false)
+                    return
+                }
+                if ok {
+                    self.loadPrimaryInspector(immediate: true)
+                }
+                completion?(ok)
+            }
+        }
+    }
+
+    // MARK: - v0.9.5 Workspace Scene Presets (`workflow_kv` + Eagle Legacy UserDefaults Fallback)
+
+    static var builtInWorkspacePresets: [WorkspaceScenePreset] {
+        [
+            WorkspaceScenePreset(
+                id: "builtin.darkroom_culling",
+                name: TroveL10n.t("preset.v095.darkroom_culling", fallback: "暗房挑片"),
+                icon: "camera.aperture",
+                lens: WorkspaceLens.mixedWall.rawValue,
+                layoutMode: "masonry",
+                sort: "btime_desc",
+                groupBy: GroupByMode.none.rawValue,
+                showSidebar: false,
+                showInspector: true,
+                cardMetaMode: "minimal",
+                builtIn: true,
+                updatedAtMs: 5
+            ),
+            WorkspaceScenePreset(
+                id: "builtin.video_rough_cut",
+                name: TroveL10n.t("preset.v095.video_rough_cut", fallback: "视频粗剪"),
+                icon: "film.stack",
+                lens: WorkspaceLens.videoWall.rawValue,
+                layoutMode: "masonry",
+                sort: "duration_desc",
+                groupBy: GroupByMode.none.rawValue,
+                showSidebar: true,
+                showInspector: true,
+                cardMetaMode: "detailed",
+                builtIn: true,
+                updatedAtMs: 4
+            ),
+            WorkspaceScenePreset(
+                id: "builtin.font_selection",
+                name: TroveL10n.t("preset.v095.font_selection", fallback: "字体选型"),
+                icon: "textformat.size",
+                lens: WorkspaceLens.fontTryoutWall.rawValue,
+                layoutMode: "grid",
+                sort: "name_asc",
+                groupBy: GroupByMode.none.rawValue,
+                showSidebar: true,
+                showInspector: true,
+                cardMetaMode: "standard",
+                builtIn: true,
+                updatedAtMs: 3
+            ),
+            WorkspaceScenePreset(
+                id: "builtin.sfx_audition",
+                name: TroveL10n.t("preset.v095.sfx_audition", fallback: "音效听审"),
+                icon: "waveform.path.ecg",
+                lens: WorkspaceLens.audioStrip.rawValue,
+                layoutMode: "list",
+                sort: "duration_asc",
+                groupBy: GroupByMode.none.rawValue,
+                showSidebar: true,
+                showInspector: true,
+                cardMetaMode: "standard",
+                builtIn: true,
+                updatedAtMs: 2
+            ),
+            WorkspaceScenePreset(
+                id: "builtin.minimal_gallery",
+                name: TroveL10n.t("preset.v095.minimal_gallery", fallback: "极简画廊"),
+                icon: "rectangle.inset.filled",
+                lens: WorkspaceLens.mixedWall.rawValue,
+                layoutMode: "justified",
+                sort: "btime_desc",
+                groupBy: GroupByMode.none.rawValue,
+                showSidebar: false,
+                showInspector: false,
+                cardMetaMode: "minimal",
+                builtIn: true,
+                updatedAtMs: 1
+            ),
+        ]
+    }
+
+    private var workspacePresetsDefaultsKey: String {
+        let key: String
+        if !extendedMeta.currentLibraryKey.isEmpty {
+            key = extendedMeta.currentLibraryKey
+        } else if !libraryPath.isEmpty {
+            key = TrovePaths.libraryKey(for: URL(fileURLWithPath: libraryPath))
+        } else {
+            key = "global"
+        }
+        return "trove.v095.workspacePresets.\(key)"
+    }
+
+    private func loadLegacyUserDefaultsPresets() -> [WorkspaceScenePreset] {
+        guard let data = UserDefaults.standard.data(forKey: workspacePresetsDefaultsKey),
+              let decoded = try? JSONDecoder().decode([WorkspaceScenePreset].self, from: data)
+        else { return [] }
+        return decoded.filter { !$0.builtIn }
+    }
+
+    private func saveLegacyUserDefaultsPresets(_ customPresets: [WorkspaceScenePreset]) {
+        guard shouldPersistUserPreferences else { return }
+        if let data = try? JSONEncoder().encode(customPresets.filter { !$0.builtIn }) {
+            UserDefaults.standard.set(data, forKey: workspacePresetsDefaultsKey)
+        }
+    }
+
+    func loadWorkspacePresetsForCurrentLibrary() {
+        let builtIns = Self.builtInWorkspacePresets
+        var customById: [String: WorkspaceScenePreset] = [:]
+        if let lib = libHandle, libraryKind != .eagleLegacy,
+           let fetched = lib.getWorkspacePresets()
+        {
+            for p in fetched where !p.builtIn {
+                customById[p.id] = p
+            }
+            if !canMutateManagedStore {
+                for p in loadLegacyUserDefaultsPresets() where !p.builtIn && customById[p.id] == nil {
+                    customById[p.id] = p
+                }
+            }
+        } else {
+            for p in loadLegacyUserDefaultsPresets() where !p.builtIn {
+                customById[p.id] = p
+            }
+        }
+        let sortedCustom = customById.values.sorted { lhs, rhs in
+            if lhs.updatedAtMs != rhs.updatedAtMs { return lhs.updatedAtMs > rhs.updatedAtMs }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+        let merged = builtIns + sortedCustom
+        if workspacePresets != merged {
+            workspacePresets = merged
+        }
+    }
+
+    private static func layoutModeWireString(_ mode: WallLayoutMode) -> String {
+        switch mode {
+        case .masonry: return "masonry"
+        case .grid: return "grid"
+        case .justified: return "justified"
+        case .list: return "list"
+        }
+    }
+
+    private static func parseLayoutModeWireString(_ raw: String) -> WallLayoutMode {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "grid", "1": return .grid
+        case "justified", "2": return .justified
+        case "list", "3": return .list
+        default: return .masonry
+        }
+    }
+
+    var currentCardMetaModeWireString: String {
+        if !displayOptions.showName && !displayOptions.showDimensions && !displayOptions.showFileSize {
+            return "minimal"
+        }
+        if displayOptions.showDimensions || displayOptions.showFileSize {
+            return "detailed"
+        }
+        return "standard"
+    }
+
+    func applyWorkspacePreset(_ preset: WorkspaceScenePreset) {
+        let targetLayout = Self.parseLayoutModeWireString(preset.layoutMode)
+        let targetLens = WorkspaceLens(rawValue: preset.lens) ?? .autoAdaptive
+        let targetGroupBy = GroupByMode(rawValue: preset.groupBy) ?? .none
+
+        var nextOpts = displayOptions
+        nextOpts.layoutMode = targetLayout
+        nextOpts.groupBy = targetGroupBy
+        switch preset.cardMetaMode.lowercased() {
+        case "minimal":
+            nextOpts.showName = false
+            nextOpts.showDimensions = false
+            nextOpts.showFileSize = false
+        case "detailed":
+            nextOpts.showName = true
+            nextOpts.showDimensions = true
+            nextOpts.showFileSize = true
+        default:
+            nextOpts.showName = true
+            nextOpts.showDimensions = false
+            nextOpts.showFileSize = false
+        }
+        displayOptions = nextOpts
+        saveDisplayOptionsIfAllowed()
+
+        // Parse sort string (`<field>_<asc|desc>`)
+        let sortParts = preset.sort.split(separator: "_").map(String.init)
+        if sortParts.count >= 2,
+           let dir = SortDirection(rawValue: sortParts.last ?? ""),
+           let field = SortField(rawValue: sortParts.dropLast().joined(separator: "_"))
+        {
+            videoShuffleSeed = nil
+            watchSortOverride = nil
+            sortField = field
+            sortDirection = dir
+        }
+
+        if scope.isNonWallScope {
+            setScope(.all, pushHistory: true)
+        }
+
+        let prevResolved = lensState.resolvedLens
+        lensState.setLens(targetLens, for: scope, fallbackLayoutMode: targetLayout, persist: shouldPersistUserPreferences)
+        releaseLensCachesIfExited(from: prevResolved, to: lensState.resolvedLens)
+
+        preferredSidebarVisible = preset.showSidebar
+        inspector.isPresented = preset.showInspector
+        activeWorkspacePresetId = preset.id
+
+        recordNavigationStateSnapshot(captureScrollAnchor: true)
+        runQueryAndLayout()
+        showToast(TroveL10n.f("preset.v095.toast.applied", fallback: "已切换至工作台场景「%@」", preset.name))
+    }
+
+    @discardableResult
+    func saveCurrentWorkspaceAsPreset(name: String, icon: String, showSidebar: Bool) -> WorkspaceScenePreset? {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return nil }
+        let preset = WorkspaceScenePreset(
+            id: "custom.\(UUID().uuidString.prefix(8).lowercased())",
+            name: cleanName,
+            icon: icon.isEmpty ? "square.grid.2x2" : icon,
+            lens: lensState.resolvedLens.rawValue,
+            layoutMode: Self.layoutModeWireString(layoutMode),
+            sort: "\(sortField.rawValue)_\(sortDirection.rawValue)",
+            groupBy: displayOptions.groupBy.rawValue,
+            showSidebar: showSidebar,
+            showInspector: showInspector,
+            cardMetaMode: currentCardMetaModeWireString,
+            builtIn: false,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+
+        let builtIns = Self.builtInWorkspacePresets
+        var nextCustom = workspacePresets.filter { !$0.builtIn && $0.id != preset.id }
+        nextCustom.insert(preset, at: 0)
+        workspacePresets = builtIns + nextCustom
+        activeWorkspacePresetId = preset.id
+
+        if let lib = libHandle, libraryKind != .eagleLegacy, canMutateManagedStore {
+            writeQueue.async { [weak self] in
+                let ok = lib.setWorkspacePreset(preset)
+                if !ok {
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        var existing = self.loadLegacyUserDefaultsPresets().filter { $0.id != preset.id }
+                        existing.insert(preset, at: 0)
+                        self.saveLegacyUserDefaultsPresets(existing)
+                    }
+                }
+            }
+        } else {
+            var existing = loadLegacyUserDefaultsPresets().filter { $0.id != preset.id }
+            existing.insert(preset, at: 0)
+            saveLegacyUserDefaultsPresets(existing)
+        }
+        showToast(TroveL10n.f("preset.v095.toast.saved", fallback: "已保存工作台场景「%@」", cleanName), severity: .success)
+        return preset
+    }
+
+    @discardableResult
+    func deleteWorkspacePreset(id: String) -> Bool {
+        guard let target = workspacePresets.first(where: { $0.id == id }), !target.builtIn else {
+            return false
+        }
+        workspacePresets.removeAll { $0.id == id }
+        if activeWorkspacePresetId == id {
+            activeWorkspacePresetId = nil
+        }
+
+        // Also purge any local UserDefaults fallback entry with the same ID.
+        let remainingLocal = loadLegacyUserDefaultsPresets().filter { $0.id != id }
+        saveLegacyUserDefaultsPresets(remainingLocal)
+
+        if let lib = libHandle, libraryKind != .eagleLegacy, canMutateManagedStore {
+            writeQueue.async {
+                _ = lib.deleteWorkspacePreset(id: id)
+            }
+        }
+        showToast(TroveL10n.f("preset.v095.toast.deleted", fallback: "已删除自定义场景「%@」", target.name))
+        return true
     }
 }

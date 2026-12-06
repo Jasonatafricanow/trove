@@ -418,14 +418,14 @@ pub(crate) fn action_catalog() -> &'static [ActionDef] {
             },
             ActionDef {
                 name: "export.transform",
-                doc: "把选中条目导出到库外目录（支持 original 复制及 jpeg/png/webp/heic 真实转码、max_size 等比缩放、quality、元数据剥离、色彩空间转换、原格式缩放、文件名模板与保留文件夹层级，禁止覆盖同名文件）。",
+                doc: "把选中条目导出到库外目录（支持 original 复制及 jpeg/png/webp/heic/heic10/avif/heics 16-bit/float 真保真转码、HDR Gain Map 保留、GIF/APNG/HEICS 多帧动图保留、max_size 等比缩放、quality、元数据剥离、色彩空间转换、原格式缩放、文件名模板与保留文件夹层级，禁止覆盖同名文件）。",
                 category: "files",
                 needs_write: true,
                 returns: "{exported, failed, skipped, bytes, out_dir, files, items, errors, notes}",
                 params: vec![
                     p("out_dir", "path", true, Value::Null, "库外目标目录"),
                     p("ids", "list[str]", true, Value::Null, "要导出的条目 id"),
-                    p("format", "str", false, json!("original"), "original / jpeg / png / webp / heic"),
+                    p("format", "str", false, json!("original"), "original / jpeg / png / webp / heic / heic10 / avif / heics"),
                     p("max_size", "int|None", false, Value::Null, "最长边像素上限（等比不放大）"),
                     p("quality", "int|None", false, Value::Null, "JPEG / HEIC / WebP 质量（1..=100）"),
                     p("preserve_folders", "bool", false, json!(false), "True = 按库内文件夹层级创建子目录导出"),
@@ -540,11 +540,16 @@ pub(crate) fn action_catalog() -> &'static [ActionDef] {
             },
             ActionDef {
                 name: "library.health_check",
-                doc: "执行数据库完整性、外键约束、缺失资产、托管孤儿文件与云同步冲突体检（只读）。",
+                doc: "执行数据库完整性、外键约束、缺失资产、托管孤儿文件、云同步冲突及可选增量 SHA-256 位翻转（bit-rot）体检（只读）。",
                 category: "maintenance",
                 needs_write: false,
-                returns: "{ok, integrityCheck, foreignKeyErrors, schemaVersion, assetCount, missingCount, orphanMediaCount, syncConflictFiles}",
-                params: vec![],
+                returns: "{ok, quickCheckOk, foreignKeyViolations, schemaVersion, assetCount, missingAssets, orphanMediaCount, syncConflictFiles, bitRot?}",
+                params: vec![
+                    p("verify_sha256", "bool", false, json!(false), "开启增量 SHA-256 静默位翻转（bit-rot）校验，自动跳过云端占位文件"),
+                    p("sample_limit", "int", false, json!(null), "本次抽检资产数量上限（留空或 0 表示全量校验）"),
+                    p("after_asset_id", "str", false, json!(null), "增量巡检游标（从该资产 ID 之后继续）"),
+                    p("max_bytes", "int", false, json!(null), "本次字节预算上限（可选）"),
+                ],
             },
             ActionDef {
                 name: "library.compact",

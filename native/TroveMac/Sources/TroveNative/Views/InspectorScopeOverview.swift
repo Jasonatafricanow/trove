@@ -5,6 +5,8 @@ struct InspectorScopeOverview: View {
     @ObservedObject var appState: AppState
     @ObservedObject private var faceEngine: FaceRecognitionEngine
     @ObservedObject private var aiModels: AIModelManager
+    @ObservedObject private var extendedMeta: ExtendedMetadataStore
+    @ObservedObject private var connectorStore = MoodboardConnectorStore.shared
 
     @ViewState private var isManageTagsHovered: Bool = false
     @ViewState private var isPersonFavHovered: Bool = false
@@ -19,6 +21,7 @@ struct InspectorScopeOverview: View {
         self.appState = appState
         self._faceEngine = ObservedObject(wrappedValue: appState.faceEngine)
         self._aiModels = ObservedObject(wrappedValue: appState.aiModels)
+        self._extendedMeta = ObservedObject(wrappedValue: appState.extendedMeta)
     }
 
     private var animationsEnabled: Bool {
@@ -49,6 +52,8 @@ struct InspectorScopeOverview: View {
                 peopleOverviewInspector
             } else if case .person(let personName) = appState.scope {
                 personDetailInspector(personName: personName, facets: facets)
+            } else if appState.scope == .moodboards {
+                moodboardScopeInspector
             } else {
                 standardScopeInspector(facets: facets)
             }
@@ -113,6 +118,184 @@ struct InspectorScopeOverview: View {
 
             TroveGlassDivider()
             libraryInfoSection(initiallyExpanded: true)
+        }
+    }
+
+    // MARK: - Moodboard Scope Inspector (`scope == .moodboards`)
+
+    private var moodboardScopeInspector: some View {
+        let boards = extendedMeta.doc.moodboards
+        let activeBoard: MoodboardDoc? = {
+            if let bid = appState.activeMoodboardId,
+               let hit = boards.first(where: { $0.id == bid })
+            {
+                return hit
+            }
+            return boards.first
+        }()
+        let nodes = activeBoard?.items ?? []
+        let assetCount = nodes.filter { $0.kind == .image || $0.kind == .pageExcerpt }.count
+        let annotationCount = nodes.count - assetCount
+        let lockedCount = nodes.filter(\.locked).count
+        let libKey = appState.libraryPath.isEmpty ? "" : TrovePaths.libraryKey(for: URL(fileURLWithPath: appState.libraryPath))
+        let connectorCount = (activeBoard != nil && !libKey.isEmpty)
+            ? connectorStore.connectors(forBoardId: activeBoard!.id, libKey: libKey).count
+            : 0
+
+        let subtitle: String = {
+            if boards.isEmpty {
+                return TroveL10n.t("inspector.moodboard.empty_subtitle", fallback: "尚未创建情绪板")
+            }
+            return TroveL10n.f(
+                "inspector.moodboard.subtitle_fmt",
+                fallback: "共 %lld 个画板 · 当前 %lld 项元素",
+                boards.count,
+                nodes.count
+            )
+        }()
+
+        return VStack(alignment: .leading, spacing: 15) {
+            InspectorScopeHeaderView(
+                symbol: "rectangle.3.group",
+                title: activeBoard?.name ?? TroveL10n.termMoodboard,
+                subtitle: subtitle
+            )
+            .equatable()
+
+            TroveGlassDivider()
+
+            statusAndReadOnlySection
+
+            InspectorDisclosureSection(
+                TroveL10n.t("inspector.moodboard.overview_title", fallback: "画板概览"),
+                initiallyExpanded: true,
+                animationsEnabled: animationsEnabled
+            ) {
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(spacing: 4) {
+                        inspectorMetricRow(
+                            symbol: "photo.on.rectangle.angled",
+                            label: TroveL10n.t("inspector.moodboard.asset_nodes", fallback: "素材节点"),
+                            value: TroveFormat.count(assetCount)
+                        )
+                        inspectorMetricRow(
+                            symbol: "note.text",
+                            label: TroveL10n.t("inspector.moodboard.annotation_nodes", fallback: "便签 / 分区 / 色卡"),
+                            value: TroveFormat.count(annotationCount)
+                        )
+                        inspectorMetricRow(
+                            symbol: "point.topleft.down.to.point.bottomright.curvepath",
+                            label: TroveL10n.t("inspector.moodboard.connectors", fallback: "关系连线"),
+                            value: TroveFormat.count(connectorCount)
+                        )
+                        if lockedCount > 0 {
+                            inspectorMetricRow(
+                                symbol: "lock",
+                                label: TroveL10n.t("inspector.moodboard.locked_nodes", fallback: "已锁定节点"),
+                                value: TroveFormat.count(lockedCount)
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .troveRecessedWell(cornerRadius: TroveGlassTokens.controlRadius)
+
+                    if nodes.isEmpty {
+                        Text(
+                            TroveL10n.t(
+                                "inspector.moodboard.empty_hint",
+                                fallback: "可从主画布拖入素材，或在画板内粘贴图片、右键添加便签、分区与色卡。"
+                            )
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if boards.count > 1 {
+                TroveGlassDivider()
+
+                InspectorDisclosureSection(
+                    TroveL10n.t("inspector.moodboard.boards_title", fallback: "切换画板"),
+                    initiallyExpanded: true,
+                    animationsEnabled: animationsEnabled
+                ) {
+                    VStack(spacing: 4) {
+                        ForEach(boards) { board in
+                            let isCurrent = board.id == activeBoard?.id
+                            Button {
+                                appState.activeMoodboardId = board.id
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: isCurrent ? "checkmark.circle.fill" : "rectangle.3.group")
+                                        .font(.caption)
+                                        .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+                                    Text(board.name)
+                                        .font(.caption.weight(isCurrent ? .semibold : .regular))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text(TroveFormat.count(board.items.count))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(
+                                    isCurrent ? Color.accentColor.opacity(0.12) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: TroveGlassTokens.controlRadius, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .troveNoFocusRing()
+                        }
+                    }
+                }
+            }
+
+            TroveGlassDivider()
+
+            InspectorDisclosureSection(
+                TroveL10n.t("inspector.moodboard.actions_title", fallback: "快捷操作"),
+                initiallyExpanded: true,
+                animationsEnabled: animationsEnabled
+            ) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        appState.toggleFloatingMoodboard(boardId: activeBoard?.id)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "pin")
+                                .font(.caption.weight(.semibold))
+                            Text(TroveL10n.t("inspector.moodboard.open_floating", fallback: "悬浮置顶参考板 (⌥⌘P)"))
+                                .font(.caption.weight(.medium))
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .troveRecessedWell(cornerRadius: TroveGlassTokens.controlRadius)
+                    }
+                    .buttonStyle(.plain)
+                    .troveNoFocusRing()
+
+                    Text(
+                        TroveL10n.t(
+                            "inspector.moodboard.shortcuts_hint",
+                            fallback: "画板撤销独立于素材库（⌘Z / ⇧⌘Z），支持 ⌘V 粘贴、⌘D 复制节点与方向键微调。"
+                        )
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            TroveGlassDivider()
+            libraryInfoSection(initiallyExpanded: false)
         }
     }
 

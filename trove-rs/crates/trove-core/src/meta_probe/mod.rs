@@ -3,6 +3,7 @@
 
 pub(crate) mod ai;
 pub(crate) mod audio;
+pub(crate) mod c2pa;
 pub(crate) mod creative_tools;
 pub(crate) mod design;
 pub(crate) mod doc_text;
@@ -30,6 +31,7 @@ pub use ai::{
     parse_midjourney_prompt, parse_novelai_comment,
 };
 pub use audio::{lookup_ucs_v82_cat_id, parse_ucs_from_filename, ucs_v82_category_label};
+pub use c2pa::parse_c2pa_jumbf;
 pub use image::parse_icc_profile_name;
 pub use v3::{
     attach_nfo_from_source_path, attach_nfo_to_probe, probe_ai_bytes, probe_ai_file, probe_bytes,
@@ -282,6 +284,24 @@ pub struct VideoStreamMeta {
     pub reel_name: Option<String>,
 }
 
+/// Structured C2PA Content Credentials metadata parsed from JUMBF + CBOR + COSE_Sign1.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct C2paProbeMeta {
+    pub has_c2pa: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Canonical classification: `"camera" | "ai_generated" | "edited" | "unknown"`.
+    pub digital_source_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_generator: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_at: Option<String>,
+    pub verified_chain: bool,
+}
+
 /// Combined EXIF + AI + v0.8.0/v0.9.0 universal media probe result for a single media file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -294,6 +314,8 @@ pub struct MediaMetaProbe {
     pub raw_preview_offset: Option<u64>,
     pub raw_preview_len: Option<u64>,
     pub has_c2pa: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c2pa: Option<C2paProbeMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioProbeMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +345,7 @@ impl Default for MediaMetaProbe {
             raw_preview_offset: None,
             raw_preview_len: None,
             has_c2pa: false,
+            c2pa: None,
             audio: None,
             font: None,
             model3d: None,
@@ -337,6 +360,9 @@ impl Default for MediaMetaProbe {
 
 impl MediaMetaProbe {
     pub(crate) fn finalize(mut self) -> Self {
+        if self.c2pa.as_ref().is_some_and(|c| c.has_c2pa) {
+            self.has_c2pa = true;
+        }
         if self.frame_count > 1 {
             self.media_flags |= MEDIA_FLAG_ANIMATED;
         } else {

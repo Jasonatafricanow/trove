@@ -21,6 +21,7 @@ use super::audio::{
     lookup_ucs_v82_cat_id, parse_ucs_from_filename, probe_aiff_reader, probe_caf_reader,
     probe_flac_reader, probe_mp3_reader, probe_ogg_reader, probe_wav_reader,
 };
+use super::c2pa::c2pa_meta_to_json_value;
 use super::creative_tools::{
     probe_abr_reader, probe_aco_swatch_bytes, probe_ase_swatch_bytes, probe_clr_swatch_bytes,
     probe_lut_reader, probe_procreate_brush_zip, probe_procreate_swatches_zip,
@@ -46,7 +47,10 @@ use super::spatial_3d::{
     probe_glb_reader, probe_gltf_v3, probe_mtl_v3, probe_mtlx_bytes, probe_obj_reader,
     probe_obj_v3, probe_stl_reader, probe_usdz_reader, probe_usdz_v3,
 };
-use super::{AiMeta, EmbeddedPreviewLoc, ExifMeta, MediaMetaProbe, MediaMetaProbeV3, VideoStreamMeta};
+use super::{
+    AiMeta, C2paProbeMeta, EmbeddedPreviewLoc, ExifMeta, MediaMetaProbe, MediaMetaProbeV3,
+    VideoStreamMeta,
+};
 
 fn filename_hints_vfx_overlay(file_name: Option<&str>) -> bool {
     let Some(name) = file_name else {
@@ -263,11 +267,39 @@ fn finalize_v3_probe(
     ext_low: &str,
     file_name: Option<&str>,
 ) -> MediaMetaProbeV3 {
+    if out.base.c2pa.as_ref().is_some_and(|c| c.digital_source_type == "ai_generated")
+        && out.base.ai.is_none()
+    {
+        let gen = out
+            .base
+            .c2pa
+            .as_ref()
+            .and_then(|c| c.claim_generator.clone())
+            .or_else(|| Some("c2pa_ai".to_string()));
+        out.base.ai = Some(AiMeta {
+            generator: gen,
+            ..Default::default()
+        });
+    }
+
     out.base = out.base.finalize();
 
     out.traits |= out.base.media_flags as u64;
-    if out.base.has_c2pa {
+    if out.base.has_c2pa || out.base.c2pa.is_some() {
+        out.base.has_c2pa = true;
         out.traits |= trait_bits::HAS_C2PA;
+        let c2pa_val = match out.base.c2pa.as_ref() {
+            Some(c) => c2pa_meta_to_json_value(c),
+            None => c2pa_meta_to_json_value(&C2paProbeMeta {
+                has_c2pa: true,
+                digital_source_type: "unknown".to_string(),
+                ..Default::default()
+            }),
+        };
+        let mut extra = serde_json::Map::new();
+        extra.insert("c2pa".to_string(), c2pa_val);
+        let dm = out.domain_meta.get_or_insert_with(AssetDomainMetaRow::default);
+        dm.meta_json = merge_meta_json_fields(dm.meta_json.take(), extra);
     }
 
     if ext_low == "webp"

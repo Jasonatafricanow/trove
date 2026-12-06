@@ -58,6 +58,63 @@ enum FaceClustering {
         return AICoreMLSupport.l2Normalize(acc)
     }
 
+    static func weightedCentroid(
+        rows: [Int],
+        faces: [FaceRecord],
+        vectorsByUid: [UInt64: [Float]],
+        dim: Int
+    ) -> [Float] {
+        var acc = [Float](repeating: 0, count: dim)
+        for r in rows where r >= 0 && r < faces.count {
+            let uid = faces[r].vecUid(row: r)
+            guard let vec = vectorsByUid[uid], vec.count == dim else { continue }
+            let yawAbs = abs(faces[r].yaw ?? 0)
+            let frontal = max(0.25, cos(min(yawAbs, Float.pi * 0.49)))
+            let w = max(0.05, faces[r].q * frontal)
+            for d in 0..<dim {
+                acc[d] += vec[d] * w
+            }
+        }
+        return AICoreMLSupport.l2Normalize(acc)
+    }
+
+    /// Computes cosine similarity of every active face in `pid` to the person's centroid vector
+    /// directly from partitioned Rust `mmap VecIndex` (zero full-library RAM).
+    static func centroidSimilarities(
+        forPersonId pid: String,
+        meta: FaceIndexMeta,
+        vecIndex: TroveVecIndexHandle
+    ) -> [Int: Float] {
+        let dim = meta.dim
+        guard dim > 0, meta.people.contains(where: { $0.id == pid }) else { return [:] }
+        var matchedRows: [Int] = []
+        var uids: [UInt64] = []
+        let centUid = FaceRecognitionEngine.centroidUid(forPersonId: pid)
+        uids.append(centUid)
+        for (r, f) in meta.faces.enumerated() where f.p == pid && !(f.ignored ?? false) {
+            matchedRows.append(r)
+            uids.append(f.vecUid(row: r))
+        }
+        guard !matchedRows.isEmpty else { return [:] }
+        let vecs = vecIndex.getVectorsBatch(uids: uids)
+        let centVec: [Float]
+        if let stored = vecs[centUid], stored.count == dim {
+            centVec = stored
+        } else {
+            centVec = weightedCentroid(rows: matchedRows, faces: meta.faces, vectorsByUid: vecs, dim: dim)
+        }
+        guard centVec.count == dim else { return [:] }
+        var out: [Int: Float] = [:]
+        out.reserveCapacity(matchedRows.count)
+        for r in matchedRows {
+            guard let fVec = vecs[meta.faces[r].vecUid(row: r)], fVec.count == dim else { continue }
+            var dot: Float = 0
+            vDSP_dotpr(fVec, 1, centVec, 1, &dot, vDSP_Length(dim))
+            out[r] = max(-1.0, min(1.0, dot))
+        }
+        return out
+    }
+
     /// Computes cosine similarity of every active face in `pid` to the person's centroid vector.
     /// Lower values indicate likely outliers / misclustered faces.
     static func centroidSimilarities(forPersonId pid: String, meta: FaceIndexMeta, embs: [Float]) -> [Int: Float] {
@@ -543,6 +600,172 @@ enum FaceClustering {
         } else {
             embs = []
         }
+    }
+
+    /// Rebuilds `meta.people` & `meta.assign` and updates ONLY affected person centroids inside
+    /// partitioned Rust `mmap VecIndex` (zero full-library float32 RAM allocation).
+    static func rebuildPeopleAndCentroidsInPlace(
+        meta: inout FaceIndexMeta,
+        vecIndex: TroveVecIndexHandle,
+        touchedPids: Set<String>? = nil
+    ) {
+        let F = meta.faces.count
+        let dim = meta.dim
+        let oldPids = Set(meta.people.map(\.id))
+        guard F > 0 else {
+            if !oldPids.isEmpty {
+                _ = vecIndex.removeBatch(itemUids: oldPids.map(FaceRecognitionEngine.centroidUid(forPersonId:)))
+            }
+            meta.people = []
+            meta.assign = [:]
+            return
+        }
+
+        var groups: [String: [Int]] = [:]
+        for i in 0..<F {
+            meta.faces[i].cover = nil
+            if !(meta.faces[i].ignored ?? false), !meta.faces[i].p.isEmpty {
+                groups[meta.faces[i].p, default: []].append(i)
+            }
+        }
+
+        let oldById = Dictionary(uniqueKeysWithValues: meta.people.map { ($0.id, $0) })
+        var nextPeople: [FacePersonRecord] = []
+        var pidsNeedingCentroid: [(pid: String, rows: [Int])] = []
+
+        for (pid, rows) in groups.sorted(by: { $0.value.count > $1.value.count }) {
+            let old = oldById[pid]
+            let cover: Int = {
+                if let prevCov = old?.cover, rows.contains(prevCov) { return prevCov }
+                return rows.max { coverScore(for: meta.faces[$0]) < coverScore(for: meta.faces[$1]) } ?? rows[0]
+            }()
+            meta.faces[cover].cover = true
+            let shouldRecompute = (touchedPids == nil) || (touchedPids?.contains(pid) == true) || (old == nil)
+            if shouldRecompute {
+                pidsNeedingCentroid.append((pid, rows))
+            }
+            nextPeople.append(FacePersonRecord(
+                id: pid,
+                name: old?.name ?? "",
+                seq: old?.seq ?? (nextPeople.count + 1),
+                n: rows.count,
+                row: F + nextPeople.count,
+                cover: cover,
+                favorite: old?.favorite,
+                hidden: old?.hidden
+            ))
+        }
+
+        meta.people = nextPeople
+        meta.assign = buildAssignMap(items: meta.items, faces: meta.faces)
+
+        let nextPidSet = Set(nextPeople.map(\.id))
+        let removedPids = oldPids.subtracting(nextPidSet)
+        if !removedPids.isEmpty {
+            _ = vecIndex.removeBatch(itemUids: removedPids.map(FaceRecognitionEngine.centroidUid(forPersonId:)))
+        }
+
+        guard dim > 0, !pidsNeedingCentroid.isEmpty else { return }
+        var fetchUids: [UInt64] = []
+        for (_, rows) in pidsNeedingCentroid {
+            for r in rows { fetchUids.append(meta.faces[r].vecUid(row: r)) }
+        }
+        let faceVecs = vecIndex.getVectorsBatch(uids: fetchUids)
+        var upsertUids: [UInt64] = []
+        var upsertFlat: [Float] = []
+        upsertUids.reserveCapacity(pidsNeedingCentroid.count)
+        upsertFlat.reserveCapacity(pidsNeedingCentroid.count * dim)
+        for (pid, rows) in pidsNeedingCentroid {
+            let cent = weightedCentroid(rows: rows, faces: meta.faces, vectorsByUid: faceVecs, dim: dim)
+            if cent.count == dim {
+                upsertUids.append(FaceRecognitionEngine.centroidUid(forPersonId: pid))
+                upsertFlat.append(contentsOf: cent)
+            }
+        }
+        if !upsertUids.isEmpty {
+            _ = vecIndex.upsertBatch(itemUids: upsertUids, vectorsFlat: upsertFlat)
+        }
+    }
+
+    /// Computes person merge suggestions by loading ONLY active person centroids from Rust `mmap VecIndex`.
+    static func computeMergeSuggestions(
+        meta: FaceIndexMeta,
+        vecIndex: TroveVecIndexHandle
+    ) -> [FaceMergeSuggestion] {
+        let dim = meta.dim
+        let active = meta.people.filter { !($0.hidden ?? false) && $0.n > 0 }
+        guard active.count >= 2, dim > 0 else { return [] }
+
+        let centroidUids = active.map { FaceRecognitionEngine.centroidUid(forPersonId: $0.id) }
+        let centMap = vecIndex.getVectorsBatch(uids: centroidUids)
+
+        var validPeople: [FacePersonRecord] = []
+        var cMat: [Float] = []
+        validPeople.reserveCapacity(active.count)
+        cMat.reserveCapacity(active.count * dim)
+        for (p, uid) in zip(active, centroidUids) {
+            if let v = centMap[uid], v.count == dim {
+                validPeople.append(p)
+                cMat.append(contentsOf: v)
+            }
+        }
+        let pCount = validPeople.count
+        guard pCount >= 2 else { return [] }
+
+        let dismissed = Set(meta.dismissedMerges ?? [])
+        let lowSim = max(0.36, meta.clusterThreshold - 0.10)
+        let highSim = meta.clusterThreshold + 0.05
+
+        var cMatT = [Float](repeating: 0, count: dim * pCount)
+        cMat.withUnsafeBufferPointer { src in
+            cMatT.withUnsafeMutableBufferPointer { dst in
+                vDSP_mtrans(src.baseAddress!, 1, dst.baseAddress!, 1, vDSP_Length(dim), vDSP_Length(pCount))
+            }
+        }
+
+        var suggestions: [FaceMergeSuggestion] = []
+        let blockRows = 256
+        var simBlock = [Float](repeating: 0, count: min(blockRows, pCount) * pCount)
+        var rowBlock = 0
+        while rowBlock < pCount {
+            let bLen = min(blockRows, pCount - rowBlock)
+            cMat.withUnsafeBufferPointer { aPtr in
+                cMatT.withUnsafeBufferPointer { bPtr in
+                    simBlock.withUnsafeMutableBufferPointer { cPtr in
+                        vDSP_mmul(
+                            aPtr.baseAddress!.advanced(by: rowBlock * dim),
+                            1,
+                            bPtr.baseAddress!,
+                            1,
+                            cPtr.baseAddress!,
+                            1,
+                            vDSP_Length(bLen),
+                            vDSP_Length(pCount),
+                            vDSP_Length(dim)
+                        )
+                    }
+                }
+            }
+            for li in 0..<bLen {
+                let i = rowBlock + li
+                let a = validPeople[i]
+                let base = li * pCount
+                for j in (i + 1)..<pCount {
+                    let dot = simBlock[base + j]
+                    if dot >= lowSim && dot < highSim {
+                        let b = validPeople[j]
+                        let pairKey = a.id < b.id ? "\(a.id)|\(b.id)" : "\(b.id)|\(a.id)"
+                        if !dismissed.contains(pairKey) {
+                            suggestions.append(FaceMergeSuggestion(pidA: a.id, pidB: b.id, similarity: dot))
+                        }
+                    }
+                }
+            }
+            rowBlock += bLen
+        }
+
+        suggestions.sort { $0.similarity > $1.similarity }
+        return Array(suggestions.prefix(12))
     }
 
     static func computeMergeSuggestions(meta: FaceIndexMeta, embs: [Float]) -> [FaceMergeSuggestion] {

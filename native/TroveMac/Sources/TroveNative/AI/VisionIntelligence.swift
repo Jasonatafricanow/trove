@@ -746,7 +746,7 @@ final class VisionIntelligence: ObservableObject {
         scheduler.registerTask(
             id: taskId,
             kind: .featurePrint,
-            title: "构建离线视觉特征 (Rev 2)",
+            title: "构建离线视觉特征 (\(FeaturePrintBinaryStore.revisionDisplayLabel))",
             detail: "正在扫描素材…",
             total: 0
         ) { [weak self] in
@@ -975,11 +975,12 @@ final class VisionIntelligence: ObservableObject {
         }
     }
 
-    /// Explicitly locks `VNGenerateImageFeaturePrintRequestRevision2` (consistent across macOS updates).
+    /// Locks `VNGenerateImageFeaturePrintRequestRevision2` on macOS 14+ and falls back to
+    /// `VNGenerateImageFeaturePrintRequestRevision1` on macOS 13 (consistent per OS revision).
     nonisolated static func computeFeaturePrintSync(imagePath: String) -> VNFeaturePrintObservation? {
         guard let cgImg = AICoreMLSupport.loadCGImage(path: imagePath, maxSide: 512) else { return nil }
         let req = VNGenerateImageFeaturePrintRequest()
-        req.revision = VNGenerateImageFeaturePrintRequestRevision2
+        req.revision = FeaturePrintBinaryStore.targetRevision
         let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
         do {
             try handler.perform([req])

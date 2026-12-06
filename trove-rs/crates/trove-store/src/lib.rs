@@ -14,6 +14,7 @@ pub mod compound_reconcile;
 mod conflict_merge;
 pub mod inplace;
 pub mod read;
+pub mod revisions;
 pub mod schema;
 pub mod tx;
 pub mod undo;
@@ -43,9 +44,13 @@ pub use compound::{
     PBR_SLOT_OPACITY, PBR_SLOT_ROUGHNESS, PBR_STRONG_PHYSICAL_MASK,
 };
 pub use compound_reconcile::{
-    promote_primary_if_needed_in_tx, reconcile_dirs_in_tx, upsert_audio_waveform_in_tx,
+    is_managed_shard_dir, managed_source_context_for_dir, merge_source_context_into_extra_json,
+    parse_source_context_from_extra, promote_primary_if_needed_in_tx, reconcile_dirs_in_tx,
+    resolve_managed_logical_dir_and_stem, strip_managed_id_prefix, upsert_audio_waveform_in_tx,
     upsert_text_segments_in_tx, AudioWaveformPayload, CompoundReconcileReport, TextSegmentPayload,
+    EXTRA_KEY_SOURCE_CONTEXT, EXTRA_KEY_SOURCE_STEM,
 };
+pub use conflict_merge::SYNC_TOMBSTONES_SECTION;
 pub use inplace::{
     basic_file_probe, find_inplace_registry_entry, inplace_attachments_dir, inplace_catalog_path,
     inplace_registry_path, is_asset_package_dir, is_default_ignored_name, is_package_bundle_dir,
@@ -63,6 +68,11 @@ pub use read::{
     ExclusiveFolderGroupRow, FolderPrivacyFlags, FolderRow, InPlaceRootRow, MoodboardNodeRow,
     MoodboardRow, PersonRow, SavedFilterRow, SmartFolderRow, StackRow, StoreMetaSnapshot,
     StoreProjection, TagGroupRow, TagRow, WatchStat,
+};
+pub use revisions::{
+    revision_media_rel_path, CreateRevisionRequest, CreateRevisionResult, DeleteRevisionRequest,
+    DeleteRevisionResult, RestoreRevisionRequest, RestoreRevisionResult, RevisionEntry,
+    RevisionListResult, REVISION_MEMBER_ROLE,
 };
 pub use schema::{
     apply_connection_pragmas, default_backups_dir, init_or_validate_schema,
@@ -702,6 +712,224 @@ pub fn managed_media_rel_path(asset_id: &str, name: &str, ext: &str) -> String {
     }
 }
 
+/// Fixed prefix size (8 KiB) hashed into `assets.content_prefix_sha1`.
+pub const CAS_PREFIX_BYTES: usize = 8192;
+
+/// Streaming file I/O buffer size (64 KiB constant memory).
+pub const STREAM_IO_BUF_BYTES: usize = 64 * 1024;
+
+/// Format raw bytes as lowercase hexadecimal.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Zero-dependency, constant-memory streaming FIPS 180-4 SHA-256 hasher.
+#[derive(Clone)]
+pub struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256Hasher {
+    const INIT: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            state: Self::INIT,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let o = i * 4;
+            w[i] = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = data.len().min(need);
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                Self::compress(&mut self.state, &blk);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut blk = [0u8; 64];
+            blk.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let blk = self.buf;
+            Self::compress(&mut self.state, &blk);
+            self.buf.fill(0);
+        } else {
+            self.buf[self.buf_len..56].fill(0);
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let blk = self.buf;
+        Self::compress(&mut self.state, &blk);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Compute SHA-256 digest of an in-memory slice.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256Hasher::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Compute SHA-256 digest of a regular local file in 64 KiB streaming chunks.
+pub fn sha256_file_streaming(path: &Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Read as _;
+    let mut f = fs::File::open(path)?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; STREAM_IO_BUF_BYTES];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// Compute `(content_prefix_sha1[20], content_sha256[32])` in a single 64 KiB streaming pass.
+///
+/// Safety guarantees:
+/// - Immediately returns `Ok(None)` for cloud-evicted (`SF_DATALESS` or `.icloud`) placeholders
+///   without opening the file (never triggers iCloud download).
+/// - Returns `Ok(None)` for non-regular files (directories, packages, sockets).
+pub fn compute_cas_hashes_streaming(path: &Path) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    use std::io::Read as _;
+    if is_cloud_evicted_path(path) {
+        return Ok(None);
+    }
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mut f = fs::File::open(path)?;
+    let mut prefix_sha1 = Sha1::new();
+    let mut full_sha256 = Sha256Hasher::new();
+    let mut prefix_rem = CAS_PREFIX_BYTES;
+    let mut buf = vec![0u8; STREAM_IO_BUF_BYTES];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if prefix_rem > 0 {
+            let take = n.min(prefix_rem);
+            prefix_sha1.update(&buf[..take]);
+            prefix_rem -= take;
+        }
+        full_sha256.update(&buf[..n]);
+    }
+    let p_digest = prefix_sha1.finalize().to_vec();
+    let s_digest = full_sha256.finalize().to_vec();
+    Ok(Some((p_digest, s_digest)))
+}
+
 pub(crate) fn write_atomic_bytes(path: &Path, data: &[u8]) -> StoreResult<()> {
     let parent = path
         .parent()
@@ -1017,12 +1245,19 @@ fn path_cloud_provider_heuristic(path: &Path) -> Option<&'static str> {
                 if provider_dir.contains("pcloud") {
                     return Some("pcloud");
                 }
+                if provider_dir.contains("mega") {
+                    return Some("mega");
+                }
+                if provider_dir.contains("nextcloud") || provider_dir.contains("owncloud") {
+                    return Some("nextcloud");
+                }
             }
             return Some("cloud_storage");
         }
     }
 
-    // 2. Well-known cloud sync root folder names (Dropbox, OneDrive, Google Drive, iCloud Drive, etc.)
+    // 2. Well-known cloud sync root folder names (Dropbox, OneDrive, Google Drive, iCloud Drive,
+    //    Box, pCloud, MEGA, Nextcloud/ownCloud, Nutstore/坚果云, etc.)
     for c in &comps {
         if c == "icloud drive" {
             return Some("icloud");
@@ -1036,11 +1271,17 @@ fn path_cloud_provider_heuristic(path: &Path) -> Option<&'static str> {
         if c == "google drive" {
             return Some("google_drive");
         }
-        if c == "box sync" {
+        if c == "box sync" || c == "box drive" {
             return Some("box");
         }
-        if c == "pcloud drive" {
+        if c == "pcloud drive" || c == "pcloud" {
             return Some("pcloud");
+        }
+        if c == "mega" || c == "megasync" || c == "mega drive" {
+            return Some("mega");
+        }
+        if c == "nextcloud" || c.starts_with("nextcloud ") || c == "owncloud" {
+            return Some("nextcloud");
         }
         if c == "nutstore" || c == "坚果云" {
             return Some("nutstore");
@@ -1275,7 +1516,9 @@ impl Store {
     }
 
     /// Create a brand-new Managed `.trovelib` package at `path` with optional explicit `sync_safe_mode`.
-    /// When `sync_safe_mode` is `None`, auto-enables Sync-Safe Mode iff `cloud_provider_for_path(path) == Some("icloud")`.
+    /// When `sync_safe_mode` is `None`, auto-enables Sync-Safe Mode (`journal_mode=DELETE`) for ALL
+    /// recognized cloud-synced directories (iCloud, Dropbox, OneDrive, Google Drive, Syncthing,
+    /// Box, pCloud, MEGA, Nextcloud, Nutstore/坚果云, macOS CloudStorage).
     pub fn create_managed_with_options(
         path: &Path,
         name: &str,
@@ -1359,11 +1602,16 @@ impl Store {
         };
         store.seed_library_meta(&library_id, StoreMode::Managed, &display_name, created_at)?;
         let effective_sync_safe = sync_safe_mode.unwrap_or_else(|| {
-            cloud_provider_for_path(path) == Some("icloud")
-                || cloud_provider_for_path(&canon_root) == Some("icloud")
+            is_cloud_synced_path(path) || is_cloud_synced_path(&canon_root)
         });
         if effective_sync_safe {
             store.set_sync_safe_mode(true)?;
+        } else if sync_safe_mode == Some(false) {
+            store.conn.execute(
+                "INSERT INTO library_meta (key, value) VALUES ('sync_safe_mode_explicit', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
         }
         store.refresh_file_fingerprint();
         Ok(store)
@@ -1441,6 +1689,9 @@ impl Store {
         let cc = read_sqlite_change_counter(&canon_db);
         let dv = query_data_version(&conn);
 
+        let sync_safe_explicit = meta
+            .get("sync_safe_mode_explicit")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let mut store = Self {
             conn,
             mode: StoreMode::Managed,
@@ -1468,6 +1719,15 @@ impl Store {
             quarantine_roots: Vec::new(),
         };
         if store.is_writable() {
+            // Auto-upgrade to Sync-Safe (`DELETE`) if a WAL library was moved into any cloud-synced
+            // folder (Dropbox/OneDrive/Google Drive/Syncthing/iCloud/Box/pCloud/MEGA/Nextcloud/坚果云),
+            // unless the user explicitly opted out (`sync_safe_mode_explicit == '1'`).
+            if !store.sync_safe_mode
+                && !sync_safe_explicit
+                && (is_cloud_synced_path(path) || is_cloud_synced_path(&store.root_dir))
+            {
+                store.set_sync_safe_mode(true)?;
+            }
             let _ = store.maybe_ensure_fts_index();
             store.refresh_file_fingerprint();
         }
@@ -1543,11 +1803,12 @@ impl Store {
             })
             .unwrap_or_else(|| "In-Place Folder".to_string());
 
-        let mut conflict_dirs: Vec<&Path> = vec![canon_root.as_path()];
-        if let Some(db_parent) = db_path.parent() {
-            conflict_dirs.push(db_parent);
-        }
-        let conflicts = scan_sync_conflicts_in_dirs(&conflict_dirs);
+        // In-Place iron law: NEVER scan the user's original directory (`canon_root`) for cloud
+        // sync conflicts; only inspect the out-of-library `STATE_DIR/inplace/<id>/` catalog dir.
+        let conflicts = db_path
+            .parent()
+            .map(scan_sync_conflict_files)
+            .unwrap_or_default();
 
         if !conflicts.is_empty() && db_path.is_file() {
             let conn = open_connection_conflict_readonly(db_path)?;
@@ -1899,6 +2160,11 @@ impl Store {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![val],
             )?;
+            self.conn.execute(
+                "INSERT INTO library_meta (key, value) VALUES ('sync_safe_mode_explicit', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
         }
         self.sync_safe_mode = enabled;
         self.refresh_file_fingerprint();
@@ -2051,6 +2317,15 @@ impl Store {
     }
 
     fn conflict_scan_dirs(&self) -> Vec<PathBuf> {
+        if self.mode == StoreMode::InPlace {
+            // In-Place iron law: NEVER scan or mutate files inside `self.root_dir`;
+            // only scan the out-of-library `STATE_DIR/inplace/<id>/` catalog directory.
+            return self
+                .db_path
+                .parent()
+                .map(|p| vec![p.to_path_buf()])
+                .unwrap_or_default();
+        }
         let mut dirs = Vec::with_capacity(2);
         dirs.push(self.root_dir.clone());
         if let Some(p) = self.db_path.parent() {
@@ -3003,9 +3278,111 @@ impl Store {
         Ok(deleted > 0)
     }
 
+    /// Load indexed CAS hashes (`content_prefix_sha1` 20B and `content_sha256` 32B) in one
+    /// sequential scan for O(1) exact duplicate detection (including cloud-evicted assets).
+    pub fn load_asset_cas_hashes(&self, min_size: u64) -> StoreResult<HashMap<String, AssetCasHash>> {
+        let min_sz_i64 = min_size.min(i64::MAX as u64) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, content_prefix_sha1, content_sha256
+             FROM assets
+             WHERE size_bytes >= ?1
+               AND (content_prefix_sha1 IS NOT NULL OR content_sha256 IS NOT NULL)",
+        )?;
+        let mut rows = stmt.query(params![min_sz_i64])?;
+        let mut out = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let pref = r
+                .get::<_, Option<Vec<u8>>>(1)?
+                .filter(|b| b.len() == 20);
+            let sha = r
+                .get::<_, Option<Vec<u8>>>(2)?
+                .filter(|b| b.len() == 32);
+            if pref.is_some() || sha.is_some() {
+                out.insert(
+                    id,
+                    AssetCasHash {
+                        prefix_sha1: pref,
+                        sha256: sha,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Persist computed `content_prefix_sha1` / `content_sha256` onto an asset row (non-undo metadata).
+    pub fn update_asset_cas_hashes(
+        &mut self,
+        asset_id: &str,
+        prefix_sha1: Option<&[u8]>,
+        sha256: Option<&[u8]>,
+    ) -> StoreResult<bool> {
+        self.ensure_not_conflicted()?;
+        if !self.is_writable() {
+            return Err(StoreError::InvalidArgument(
+                "refusing CAS hash write on read-only store".into(),
+            ));
+        }
+        let changed = self.conn.execute(
+            "UPDATE assets
+             SET content_prefix_sha1 = COALESCE(?1, content_prefix_sha1),
+                 content_sha256 = COALESCE(?2, content_sha256)
+             WHERE id = ?3",
+            params![prefix_sha1, sha256, asset_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Record durable deletion tombstones (`(kind, id)` e.g. `("asset", "A1")`) in
+    /// `workflow_kv(section = 'sync_tombstones')` so cloud conflict merges never resurrect
+    /// permanently deleted entities even after `undo_log` compaction.
+    pub fn record_sync_tombstones(
+        &mut self,
+        entries: &[(&str, &str)],
+        deleted_at_ms: i64,
+    ) -> StoreResult<usize> {
+        if entries.is_empty() || !self.is_writable() || self.has_sync_conflict() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut ups = tx.prepare_cached(
+            "INSERT INTO workflow_kv (section, key, value_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(section, key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.updated_at_ms >= workflow_kv.updated_at_ms",
+        )?;
+        let mut written = 0usize;
+        for &(kind, id) in entries {
+            let k = kind.trim();
+            let i = id.trim();
+            if k.is_empty() || i.is_empty() {
+                continue;
+            }
+            let key = format!("{k}:{i}");
+            let val = serde_json::json!({ "kind": k, "deletedAtMs": deleted_at_ms }).to_string();
+            written += ups.execute(params![SYNC_TOMBSTONES_SECTION, key, val, deleted_at_ms])?;
+        }
+        drop(ups);
+        tx.commit()?;
+        Ok(written)
+    }
+
     /// Run full catalog integrity & health check (`PRAGMA quick_check`, `foreign_key_check`,
     /// orphan media scan, undo_log footprint, DB size & freelist stats).
     pub fn health_check(&self) -> StoreResult<HealthCheckReport> {
+        self.health_check_ex(None)
+    }
+
+    /// Run catalog integrity & health check with optional incremental SHA-256 bit-rot verification.
+    pub fn health_check_ex(
+        &self,
+        bit_rot_opts: Option<&BitRotCheckOptions>,
+    ) -> StoreResult<HealthCheckReport> {
         let mut quick_check_messages = Vec::new();
         {
             let mut stmt = self.conn.prepare("PRAGMA quick_check;")?;
@@ -3093,8 +3470,17 @@ impl Store {
             .map(|m| m.len())
             .unwrap_or((page_count.max(0) as u64) * (page_size.max(0) as u64));
 
+        let bit_rot = match bit_rot_opts {
+            Some(opts) if opts.verify_sha256 => Some(self.run_bit_rot_check(opts)?),
+            _ => None,
+        };
+        let bit_rot_ok = bit_rot.as_ref().is_none_or(|br| br.corrupted.is_empty());
+
         Ok(HealthCheckReport {
-            ok: quick_check_messages.is_empty() && fk_violations == 0 && self.sync_conflict_files.is_empty(),
+            ok: quick_check_messages.is_empty()
+                && fk_violations == 0
+                && self.sync_conflict_files.is_empty()
+                && bit_rot_ok,
             schema_version,
             quick_check_ok: quick_check_messages.is_empty(),
             quick_check_messages,
@@ -3110,7 +3496,124 @@ impl Store {
             fts_enabled: self.fts_enabled,
             sync_safe_mode: self.sync_safe_mode,
             sync_conflict_files: self.sync_conflict_files.clone(),
+            bit_rot,
         })
+    }
+
+    /// Incrementally verify stored `content_sha256` against on-disk bytes in 64 KiB streaming chunks
+    /// to detect silent bit-rot while never opening cloud-evicted (`SF_DATALESS` / `.icloud`) files.
+    fn run_bit_rot_check(&self, opts: &BitRotCheckOptions) -> StoreResult<BitRotCheckReport> {
+        let mut rep = BitRotCheckReport {
+            enabled: true,
+            completed_full_pass: true,
+            ..Default::default()
+        };
+        let limit = opts.sample_limit.filter(|&n| n > 0);
+        let max_bytes = opts.max_bytes.filter(|&n| n > 0);
+        let cursor = opts
+            .after_asset_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut rows_vec: Vec<(String, String, String, i64, Option<Vec<u8>>)> = Vec::new();
+        {
+            if let Some(after) = cursor {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, root_id, rel_path, size_bytes, content_sha256
+                     FROM assets
+                     WHERE is_deleted = 0 AND is_missing = 0 AND root_id != 'virtual' AND id > ?1
+                     ORDER BY id ASC",
+                )?;
+                let mut rows = stmt.query(params![after])?;
+                while let Some(r) = rows.next()? {
+                    rows_vec.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?));
+                }
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, root_id, rel_path, size_bytes, content_sha256
+                     FROM assets
+                     WHERE is_deleted = 0 AND is_missing = 0 AND root_id != 'virtual'
+                     ORDER BY id ASC",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    rows_vec.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?));
+                }
+            }
+        }
+
+        let mut last_processed_id: Option<String> = None;
+        for (id, root_id, rel_path, expected_size, expected_sha_opt) in rows_vec {
+            let Some(expected_sha) = expected_sha_opt.filter(|b| b.len() == 32) else {
+                rep.skipped_no_hash += 1;
+                continue;
+            };
+            if let Some(lim) = limit {
+                if rep.checked >= lim {
+                    rep.completed_full_pass = false;
+                    rep.next_cursor_asset_id = last_processed_id;
+                    break;
+                }
+            }
+            if let Some(budget) = max_bytes {
+                if rep.checked > 0 && rep.bytes_verified >= budget {
+                    rep.completed_full_pass = false;
+                    rep.next_cursor_asset_id = last_processed_id;
+                    break;
+                }
+            }
+            let Ok(abs_path) = self.resolve_asset_abs_path(&root_id, &rel_path) else {
+                rep.missing_on_disk += 1;
+                last_processed_id = Some(id);
+                continue;
+            };
+            if is_cloud_evicted_path(&abs_path) {
+                rep.skipped_cloud_evicted += 1;
+                last_processed_id = Some(id);
+                continue;
+            }
+            let meta = match fs::metadata(&abs_path) {
+                Ok(m) => m,
+                Err(_) => {
+                    rep.missing_on_disk += 1;
+                    last_processed_id = Some(id);
+                    continue;
+                }
+            };
+            if !meta.is_file() {
+                last_processed_id = Some(id);
+                continue;
+            }
+            let actual_size = meta.len();
+            match sha256_file_streaming(&abs_path) {
+                Ok(actual_sha) => {
+                    rep.checked += 1;
+                    rep.bytes_verified = rep.bytes_verified.saturating_add(actual_size);
+                    if actual_sha.as_slice() == expected_sha.as_slice() {
+                        rep.passed += 1;
+                    } else {
+                        rep.corrupted.push(BitRotCorruptedItem {
+                            asset_id: id.clone(),
+                            rel_path,
+                            expected_sha256: hex_lower(&expected_sha),
+                            actual_sha256: hex_lower(&actual_sha),
+                            expected_size,
+                            actual_size,
+                        });
+                    }
+                }
+                Err(_) => {
+                    rep.missing_on_disk += 1;
+                }
+            }
+            last_processed_id = Some(id);
+        }
+
+        if rep.completed_full_pass {
+            rep.next_cursor_asset_id = None;
+        }
+        Ok(rep)
     }
 
     /// Compact and optimize the catalog database (prune `undo_log`, `PRAGMA optimize`, WAL truncate, `VACUUM`).
@@ -3239,17 +3742,19 @@ impl Store {
         Self::inspect_sync_conflicts_ex(&[lib_dir], &lib_dir.join("catalog.sqlite"), &[])
     }
 
-    /// Extended conflict inspection across one or more `scan_dirs` (e.g. BOTH In-Place `root_dir`
-    /// and out-of-library `db_path.parent()`) plus optional external conflict DB paths staged from
+    /// Extended conflict inspection across one or more `scan_dirs` (strictly excluding user
+    /// In-Place mount roots — for In-Place libraries ONLY the out-of-library `primary_db.parent()`
+    /// catalog directory is ever scanned) plus optional external conflict DB paths staged from
     /// macOS `NSFileVersion` (`extra_conflict_paths`).
     pub fn inspect_sync_conflicts_ex(
         scan_dirs: &[&Path],
         primary_db: &Path,
         extra_conflict_paths: &[PathBuf],
     ) -> StoreResult<ConflictInspectReport> {
+        let effective_scan_dirs = filter_conflict_scan_dirs(scan_dirs, primary_db);
         let mut fs_entries: Vec<(String, PathBuf)> = Vec::new();
         let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        for dir in scan_dirs {
+        for dir in &effective_scan_dirs {
             for rel in scan_sync_conflict_files(dir) {
                 let abs = dir.join(&rel);
                 let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
@@ -3409,9 +3914,10 @@ impl Store {
             )));
         }
 
+        let effective_scan_dirs = filter_conflict_scan_dirs(scan_dirs, primary_db);
         let mut fs_entries: Vec<(String, PathBuf)> = Vec::new();
         let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        for dir in scan_dirs {
+        for dir in &effective_scan_dirs {
             for rel in scan_sync_conflict_files(dir) {
                 let abs = dir.join(&rel);
                 let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
@@ -3659,7 +4165,7 @@ impl Store {
             }
         }
 
-        let remaining_conflicts = scan_sync_conflicts_in_dirs(scan_dirs);
+        let remaining_conflicts = scan_sync_conflicts_in_dirs(&effective_scan_dirs);
         Ok(ConflictResolveReport {
             strategy: strat,
             archived_files,
@@ -3669,6 +4175,40 @@ impl Store {
             remaining_conflicts,
         })
     }
+}
+
+fn is_inplace_catalog_db(primary_db: &Path) -> bool {
+    if !primary_db.is_file() || is_cloud_evicted_path(primary_db) {
+        return false;
+    }
+    let Ok(conn) = Connection::open_with_flags(primary_db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return false;
+    };
+    let mode: Option<String> = conn
+        .query_row(
+            "SELECT value FROM library_meta WHERE key = 'mode'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    mode.as_deref().is_some_and(|m| {
+        m.eq_ignore_ascii_case(StoreMode::InPlace.as_str())
+            || m.eq_ignore_ascii_case("in_place")
+            || m.eq_ignore_ascii_case("in-place")
+    })
+}
+
+/// Defense-in-depth boundary guard: for In-Place catalogs (`library_meta.mode = 'in_place'`),
+/// restrict conflict scanning & archival strictly to the out-of-library `primary_db.parent()`
+/// directory (`STATE_DIR/inplace/<id>/`), ensuring `inspect_sync_conflicts_ex` and
+/// `resolve_sync_conflicts_ex` NEVER scan, rename, or remove files inside the user's mounted folder.
+fn filter_conflict_scan_dirs<'a>(scan_dirs: &[&'a Path], primary_db: &'a Path) -> Vec<&'a Path> {
+    if is_inplace_catalog_db(primary_db) {
+        return primary_db.parent().into_iter().collect();
+    }
+    scan_dirs.to_vec()
 }
 
 fn is_sqlite_conflict_db_path(rel_or_name: &str) -> bool {
@@ -3711,6 +4251,56 @@ fn load_conflict_asset_summary_map(conn: &Connection) -> StoreResult<HashMap<Str
     Ok(map)
 }
 
+/// Indexed CAS hashes loaded from `assets.{content_prefix_sha1, content_sha256}`.
+#[derive(Debug, Clone, Default)]
+pub struct AssetCasHash {
+    pub prefix_sha1: Option<Vec<u8>>,
+    pub sha256: Option<Vec<u8>>,
+}
+
+/// Optional incremental SHA-256 bit-rot verification controls for `Store::health_check_ex`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BitRotCheckOptions {
+    #[serde(default, alias = "verify_sha256")]
+    pub verify_sha256: bool,
+    #[serde(default, alias = "sample_limit")]
+    pub sample_limit: Option<usize>,
+    #[serde(default, alias = "after_asset_id")]
+    pub after_asset_id: Option<String>,
+    #[serde(default, alias = "max_bytes")]
+    pub max_bytes: Option<u64>,
+}
+
+/// One asset whose on-disk SHA-256 diverged from the stored `assets.content_sha256`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BitRotCorruptedItem {
+    pub asset_id: String,
+    pub rel_path: String,
+    pub expected_sha256: String,
+    pub actual_sha256: String,
+    pub expected_size: i64,
+    pub actual_size: u64,
+}
+
+/// Incremental SHA-256 bit-rot verification summary embedded in `HealthCheckReport`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BitRotCheckReport {
+    pub enabled: bool,
+    pub checked: usize,
+    pub passed: usize,
+    pub corrupted: Vec<BitRotCorruptedItem>,
+    pub missing_on_disk: usize,
+    pub skipped_cloud_evicted: usize,
+    pub skipped_no_hash: usize,
+    pub bytes_verified: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor_asset_id: Option<String>,
+    pub completed_full_pass: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthCheckReport {
@@ -3730,6 +4320,8 @@ pub struct HealthCheckReport {
     pub fts_enabled: bool,
     pub sync_safe_mode: bool,
     pub sync_conflict_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_rot: Option<BitRotCheckReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4162,11 +4754,12 @@ pub fn probe_library(path: &Path, state_dir: Option<&Path>) -> ProbeResult {
         if let Some(entry) = find_inplace_registry_entry(&reg, &canon) {
             let cat = inplace_catalog_path(sdir, &entry.library_id);
             let cat_dataless = is_cloud_evicted_path(&cat);
-            let mut dirs: Vec<&Path> = vec![canon.as_path()];
-            if let Some(cp) = cat.parent() {
-                dirs.push(cp);
-            }
-            let conflicts = scan_sync_conflicts_in_dirs(&dirs);
+            // In-Place iron law: only inspect the out-of-library `STATE_DIR/inplace/<id>/` catalog dir,
+            // never the user's original mounted folder `canon`.
+            let conflicts = cat
+                .parent()
+                .map(scan_sync_conflict_files)
+                .unwrap_or_default();
             let has_conflict = !conflicts.is_empty();
             let info = if cat.is_file() && !cat_dataless {
                 query_sqlite_probe_info(&cat)
@@ -5927,6 +6520,365 @@ mod m4_sync_fts_tests {
             serde_json::from_str::<serde_json::Value>(&reserialized).unwrap(),
             serde_json::from_str::<serde_json::Value>(legacy_json).unwrap()
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v095_p0_inplace_conflict_scan_and_resolve_never_touch_user_root() {
+        let base = tmp_dir("v095_inplace_conflict_boundary");
+        let ip_root = base.join("UserWorkFolder");
+        let state = base.join("state");
+        fs::create_dir_all(&ip_root).unwrap();
+        fs::write(ip_root.join("photo.jpg"), b"\xFF\xD8\xFF\xD9").unwrap();
+
+        let opts = InPlaceOpenOptions::default();
+        let mut st = Store::open_inplace_in_state_dir(&ip_root, &state, &opts).unwrap();
+        st.reconcile_paths(&[], true).unwrap();
+        let db_path = st.db_path().to_path_buf();
+        let db_dir = db_path.parent().unwrap().to_path_buf();
+        drop(st);
+
+        // Place Dropbox/Syncthing conflict-named user files directly inside `ip_root`
+        let user_conflict_a = ip_root.join("draft (Alice's conflicted copy 2026-12-06).psd");
+        let user_conflict_b = ip_root.join("notes.sync-conflict-20261206-120000.txt");
+        fs::write(&user_conflict_a, b"PSD_USER_CONTENT").unwrap();
+        fs::write(&user_conflict_b, b"TXT_USER_CONTENT").unwrap();
+
+        // 1. Opening & probing In-Place MUST remain writable with zero false-positive conflicts
+        let probed = probe_library(&ip_root, Some(&state));
+        assert_eq!(probed.library_kind, LibraryKind::InPlace);
+        assert!(!probed.has_sync_conflict);
+        assert!(probed.conflict_files.is_empty());
+        assert!(probed.writable);
+
+        let mut reopened = Store::open_inplace_in_state_dir(&ip_root, &state, &opts).unwrap();
+        assert!(!reopened.has_sync_conflict());
+        assert!(reopened.is_writable());
+        assert!(reopened.sync_conflict_files().is_empty());
+
+        // Suspend/resume also stays clean
+        reopened.suspend().unwrap();
+        let res = reopened.resume().unwrap();
+        assert!(!res.has_sync_conflict);
+        assert!(reopened.is_writable());
+        drop(reopened);
+
+        // 2. Even if `resolve_sync_conflicts_ex` / `inspect_sync_conflicts_ex` is called directly
+        //    with `ip_root` passed in `scan_dirs` alongside `db_dir`, it MUST ONLY touch `db_dir`
+        //    and NEVER move or delete user files in `ip_root`!
+        let cat_conflict = db_dir.join("catalog 2.sqlite");
+        fs::copy(&db_path, &cat_conflict).unwrap();
+
+        let insp = Store::inspect_sync_conflicts_ex(
+            &[ip_root.as_path(), db_dir.as_path()],
+            &db_path,
+            &[],
+        )
+        .unwrap();
+        assert!(insp.has_conflict);
+        assert_eq!(insp.conflict_files, vec!["catalog 2.sqlite"]);
+
+        let arch = base.join("arch");
+        let rep = Store::resolve_sync_conflicts_ex(
+            &[ip_root.as_path(), db_dir.as_path()],
+            &db_path,
+            "keep_primary",
+            None,
+            &[],
+            Some(&arch),
+        )
+        .unwrap();
+        assert!(rep.remaining_conflicts.is_empty());
+        assert!(!cat_conflict.exists(), "catalog dir conflict copy must be archived");
+        assert_eq!(
+            fs::read(&user_conflict_a).unwrap(),
+            b"PSD_USER_CONTENT",
+            "In-Place user file MUST NOT be moved or deleted"
+        );
+        assert_eq!(
+            fs::read(&user_conflict_b).unwrap(),
+            b"TXT_USER_CONTENT",
+            "In-Place user file MUST NOT be moved or deleted"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v095_p0_compound_reconcile_preserves_stack_lead_and_v2_v3_child_tables() {
+        let base = tmp_dir("v095_compound_cascade_fix");
+        let lib_dir = base.join("CompoundStack.trovelib");
+        let mut st = Store::create_managed(&lib_dir, "CompoundStack").unwrap();
+        let now = now_ms();
+
+        let make_asset = |id: &str, rel: &str, name: &str, ext: &str| AssetUpsert {
+            asset: AssetRow {
+                id: id.into(),
+                root_id: "managed".into(),
+                rel_path: rel.into(),
+                fs_dev: None,
+                fs_ino: None,
+                content_prefix_sha1: None,
+                content_sha256: None,
+                name: name.into(),
+                ext: ext.into(),
+                mime: None,
+                width: Some(4000.0),
+                height: Some(3000.0),
+                size_bytes: 1024,
+                duration_sec: None,
+                btime_ms: now,
+                mtime_ms: now,
+                file_mtime_ns: now * 1_000_000,
+                star: 0,
+                triage: 0,
+                is_deleted: false,
+                deleted_at_ms: None,
+                is_missing: false,
+                url: String::new(),
+                annotation: String::new(),
+                dominant_rgb: None,
+                palettes_json: None,
+                thumb_rel_path: None,
+                thumb_max_dim: 0,
+                ai_privacy: 0,
+                extra_json: None,
+            },
+            folder_ids: vec![],
+            tags: vec![],
+            shadow_tags: vec![],
+            exif: None,
+            ai_meta: None,
+            ocr: None,
+            person_ids: vec![],
+        };
+
+        // Case A: Secondary `JPG1` is `stacks.lead_asset_id` of `ST_LEAD` (JPG1 + OTHER1) and holds
+        //         all v2/v3 child rows; `RAW1` is primary and NOT in any stack.
+        // Case B: Secondary `JPG2` is `stacks.lead_asset_id` of `ST_CONFLICT` (JPG2 + OTHER2),
+        //         while `RAW2` already belongs to a DIFFERENT stack `ST_RAW2` (RAW2 + OTHER3).
+        st.upsert_assets_batch(
+            &[
+                make_asset("RAW1", "shoot/IMG_0001.cr3", "IMG_0001", "cr3"),
+                make_asset("JPG1", "shoot/IMG_0001.jpg", "IMG_0001", "jpg"),
+                make_asset("OTHER1", "shoot/OTHER_1.jpg", "OTHER_1", "jpg"),
+                make_asset("RAW2", "shoot/IMG_0002.cr3", "IMG_0002", "cr3"),
+                make_asset("JPG2", "shoot/IMG_0002.jpg", "IMG_0002", "jpg"),
+                make_asset("OTHER2", "shoot/OTHER_2.jpg", "OTHER_2", "jpg"),
+                make_asset("OTHER3", "shoot/OTHER_3.jpg", "OTHER_3", "jpg"),
+            ],
+            "seed compound cascade test",
+        )
+        .unwrap();
+
+        {
+            let c = st.conn();
+            // Stack where secondary JPG1 is the lead_asset_id!
+            c.execute(
+                "INSERT INTO stacks (id, name, lead_asset_id, created_at_ms) VALUES ('ST_LEAD', 'LeadStack', 'JPG1', ?1)",
+                params![now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO stack_members (stack_id, asset_id, position) VALUES ('ST_LEAD', 'JPG1', 0), ('ST_LEAD', 'OTHER1', 1)",
+                [],
+            )
+            .unwrap();
+
+            // Two distinct stacks for Case B
+            c.execute(
+                "INSERT INTO stacks (id, name, lead_asset_id, created_at_ms) VALUES ('ST_RAW2', 'Raw2Stack', 'RAW2', ?1), ('ST_CONFLICT', 'Jpg2Stack', 'JPG2', ?1)",
+                params![now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO stack_members (stack_id, asset_id, position)
+                 VALUES ('ST_RAW2', 'RAW2', 0), ('ST_RAW2', 'OTHER3', 1),
+                        ('ST_CONFLICT', 'JPG2', 0), ('ST_CONFLICT', 'OTHER2', 1)",
+                [],
+            )
+            .unwrap();
+
+            // Populate all 5 v2/v3 child tables on secondary `JPG1`
+            c.execute(
+                "INSERT INTO asset_quality (asset_id, aesthetic_score, is_utility, blur_score, eyes_closed, sharp_score, updated_at_ms)
+                 VALUES ('JPG1', 0.91, 0, 0.12, 0, 0.88, ?1)",
+                params![now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO asset_ai_enrichment (asset_id, caption, style, lighting, mood, shadow_tags_json, model_id, updated_at_ms)
+                 VALUES ('JPG1', 'golden coastline', 'editorial', 'backlit', 'serene', '[\"coast\"]', 'vlm-1', ?1)",
+                params![now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO audio_waveforms (asset_id, peaks, sample_rate, bitrate_kbps, bpm, updated_at_ms)
+                 VALUES ('JPG1', ?1, 48000, 320, 120.0, ?2)",
+                params![vec![10u8, 20, 30, 40], now],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO video_keyframes (asset_id, frame_idx, ts_sec, thumb_rel_path, extra_json)
+                 VALUES ('JPG1', 0, 0.5, 'kf0.jpg', NULL), ('JPG1', 1, 1.5, 'kf1.jpg', NULL)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO asset_text_content (asset_id, source_kind, chunk_index, ts_start_sec, ts_end_sec, lang, text, updated_at_ms)
+                 VALUES ('JPG1', 'transcript', 0, 0.0, 2.0, 'en', 'live photo speech', ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+
+        let mut dirs = std::collections::BTreeSet::new();
+        dirs.insert("shoot".to_string());
+        let rep = st
+            .reconcile_compound_dirs("managed", &dirs, &HashMap::new())
+            .unwrap();
+        assert_eq!(rep.bundles_formed, 2);
+        assert_eq!(rep.members_absorbed, 2);
+
+        // Verify Case A: ST_LEAD survived CASCADE and migrated lead_asset_id -> RAW1!
+        let lead_a: String = st
+            .conn()
+            .query_row("SELECT lead_asset_id FROM stacks WHERE id = 'ST_LEAD'", [], |r| r.get(0))
+            .expect("ST_LEAD must NOT be cascade-deleted when secondary lead is absorbed");
+        assert_eq!(lead_a, "RAW1");
+        let members_a: Vec<String> = {
+            let mut stmt = st
+                .conn()
+                .prepare("SELECT asset_id FROM stack_members WHERE stack_id = 'ST_LEAD' ORDER BY asset_id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(members_a, vec!["OTHER1", "RAW1"]);
+
+        // Verify Case B: BOTH stacks survived without UNIQUE(asset_id) violation; ST_CONFLICT promoted OTHER2!
+        let lead_b: String = st
+            .conn()
+            .query_row("SELECT lead_asset_id FROM stacks WHERE id = 'ST_CONFLICT'", [], |r| r.get(0))
+            .expect("ST_CONFLICT must survive when primary is already in another stack");
+        assert_eq!(lead_b, "OTHER2");
+        let lead_r2: String = st
+            .conn()
+            .query_row("SELECT lead_asset_id FROM stacks WHERE id = 'ST_RAW2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lead_r2, "RAW2");
+
+        // Verify all 5 v2/v3 child tables were preserved onto primary `RAW1`!
+        let agg = st.load_asset_aggregate_by_id("RAW1").unwrap().unwrap();
+        assert!((agg.quality.as_ref().unwrap().aesthetic_score.unwrap() - 0.91).abs() < 1e-6);
+        assert_eq!(agg.ai_enrichment.as_ref().unwrap().caption, "golden coastline");
+        assert_eq!(agg.ai_enrichment.as_ref().unwrap().mood, "serene");
+        let wf_peaks: Vec<u8> = st
+            .conn()
+            .query_row("SELECT peaks FROM audio_waveforms WHERE asset_id = 'RAW1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wf_peaks, vec![10u8, 20, 30, 40]);
+        let kf_count: i64 = st
+            .conn()
+            .query_row("SELECT COUNT(*) FROM video_keyframes WHERE asset_id = 'RAW1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kf_count, 2);
+        assert_eq!(agg.text_chunks.len(), 1);
+        assert_eq!(agg.text_chunks[0].text, "live photo speech");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v095_p1_all_cloud_providers_auto_enable_sync_safe_delete_mode() {
+        let base = tmp_dir("v095_all_cloud_sync_safe");
+
+        let provider_cases: &[(&[&str], &str)] = &[
+            (&["Library", "Mobile Documents", "com~apple~CloudDocs"], "icloud"),
+            (&["Dropbox"], "dropbox"),
+            (&["OneDrive - Studio"], "onedrive"),
+            (&["Google Drive"], "google_drive"),
+            (&["Box Sync"], "box"),
+            (&["pCloud Drive"], "pcloud"),
+            (&["MEGAsync"], "mega"),
+            (&["Nextcloud"], "nextcloud"),
+            (&["坚果云"], "nutstore"),
+            (&["Library", "CloudStorage", "Box-Box"], "box"),
+            (&["Library", "CloudStorage", "MEGA"], "mega"),
+            (&["Library", "CloudStorage", "Nextcloud-Work"], "nextcloud"),
+        ];
+
+        for (idx, (segs, expected_provider)) in provider_cases.iter().enumerate() {
+            let mut dir = base.join(format!("p_{idx}"));
+            for s in *segs {
+                dir = dir.join(s);
+            }
+            fs::create_dir_all(&dir).unwrap();
+            assert_eq!(
+                cloud_provider_for_path(&dir),
+                Some(*expected_provider),
+                "provider detection mismatch for {}",
+                dir.display()
+            );
+            assert!(is_cloud_synced_path(&dir));
+
+            let lib_path = dir.join("CloudLib.trovelib");
+            let st = Store::create_managed(&lib_path, "CloudLib").unwrap();
+            assert!(
+                st.is_sync_safe_mode(),
+                "Sync-Safe must auto-enable for provider `{expected_provider}`"
+            );
+            let jm: String = st
+                .conn()
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(jm.to_ascii_lowercase(), "delete");
+            assert!(!lib_path.join("catalog.sqlite-wal").exists());
+            drop(st);
+        }
+
+        // Syncthing (`.stfolder` ancestor) must also auto-enable Sync-Safe (`DELETE`) so WAL never conflicts with `.stignore`
+        let st_dir = base.join("SyncthingShare");
+        fs::create_dir_all(st_dir.join(".stfolder")).unwrap();
+        assert_eq!(cloud_provider_for_path(&st_dir), Some("syncthing"));
+        let st_lib = st_dir.join("Synced.trovelib");
+        let st_store = Store::create_managed(&st_lib, "Synced").unwrap();
+        assert!(st_store.is_sync_safe_mode());
+        let st_jm: String = st_store
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(st_jm.to_ascii_lowercase(), "delete");
+        assert!(!st_lib.join("catalog.sqlite-wal").exists());
+        drop(st_store);
+
+        // Moving an existing local WAL `.trovelib` into a Dropbox folder auto-upgrades to Sync-Safe on open!
+        let local_lib = base.join("LocalFirst.trovelib");
+        let local_st = Store::create_managed(&local_lib, "LocalFirst").unwrap();
+        assert!(!local_st.is_sync_safe_mode());
+        drop(local_st);
+        let moved_into_dropbox = base.join("Dropbox").join("MovedFromLocal.trovelib");
+        fs::create_dir_all(moved_into_dropbox.parent().unwrap()).unwrap();
+        fs::rename(&local_lib, &moved_into_dropbox).unwrap();
+        let opened_moved = Store::open_managed(&moved_into_dropbox).unwrap();
+        assert!(opened_moved.is_sync_safe_mode());
+        let moved_jm: String = opened_moved
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(moved_jm.to_ascii_lowercase(), "delete");
+        drop(opened_moved);
+
+        // Explicit opt-out (`Some(false)`) persists across reopen even inside Dropbox
+        let optout_lib = base.join("Dropbox").join("ExplicitWal.trovelib");
+        let optout_st = Store::create_managed_with_options(&optout_lib, "ExplicitWal", Some(false)).unwrap();
+        assert!(!optout_st.is_sync_safe_mode());
+        drop(optout_st);
+        let optout_reopen = Store::open_managed(&optout_lib).unwrap();
+        assert!(!optout_reopen.is_sync_safe_mode());
 
         let _ = fs::remove_dir_all(&base);
     }

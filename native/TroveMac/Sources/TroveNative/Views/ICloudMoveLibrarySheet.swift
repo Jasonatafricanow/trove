@@ -213,7 +213,7 @@ struct ICloudMoveLibrarySheet: View {
             Label("移回本地磁盘", systemImage: "internaldrive").tag(false)
         }
         .pickerStyle(.segmented)
-        .onChange(of: moveToICloud) { _, nextIsCloud in
+        .troveOnChange(of: moveToICloud) { _, nextIsCloud in
             applyDefaultDestination(forICloud: nextIsCloud)
             errorText = nil
         }

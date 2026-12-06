@@ -575,17 +575,45 @@ final class InteractiveOrbitMTKView: MTKView {
 
 final class InteractiveSpatialSCNView: SCNView {
     var onUserInteractionActiveChanged: ((Bool) -> Void)?
+    var onCameraInteractionChanged: (() -> Void)?
 
     override func mouseDown(with event: NSEvent) {
         onUserInteractionActiveChanged?(true)
         super.mouseDown(with: event)
+        onCameraInteractionChanged?()
         onUserInteractionActiveChanged?(false)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        super.mouseDragged(with: event)
+        onCameraInteractionChanged?()
     }
 
     override func rightMouseDown(with event: NSEvent) {
         onUserInteractionActiveChanged?(true)
         super.rightMouseDown(with: event)
+        onCameraInteractionChanged?()
         onUserInteractionActiveChanged?(false)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        super.rightMouseDragged(with: event)
+        onCameraInteractionChanged?()
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        super.otherMouseDragged(with: event)
+        onCameraInteractionChanged?()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        super.scrollWheel(with: event)
+        onCameraInteractionChanged?()
+    }
+
+    override func magnify(with event: NSEvent) {
+        super.magnify(with: event)
+        onCameraInteractionChanged?()
     }
 }
 
@@ -1214,7 +1242,7 @@ struct MetalPBRMaterialViewport: NSViewRepresentable {
 
     func makeNSView(context: Context) -> InteractiveOrbitMTKView {
         let view = InteractiveOrbitMTKView()
-        view.device = MTLCreateSystemDefaultDevice()
+        view.device = TroveMetalCapabilities.sharedDevice
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
         view.clearColor = MTLClearColor(red: 0.08, green: 0.085, blue: 0.105, alpha: 1.0)
@@ -1770,7 +1798,7 @@ struct MetalHDRI360Viewport: NSViewRepresentable {
 
     func makeNSView(context: Context) -> InteractiveOrbitMTKView {
         let view = InteractiveOrbitMTKView()
-        view.device = MTLCreateSystemDefaultDevice()
+        view.device = TroveMetalCapabilities.sharedDevice
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0.06, green: 0.065, blue: 0.08, alpha: 1.0)
         view.isPaused = true
@@ -1963,6 +1991,11 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
     let resetCameraToken: Int
     let reduceMotion: Bool
     let envHDRIPath: String?
+    var envIntensity: Float = 1.15
+    var pbrTryOn: SpatialPBRTryOnSelection? = nil
+    var morphWeightOverride: Float? = nil
+    var cameraSync: SpatialSyncedCameraCoordinator? = nil
+    var cameraSyncPeerID: String = ""
     let onLoadStateChanged: (Spatial3DLoadState) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1976,7 +2009,7 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
         view.antialiasingMode = .multisampling4X
         view.backgroundColor = NSColor(red: 0.085, green: 0.09, blue: 0.105, alpha: 1.0)
         context.coordinator.reduceMotion = reduceMotion
-        context.coordinator.attach(to: view)
+        context.coordinator.attach(to: view, cameraSync: cameraSync, peerID: cameraSyncPeerID)
         context.coordinator.load(
             url: modelURL,
             into: view,
@@ -1984,6 +2017,9 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
             autoRotate: autoRotate,
             isAnimationPlaying: isAnimationPlaying,
             envPath: envHDRIPath,
+            envIntensity: envIntensity,
+            pbrTryOn: pbrTryOn,
+            morphWeightOverride: morphWeightOverride,
             onLoadStateChanged: onLoadStateChanged
         )
         return view
@@ -1991,6 +2027,7 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
 
     func updateNSView(_ view: InteractiveSpatialSCNView, context: Context) {
         context.coordinator.reduceMotion = reduceMotion
+        context.coordinator.syncCameraRegistration(cameraSync: cameraSync, peerID: cameraSyncPeerID, on: view)
         if context.coordinator.loadedPath != modelURL.path {
             context.coordinator.load(
                 url: modelURL,
@@ -1999,16 +2036,21 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
                 autoRotate: autoRotate,
                 isAnimationPlaying: isAnimationPlaying,
                 envPath: envHDRIPath,
+                envIntensity: envIntensity,
+                pbrTryOn: pbrTryOn,
+                morphWeightOverride: morphWeightOverride,
                 onLoadStateChanged: onLoadStateChanged
             )
         } else {
+            context.coordinator.applyPBRTryOn(pbrTryOn, on: view)
             context.coordinator.applyShading(shadingMode, on: view, force: false)
+            context.coordinator.applyMorphOverride(morphWeightOverride, on: view)
             context.coordinator.applyPlaybackAndTurntable(
                 autoRotate: autoRotate,
                 isAnimationPlaying: isAnimationPlaying,
                 on: view
             )
-            context.coordinator.applyEnvironment(envPath: envHDRIPath, on: view)
+            context.coordinator.applyEnvironment(envPath: envHDRIPath, intensity: envIntensity, on: view)
             context.coordinator.applyResetIfNeeded(token: resetCameraToken, on: view)
         }
     }
@@ -2027,13 +2069,24 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
         private var doubleClickRecognizer: NSClickGestureRecognizer?
 
         private var originalMaterials: [ObjectIdentifier: [SCNMaterial]] = [:]
+        private var originalMorphWeights: [ObjectIdentifier: [CGFloat]] = [:]
         private var defaultEnvContents: Any? = nil
         private var appliedEnvPath: String? = nil
+        private var appliedEnvIntensity: Float = 1.15
+        private var appliedPBRSelection: SpatialPBRTryOnSelection? = nil
+        private var activePBRTryOnMaterial: SCNMaterial? = nil
+        private var appliedMorphOverride: Float? = nil
         private var appliedMode: Model3DShadingMode = .shaded
         private var appliedResetToken: Int = 0
         private var desiredAutoRotate: Bool = false
         private var desiredAnimPlaying: Bool = true
         private var isUserInteracting: Bool = false
+
+        private weak var cameraSync: SpatialSyncedCameraCoordinator?
+        private var cameraSyncPeerID: String = ""
+        private var isApplyingRemoteCamera: Bool = false
+        private var cameraPollTimer: Timer? = nil
+        private var lastBroadcastTransform: simd_float4x4? = nil
 
         private var modelContainer: SCNNode? = nil
         private var studioCameraNode: SCNNode? = nil
@@ -2043,6 +2096,7 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
 
         private var loadTask: Task<Void, Never>? = nil
         private var envTask: Task<Void, Never>? = nil
+        private var pbrTask: Task<Void, Never>? = nil
         private var resumeTurntableTask: Task<Void, Never>? = nil
 
         private lazy var clayMaterial: SCNMaterial = {
@@ -2066,7 +2120,11 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
             return m
         }()
 
-        func attach(to view: InteractiveSpatialSCNView) {
+        func attach(
+            to view: InteractiveSpatialSCNView,
+            cameraSync: SpatialSyncedCameraCoordinator?,
+            peerID: String
+        ) {
             self.scnView = view
             let click = NSClickGestureRecognizer(target: self, action: #selector(handleDoubleClick(_:)))
             click.numberOfClicksRequired = 2
@@ -2077,7 +2135,98 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
             view.onUserInteractionActiveChanged = { [weak self, weak view] active in
                 guard let self, let view else { return }
                 self.setUserInteracting(active, on: view)
+                if active {
+                    self.startCameraBroadcastTimer(for: view)
+                } else {
+                    self.broadcastCurrentCamera(from: view)
+                    self.stopCameraBroadcastTimer()
+                }
             }
+            view.onCameraInteractionChanged = { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.broadcastCurrentCamera(from: view)
+            }
+            syncCameraRegistration(cameraSync: cameraSync, peerID: peerID, on: view)
+        }
+
+        func syncCameraRegistration(
+            cameraSync: SpatialSyncedCameraCoordinator?,
+            peerID: String,
+            on view: InteractiveSpatialSCNView
+        ) {
+            if self.cameraSync !== cameraSync || self.cameraSyncPeerID != peerID {
+                if !self.cameraSyncPeerID.isEmpty {
+                    self.cameraSync?.unregister(peerID: self.cameraSyncPeerID)
+                }
+                self.cameraSync = cameraSync
+                self.cameraSyncPeerID = peerID
+                if let cameraSync, !peerID.isEmpty {
+                    cameraSync.register(peerID: peerID) { [weak self, weak view] pose in
+                        guard let self, let view else { return }
+                        self.applyRemoteCameraPose(pose, on: view)
+                    }
+                }
+            }
+        }
+
+        private func startCameraBroadcastTimer(for view: InteractiveSpatialSCNView) {
+            guard cameraSync != nil, !cameraSyncPeerID.isEmpty else { return }
+            cameraPollTimer?.invalidate()
+            cameraPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self, weak view] _ in
+                Task { @MainActor [weak self, weak view] in
+                    guard let self, let view else { return }
+                    self.broadcastCurrentCamera(from: view)
+                }
+            }
+        }
+
+        private func stopCameraBroadcastTimer() {
+            cameraPollTimer?.invalidate()
+            cameraPollTimer = nil
+        }
+
+        private func broadcastCurrentCamera(from view: SCNView) {
+            guard !isApplyingRemoteCamera,
+                  let sync = cameraSync,
+                  !cameraSyncPeerID.isEmpty,
+                  let pov = view.pointOfView
+            else { return }
+            let transform = pov.presentation.simdWorldTransform
+            if let prev = lastBroadcastTransform,
+               simd_length(prev.columns.3 - transform.columns.3) < 1e-4,
+               simd_length(prev.columns.2 - transform.columns.2) < 1e-4
+            {
+                return
+            }
+            lastBroadcastTransform = transform
+            let tgt = view.defaultCameraController.target
+            let fov = pov.camera?.fieldOfView ?? 45.0
+            sync.broadcast(
+                from: cameraSyncPeerID,
+                pose: SpatialSyncedCameraCoordinator.CameraPose(
+                    transform: transform,
+                    target: SIMD3<Float>(Float(tgt.x), Float(tgt.y), Float(tgt.z)),
+                    fieldOfView: fov
+                )
+            )
+        }
+
+        private func applyRemoteCameraPose(_ pose: SpatialSyncedCameraCoordinator.CameraPose, on view: SCNView) {
+            guard let pov = view.pointOfView ?? studioCameraNode else { return }
+            isApplyingRemoteCamera = true
+            defer { isApplyingRemoteCamera = false }
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = 0.0
+            pov.simdTransform = pose.transform
+            pov.camera?.fieldOfView = pose.fieldOfView
+            view.pointOfView = pov
+            view.defaultCameraController.target = SCNVector3(
+                CGFloat(pose.target.x),
+                CGFloat(pose.target.y),
+                CGFloat(pose.target.z)
+            )
+            SCNTransaction.commit()
+            lastBroadcastTransform = pose.transform
         }
 
         @objc private func handleDoubleClick(_ sender: NSClickGestureRecognizer) {
@@ -2092,14 +2241,23 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
             autoRotate: Bool,
             isAnimationPlaying: Bool,
             envPath: String?,
+            envIntensity: Float,
+            pbrTryOn: SpatialPBRTryOnSelection?,
+            morphWeightOverride: Float?,
             onLoadStateChanged: @escaping (Spatial3DLoadState) -> Void
         ) {
             loadTask?.cancel()
             envTask?.cancel()
+            pbrTask?.cancel()
             resumeTurntableTask?.cancel()
             loadedPath = url.path
             originalMaterials.removeAll()
+            originalMorphWeights.removeAll()
             appliedEnvPath = nil
+            appliedEnvIntensity = envIntensity
+            appliedPBRSelection = nil
+            activePBRTryOnMaterial = nil
+            appliedMorphOverride = nil
             modelContainer = nil
             studioCameraNode = nil
             animationPlayers.removeAll()
@@ -2126,6 +2284,10 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
                         if let geom = node.geometry {
                             self.originalMaterials[ObjectIdentifier(geom)] = geom.materials
                         }
+                        if let morpher = node.morpher, !morpher.targets.isEmpty {
+                            let saved = (0..<morpher.targets.count).map { morpher.weight(forTargetAt: $0) }
+                            self.originalMorphWeights[ObjectIdentifier(node)] = saved
+                        }
                     }
                     self.defaultEnvContents = loaded.scene.lightingEnvironment.contents
                     self.modelContainer = loaded.modelContainer
@@ -2138,15 +2300,20 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
                         self.studioCameraNode = cam
                         view.pointOfView = cam
                     }
+                    if let latest = self.cameraSync?.latestPose {
+                        self.applyRemoteCameraPose(latest, on: view)
+                    }
 
                     // Always force-sync debugOptions and materials on new scene load (fixes sticky wireframe bug)
                     self.applyShading(shading, on: view, force: true)
+                    self.applyPBRTryOn(pbrTryOn, on: view)
+                    self.applyMorphOverride(morphWeightOverride, on: view)
                     self.applyPlaybackAndTurntable(
                         autoRotate: self.desiredAutoRotate,
                         isAnimationPlaying: self.desiredAnimPlaying,
                         on: view
                     )
-                    self.applyEnvironment(envPath: envPath, on: view)
+                    self.applyEnvironment(envPath: envPath, intensity: envIntensity, on: view)
                     onLoadStateChanged(.loaded(pkg.stats))
 
                 case .fallbackQuickLook(let reason):
@@ -2235,6 +2402,9 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
             var vertCount = 0
             var uniqueMaterials = Set<ObjectIdentifier>()
             var distinctAnimKeys = Set<String>()
+            var skinnedNodeCount = 0
+            var uniqueBones = Set<ObjectIdentifier>()
+            var morphTargetCount = 0
 
             loaded.modelContainer.enumerateChildNodes { node, _ in
                 if let geom = node.geometry {
@@ -2252,6 +2422,15 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
                             break
                         }
                     }
+                }
+                if let skinner = node.skinner {
+                    skinnedNodeCount += 1
+                    for bone in skinner.bones {
+                        uniqueBones.insert(ObjectIdentifier(bone))
+                    }
+                }
+                if let morpher = node.morpher {
+                    morphTargetCount += morpher.targets.count
                 }
                 for key in node.animationKeys {
                     distinctAnimKeys.insert(key)
@@ -2273,8 +2452,54 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
                 maxAnimationDuration: loaded.maxAnimationDuration,
                 boundsWidth: w.isFinite ? w : 0,
                 boundsHeight: h.isFinite ? h : 0,
-                boundsDepth: d.isFinite ? d : 0
+                boundsDepth: d.isFinite ? d : 0,
+                skinnedNodeCount: skinnedNodeCount,
+                boneCount: uniqueBones.count,
+                morphTargetCount: morphTargetCount
             )
+        }
+
+        func applyPBRTryOn(_ selection: SpatialPBRTryOnSelection?, on view: SCNView) {
+            guard appliedPBRSelection != selection else { return }
+            appliedPBRSelection = selection
+            pbrTask?.cancel()
+            pbrTask = nil
+
+            guard let selection else {
+                activePBRTryOnMaterial = nil
+                applyShading(appliedMode, on: view, force: true)
+                return
+            }
+
+            pbrTask = Task { @MainActor [weak self, weak view] in
+                let material = await Task.detached(priority: .userInitiated) {
+                    SpatialStageEnvironment.buildPBRTryOnSCNMaterialOffThread(selection, maxPixelSize: 1024)
+                }.value
+                guard !Task.isCancelled, let self, let view, self.appliedPBRSelection == selection else {
+                    return
+                }
+                self.activePBRTryOnMaterial = material
+                self.applyShading(self.appliedMode, on: view, force: true)
+            }
+        }
+
+        func applyMorphOverride(_ overrideWeight: Float?, on view: SCNView) {
+            guard appliedMorphOverride != overrideWeight, let scene = view.scene else { return }
+            appliedMorphOverride = overrideWeight
+
+            scene.rootNode.enumerateChildNodes { node, _ in
+                guard let morpher = node.morpher, !morpher.targets.isEmpty else { return }
+                if let w = overrideWeight {
+                    let clamped = CGFloat(max(0.0, min(1.0, w)))
+                    for idx in 0..<morpher.targets.count {
+                        morpher.setWeight(clamped, forTargetAt: idx)
+                    }
+                } else if let saved = originalMorphWeights[ObjectIdentifier(node)] {
+                    for idx in 0..<min(saved.count, morpher.targets.count) {
+                        morpher.setWeight(saved[idx], forTargetAt: idx)
+                    }
+                }
+            }
         }
 
         func applyShading(_ mode: Model3DShadingMode, on view: SCNView, force: Bool) {
@@ -2289,7 +2514,13 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
                 guard let geom = node.geometry else { return }
                 let orig = originalMaterials[ObjectIdentifier(geom)]
                 switch mode {
-                case .shaded, .wireframe:
+                case .shaded:
+                    if let tryOnMat = activePBRTryOnMaterial {
+                        geom.materials = [tryOnMat]
+                    } else if let orig {
+                        geom.materials = orig
+                    }
+                case .wireframe:
                     if let orig { geom.materials = orig }
                 case .clay:
                     geom.materials = [clayMaterial]
@@ -2364,27 +2595,36 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
             }
             view.defaultCameraController.target = SCNVector3Zero
             SCNTransaction.commit()
+            broadcastCurrentCamera(from: view)
         }
 
-        func applyEnvironment(envPath: String?, on view: SCNView) {
-            guard appliedEnvPath != envPath, let scene = view.scene else { return }
+        func applyEnvironment(envPath: String?, intensity: Float, on view: SCNView) {
+            guard let scene = view.scene else { return }
+            if appliedEnvPath == envPath {
+                if abs(appliedEnvIntensity - intensity) > 0.005 {
+                    appliedEnvIntensity = intensity
+                    scene.lightingEnvironment.intensity = CGFloat(intensity)
+                }
+                return
+            }
             appliedEnvPath = envPath
+            appliedEnvIntensity = intensity
             envTask?.cancel()
             envTask = nil
 
             guard let envPath, !envPath.isEmpty else {
                 scene.lightingEnvironment.contents = defaultEnvContents
-                scene.lightingEnvironment.intensity = 1.15
+                scene.lightingEnvironment.intensity = CGFloat(intensity)
                 return
             }
 
             if let cached = SpatialStageEnvironment.shared.cachedEnvironmentCGImage(for: envPath) {
                 scene.lightingEnvironment.contents = cached
-                scene.lightingEnvironment.intensity = CGFloat(SpatialStageEnvironment.shared.environmentIntensity)
+                scene.lightingEnvironment.intensity = CGFloat(intensity)
                 return
             }
 
-            let targetIntensity = CGFloat(SpatialStageEnvironment.shared.environmentIntensity)
+            let targetIntensity = CGFloat(intensity)
             envTask = Task { @MainActor [weak self, weak view] in
                 let decoded = await Task.detached(priority: .userInitiated) {
                     SpatialStageEnvironment.decodeEnvironmentCGImageOffThread(path: envPath, maxPixelSize: 1024)
@@ -2398,7 +2638,7 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
                     activeScene.lightingEnvironment.intensity = targetIntensity
                 } else {
                     activeScene.lightingEnvironment.contents = self.defaultEnvContents
-                    activeScene.lightingEnvironment.intensity = 1.15
+                    activeScene.lightingEnvironment.intensity = targetIntensity
                 }
             }
         }
@@ -2408,9 +2648,18 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
             loadTask = nil
             envTask?.cancel()
             envTask = nil
+            pbrTask?.cancel()
+            pbrTask = nil
             resumeTurntableTask?.cancel()
             resumeTurntableTask = nil
+            stopCameraBroadcastTimer()
+            if !cameraSyncPeerID.isEmpty {
+                cameraSync?.unregister(peerID: cameraSyncPeerID)
+                cameraSyncPeerID = ""
+            }
+            cameraSync = nil
             view.onUserInteractionActiveChanged = nil
+            view.onCameraInteractionChanged = nil
             if let rec = doubleClickRecognizer {
                 view.removeGestureRecognizer(rec)
                 doubleClickRecognizer = nil
@@ -2428,6 +2677,8 @@ struct SpatialEnhanced3DViewport: NSViewRepresentable {
             view.pointOfView = nil
             animationPlayers.removeAll()
             originalMaterials.removeAll()
+            originalMorphWeights.removeAll()
+            activePBRTryOnMaterial = nil
             defaultEnvContents = nil
             modelContainer = nil
             studioCameraNode = nil
@@ -2953,7 +3204,7 @@ struct MetalGaussianSplatViewport: NSViewRepresentable {
 
     func makeNSView(context: Context) -> InteractiveOrbitMTKView {
         let view = InteractiveOrbitMTKView()
-        view.device = MTLCreateSystemDefaultDevice()
+        view.device = TroveMetalCapabilities.sharedDevice
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .depth32Float
         view.clearColor = MTLClearColor(red: 0.065, green: 0.07, blue: 0.088, alpha: 1.0)

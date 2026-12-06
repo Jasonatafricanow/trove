@@ -947,7 +947,7 @@ enum VideoOutboundExporter {
         guard count > 0, lut.rgbaHalfPixels.count >= count * 4 else { return nil }
         var floatCube = [Float](repeating: 1.0, count: count * 4)
         for i in 0..<(count * 4) {
-            floatCube[i] = Float(Float16(bitPattern: lut.rgbaHalfPixels[i]))
+            floatCube[i] = TroveFloat16.fromBits(lut.rgbaHalfPixels[i])
         }
         let cubeData = floatCube.withUnsafeBytes { Data($0) }
         guard let filter = CIFilter(name: "CIColorCubeWithColorSpace") else { return nil }

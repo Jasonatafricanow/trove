@@ -141,15 +141,15 @@ final class MetalWallRenderer {
         return sdrPipelines
     }
 
-    private static let requiredShaderFunctions = [
+    private static let baseRequiredShaderFunctions = [
         "troveCardShadowVertex",
         "troveCardShadowFragment",
         "troveCardVertexInstanced",
-        "troveCardFragmentBindless",
+        "troveCardFragmentAtlasInstanced",
         "troveMicroVertexInstanced",
-        "troveMicroFragmentBindless",
+        "troveMicroFragmentAtlasInstanced",
         "troveMicroOpaqueVertexInstanced",
-        "troveMicroOpaqueFragmentBindless",
+        "troveMicroOpaqueFragmentAtlasInstanced",
         "troveCardVertexSingle",
         "troveCardFragmentSingle",
         "troveOverlayShapeVertex",
@@ -160,21 +160,30 @@ final class MetalWallRenderer {
         "troveMarqueeFragment",
     ]
 
-    private static func loadShaderLibrary(device: MTLDevice) -> (library: MTLLibrary, precompiled: Bool)? {
+    private static let bindlessRequiredShaderFunctions = [
+        "troveCardFragmentBindless",
+        "troveMicroFragmentBindless",
+        "troveMicroOpaqueFragmentBindless",
+    ]
+
+    private static func loadShaderLibrary(device: MTLDevice, requiresBindless: Bool) -> (library: MTLLibrary, precompiled: Bool)? {
+        let requiredFns = requiresBindless
+            ? (baseRequiredShaderFunctions + bindlessRequiredShaderFunctions)
+            : baseRequiredShaderFunctions
         // 1. Prefer precompiled `.metallib` inside app bundle (`TroveWall.metallib` -> `default.metallib`)
         for name in ["TroveWall", "default"] {
             if let url = Bundle.main.url(forResource: name, withExtension: "metallib"),
                let lib = try? device.makeLibrary(URL: url)
             {
-                let hasAll = requiredShaderFunctions.allSatisfy { lib.makeFunction(name: $0) != nil }
+                let hasAll = requiredFns.allSatisfy { lib.makeFunction(name: $0) != nil }
                 if hasAll {
                     return (lib, true)
                 }
             }
         }
-        // 2. Automatic CLT-safe fallback: runtime Metal 3 source compilation
+        // 2. Automatic CLT-safe fallback: runtime MSL compilation (3.0 for Tier-2 bindless, 2.4 for Tier-1)
         let opts = MTLCompileOptions()
-        opts.languageVersion = .version3_0
+        opts.languageVersion = requiresBindless ? .version3_0 : .version2_4
         do {
             let lib = try device.makeLibrary(source: kMetalWallShaderSource, options: opts)
             return (lib, false)
@@ -216,9 +225,21 @@ final class MetalWallRenderer {
         }
 
         let shadowPSO = makePSO(vName: "troveCardShadowVertex", fName: "troveCardShadowFragment", blending: true)
-        let instancedPSO = bindlessTier2 ? makePSO(vName: "troveCardVertexInstanced", fName: "troveCardFragmentBindless", blending: true) : nil
-        let microPSO = bindlessTier2 ? makePSO(vName: "troveMicroVertexInstanced", fName: "troveMicroFragmentBindless", blending: true) : nil
-        let microOpaquePSO = bindlessTier2 ? makePSO(vName: "troveMicroOpaqueVertexInstanced", fName: "troveMicroOpaqueFragmentBindless", blending: false) : nil
+        let instancedPSO = makePSO(
+            vName: "troveCardVertexInstanced",
+            fName: bindlessTier2 ? "troveCardFragmentBindless" : "troveCardFragmentAtlasInstanced",
+            blending: true
+        )
+        let microPSO = makePSO(
+            vName: "troveMicroVertexInstanced",
+            fName: bindlessTier2 ? "troveMicroFragmentBindless" : "troveMicroFragmentAtlasInstanced",
+            blending: true
+        )
+        let microOpaquePSO = makePSO(
+            vName: "troveMicroOpaqueVertexInstanced",
+            fName: bindlessTier2 ? "troveMicroOpaqueFragmentBindless" : "troveMicroOpaqueFragmentAtlasInstanced",
+            blending: false
+        )
 
         guard let singlePSO = makePSO(vName: "troveCardVertexSingle", fName: "troveCardFragmentSingle", blending: true),
               let shapePSO = makePSO(vName: "troveOverlayShapeVertex", fName: "troveOverlayShapeFragment", blending: true),
@@ -244,16 +265,16 @@ final class MetalWallRenderer {
         guard let queue = device.makeCommandQueue() else { return nil }
         self.commandQueue = queue
 
+        let bindlessTier2 = TroveMetalCapabilities.supportsBindless(for: device)
+        self.supportsBindless = bindlessTier2
+
         let t0 = CFAbsoluteTimeGetCurrent()
-        guard let loaded = Self.loadShaderLibrary(device: device) else {
+        guard let loaded = Self.loadShaderLibrary(device: device, requiresBindless: bindlessTier2) else {
             return nil
         }
         let library = loaded.library
         self.loadedPrecompiledMetallib = loaded.precompiled
         self.shaderCompileMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-
-        let bindlessTier2 = device.argumentBuffersSupport == .tier2
-        self.supportsBindless = bindlessTier2
         self.shaderLibrary = library
 
         guard let sdr = Self.buildPipelineBundle(
@@ -298,9 +319,11 @@ final class MetalWallRenderer {
         self.nearestSampler = nSamp
         self.textSampler = tSamp
 
+        let cpuTexMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         let fDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm_srgb, width: 1, height: 1, mipmapped: false
         )
+        fDesc.storageMode = cpuTexMode
         guard let fb = device.makeTexture(descriptor: fDesc) else { return nil }
         var px: [UInt8] = [0, 0, 0, 0]
         fb.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &px, bytesPerRow: 4)
@@ -313,6 +336,7 @@ final class MetalWallRenderer {
         arrDesc.height = 4
         arrDesc.arrayLength = 1
         arrDesc.mipmapLevelCount = 1
+        arrDesc.storageMode = cpuTexMode
         guard let fbArr = device.makeTexture(descriptor: arrDesc) else { return nil }
         var px4 = [UInt8](repeating: 0, count: 4 * 4 * 4)
         fbArr.replace(region: MTLRegionMake2D(0, 0, 4, 4), mipmapLevel: 0, slice: 0, withBytes: &px4, bytesPerRow: 16, bytesPerImage: 64)
@@ -432,10 +456,13 @@ final class MetalWallRenderer {
         let instBytes = capacity * MemoryLayout<CardInstance>.stride
         let resBytes = max(256, capacity) * MemoryLayout<MTLResourceID>.stride
         for _ in 0..<maxFramesInFlight {
-            if let ib = device.makeBuffer(length: instBytes, options: [.storageModeShared]),
-               let rb = device.makeBuffer(length: resBytes, options: [.storageModeShared]) {
+            guard let ib = device.makeBuffer(length: instBytes, options: [.storageModeShared]) else { continue }
+            if supportsBindless {
+                guard let rb = device.makeBuffer(length: resBytes, options: [.storageModeShared]) else { continue }
                 instanceBuffers.append(ib)
                 resourceIDBuffers.append(rb)
+            } else {
+                instanceBuffers.append(ib)
             }
         }
     }
@@ -539,7 +566,9 @@ final class MetalWallRenderer {
         }
         let newIdx = Int32(scratchTextures.count)
         scratchTextures.append(tex)
-        scratchResourceIDs.append(tex.gpuResourceID)
+        if supportsBindless {
+            scratchResourceIDs.append(tex.gpuResourceID)
+        }
         scratchTextureMap[oid] = newIdx
         return newIdx
     }
@@ -1053,8 +1082,8 @@ final class MetalWallRenderer {
             let bufIdx = activeRingSlot
             let neededInstBytes = scratchCombinedInstances.count * MemoryLayout<CardInstance>.stride
             let neededResBytes = scratchResourceIDs.count * MemoryLayout<MTLResourceID>.stride
-            if bundle.instancedPipeline != nil, bundle.microTilePipeline != nil, supportsBindless {
-                let neededSlots = max(totalCount, scratchResourceIDs.count)
+            if bundle.instancedPipeline != nil, bundle.microTilePipeline != nil {
+                let neededSlots = max(totalCount, supportsBindless ? scratchResourceIDs.count : 0)
                 if neededSlots > ringCapacity {
                     var nextCap = ringCapacity
                     while nextCap < neededSlots { nextCap *= 2 }
@@ -1130,6 +1159,113 @@ final class MetalWallRenderer {
                     case .microBlend:
                         encoder.setRenderPipelineState(microPSO)
                         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: op.range.count)
+                    }
+                }
+            } else if let heroPSO = bundle.instancedPipeline,
+                      let microPSO = bundle.microTilePipeline,
+                      bufIdx < instanceBuffers.count,
+                      instanceBuffers[bufIdx].length >= neededInstBytes
+            {
+                // Tier 1 non-bindless hybrid path (Intel UHD/Iris iGPUs & TROVE_GPU_SIMULATE_NON_APPLE=1):
+                // - Restores full Pass 1 analytic shadows via instanced draw
+                // - Batches all contiguous L0/L1/untextured cards into instanced AtlasInstanced draws
+                // - Falls back to per-card `singlePipeline` strictly for L2-textured cards (`kind == 3`)
+                let instBuf = instanceBuffers[bufIdx]
+                _ = scratchCombinedInstances.withUnsafeBytes { raw in
+                    memcpy(instBuf.contents(), raw.baseAddress!, raw.count)
+                }
+
+                encoder.setFragmentTexture(l0Tex, index: 0)
+                encoder.setFragmentTexture(l1Tex, index: 1)
+                encoder.setFragmentSamplerState(sampler, index: 0)
+                encoder.setFragmentSamplerState(l0Sampler, index: 1)
+                encoder.setFragmentSamplerState(l1Sampler, index: 2)
+                encoder.setFragmentSamplerState(nearestSampler, index: 3)
+
+                for op in drawOps where !op.range.isEmpty {
+                    var frameUniforms = FrameUniforms(
+                        viewportAndScale: SIMD4<Float>(vw, vh, 1.0 / scale, 14.0),
+                        accentLinear: accentVec,
+                        themeParams: SIMD4<Float>(
+                            isDark ? 1.0 : 0.0,
+                            isDark ? 0.35 : 0.30,
+                            isDark ? 0.30 : 0.10,
+                            op.alpha
+                        ),
+                        hdrParams: hdrVec
+                    )
+                    encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<FrameUniforms>.stride, index: 2)
+                    encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<FrameUniforms>.stride, index: 2)
+
+                    if op.kind == .hero, let shadowPSO = bundle.shadowPipeline {
+                        encoder.setVertexBuffer(instBuf, offset: 0, index: 0)
+                        encoder.setRenderPipelineState(shadowPSO)
+                        encoder.drawPrimitives(
+                            type: .triangleStrip,
+                            vertexStart: 0,
+                            vertexCount: 4,
+                            instanceCount: op.range.count,
+                            baseInstance: op.range.lowerBound
+                        )
+                    }
+
+                    let atlasPSO: MTLRenderPipelineState = {
+                        switch op.kind {
+                        case .hero: return heroPSO
+                        case .microOpaque: return bundle.microOpaquePipeline ?? microPSO
+                        case .microBlend: return microPSO
+                        }
+                    }()
+
+                    var cursor = op.range.lowerBound
+                    let endIdx = op.range.upperBound
+                    var boundSinglePSO = false
+                    var boundAtlasPSO = false
+
+                    while cursor < endIdx {
+                        let inst = scratchCombinedInstances[cursor]
+                        let baseIsL2 = Int(inst.texIndices.x) == 3
+                        let hiIsL2 = Int(inst.texIndices.z) == 3
+                        if !baseIsL2 && !hiIsL2 {
+                            let runStart = cursor
+                            cursor += 1
+                            while cursor < endIdx {
+                                let nextInst = scratchCombinedInstances[cursor]
+                                if Int(nextInst.texIndices.x) == 3 || Int(nextInst.texIndices.z) == 3 {
+                                    break
+                                }
+                                cursor += 1
+                            }
+                            if !boundAtlasPSO {
+                                encoder.setVertexBuffer(instBuf, offset: 0, index: 0)
+                                encoder.setRenderPipelineState(atlasPSO)
+                                boundAtlasPSO = true
+                                boundSinglePSO = false
+                            }
+                            encoder.drawPrimitives(
+                                type: .triangleStrip,
+                                vertexStart: 0,
+                                vertexCount: 4,
+                                instanceCount: cursor - runStart,
+                                baseInstance: runStart
+                            )
+                        } else {
+                            if !boundSinglePSO {
+                                encoder.setRenderPipelineState(bundle.singlePipeline)
+                                boundSinglePSO = true
+                                boundAtlasPSO = false
+                            }
+                            var singleInst = inst
+                            let bIdx = Int(singleInst.texIndices.y.rounded())
+                            let hIdx = Int(singleInst.texIndices.w.rounded())
+                            let bTex = (baseIsL2 && bIdx >= 0 && bIdx < scratchTextures.count) ? scratchTextures[bIdx] : fallbackTexture
+                            let hTex = (hiIsL2 && hIdx >= 0 && hIdx < scratchTextures.count) ? scratchTextures[hIdx] : fallbackTexture
+                            encoder.setVertexBytes(&singleInst, length: MemoryLayout<CardInstance>.stride, index: 0)
+                            encoder.setFragmentTexture(bTex, index: 2)
+                            encoder.setFragmentTexture(hTex, index: 3)
+                            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                            cursor += 1
+                        }
                     }
                 }
             } else {

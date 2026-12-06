@@ -180,7 +180,7 @@ struct BatchRenameSheet: View {
             Divider()
 
             if targetIds.isEmpty {
-                ContentUnavailableView(
+                TroveEmptyStateView(
                     TroveL10n.t("rename.s2.empty.title", fallback: "未选中需要重命名的素材"),
                     systemImage: "character.cursor.ibeam",
                     description: Text(TroveL10n.t("rename.s2.empty.desc", fallback: "请先在画布中选中一个或多个素材后再使用批量重命名。"))
@@ -1286,10 +1286,31 @@ struct SmartFolderEditorSheet: View {
             .labelsHidden()
             .frame(width: 165)
             .disabled(!appState.isWritable)
-        } else if prop == "traits" || prop == "pbrSlots" {
-            let options = (prop == "traits")
-                ? SmartFolderConditionRule.traitOptions
-                : SmartFolderConditionRule.pbrSlotOptions
+        } else if prop == "traits" || prop == "pbrSlots" || prop == "linkKind" {
+            let options: [(value: String, label: String)] = {
+                switch prop {
+                case "traits": return SmartFolderConditionRule.traitOptions
+                case "pbrSlots": return SmartFolderConditionRule.pbrSlotOptions
+                default: return SmartFolderConditionRule.linkKindOptions
+                }
+            }()
+            let pickerSymbol: String = {
+                switch prop {
+                case "traits": return "sparkles"
+                case "pbrSlots": return "cube.transparent"
+                default: return "link"
+                }
+            }()
+            let emptyLabel: String = {
+                switch prop {
+                case "traits":
+                    return TroveL10n.t("rename.s2.sf.val.pick_traits", fallback: "选择能力特征…")
+                case "pbrSlots":
+                    return TroveL10n.t("rename.s2.sf.val.pick_pbr_slots", fallback: "选择 PBR 通道…")
+                default:
+                    return TroveL10n.t("rename.v095.sf.val.pick_link_kind", fallback: "选择血缘关联类型…")
+                }
+            }()
             let selected = rule(groupId: groupId, ruleId: ruleId)?.listValues ?? []
             let selectedSet = Set(selected.map { $0.lowercased() })
             VStack(alignment: .leading, spacing: 5) {
@@ -1316,12 +1337,10 @@ struct SmartFolderEditorSheet: View {
                         }
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: prop == "traits" ? "sparkles" : "cube.transparent")
+                            Image(systemName: pickerSymbol)
                                 .font(.caption)
                             Text(selected.isEmpty
-                                ? (prop == "traits"
-                                    ? TroveL10n.t("rename.s2.sf.val.pick_traits", fallback: "选择能力特征…")
-                                    : TroveL10n.t("rename.s2.sf.val.pick_pbr_slots", fallback: "选择 PBR 通道…"))
+                                ? emptyLabel
                                 : TroveL10n.f("rename.s2.sf.val.selected_count", fallback: "已选 %lld 项", selected.count))
                                 .font(.caption)
                         }
@@ -1907,7 +1926,7 @@ private struct ShutterFractionField: View {
                     text = Self.format(seconds)
                 }
             }
-            .onChange(of: text) { _, next in
+            .troveOnChange(of: text) { _, next in
                 if let parsed = Self.parse(next) {
                     seconds = parsed
                 }

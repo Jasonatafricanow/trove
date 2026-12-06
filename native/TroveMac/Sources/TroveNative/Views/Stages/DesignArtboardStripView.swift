@@ -742,7 +742,7 @@ struct DesignArtboardStripView: View {
             }
         }
         .onAppear { reloadArtboards() }
-        .onChange(of: itemId) { _, _ in reloadArtboards() }
+        .troveOnChange(of: itemId) { _, _ in reloadArtboards() }
         .onDisappear { loadTask?.cancel() }
     }
 

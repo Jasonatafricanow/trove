@@ -17,6 +17,8 @@ body:
         - MCP Server (`--mcp` / `trove-mcp`)
         - HTTP Server (`trove-server`)
         - Browser Extension (`extension/`)
+        - Apple Photos Sync (`Photos/`)
+        - Raycast Extension (`integrations/raycast/`)
         - Build / Packaging / CI (`tools/`)
     validations:
       required: true
@@ -24,7 +26,7 @@ body:
     id: version
     attributes:
       label: Trove Version & macOS Version / 版本与系统环境
-      placeholder: "e.g. Trove v0.9.0, macOS 15.4 (M3 Pro)"
+      placeholder: "e.g. Trove v0.9.5, macOS 15.4 (M3 Pro) or macOS 13.7 (Intel i7)"
     validations:
       required: true
   - type: dropdown
@@ -35,6 +37,7 @@ body:
         - Managed `.trovelib`
         - Managed `.trovelib` (iCloud Drive Sync)
         - In-Place folder
+        - Apple Photos (Zero-Copy Sync)
         - Legacy `.library`
         - N/A
   - type: textarea

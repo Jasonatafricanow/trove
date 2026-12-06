@@ -1,12 +1,12 @@
-/* Trove 采集 v3 —— background service worker（MV3）
+/* Trove 采集 v4 —— background service worker（MV3）
  * 职责：
  *   1) 自动发现本机 Trove（端口 8770..=8779 全范围探测，与 trove-ingest 完全对齐；
  *      优先 Trove Native，兼容 Legacy Python / trove-server，并输出服务端版本兼容提示）。
  *   2) 透传可选本地配对码 X-Trove-Token，清晰区分 authRequired 与 not_running。
  *   3) 代理全套采集接口：/api/folders、/api/tags、/api/collect、/api/collect/check、/api/collect/upload、/api/collect/asset。
- *   4) 区域截图、可见区域截图（captureVisibleTab → Blob 上传）、书签与选中文本/代码/Prompt 摘录，优雅降级兼容旧端。
+ *   4) 区域截图、可见区域截图、滚屏全页长截图节流采样、MSE 视频当前帧与时间戳书签、Reader Clean Markdown、离线网页归档与色板采集，优雅降级兼容旧端。
  *   5) 统一有界存储队列（BoundedStorageQueue）管理 chrome.storage.local 离线重试与失败记录。
- *   6) 键盘快捷键（commands）、右键菜单与工具条徽标。
+ *   6) 键盘快捷键（commands，保留 4 快捷键上限）、右键菜单与工具条徽标。
  */
 'use strict';
 
@@ -15,6 +15,7 @@ const PORT_MIN = 8770;
 const PORT_MAX = 8779;
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_FETCH_IMAGE_BYTES = 15 * 1024 * 1024;
+const MAX_FETCH_FONT_BYTES = 350 * 1024;
 const MAX_PREVIEW_BYTES = 4 * 1024 * 1024;
 const RETINA_PNG_FALLBACK_B64_CHARS = Math.floor(2.4 * 1024 * 1024);
 const QUEUE_STORAGE_KEY = 'offlineQueue';
@@ -32,6 +33,7 @@ let activePort = null;
 let lastProbeInfo = null;
 let tagsCache = { key: '', ts: 0, tags: [] };
 let flushingQueue = false;
+let lastCaptureTabTs = 0;
 
 function bgT(key, fallback, subs) {
   try {
@@ -55,9 +57,9 @@ function bgT(key, fallback, subs) {
 
 function extVersion() {
   try {
-    return (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '0.8.5';
+    return (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '0.9.5';
   } catch (e) {
-    return '0.8.5';
+    return '0.9.5';
   }
 }
 
@@ -791,6 +793,7 @@ async function performCollectAsset(payload, opts) {
     body_json: bodyJson,
     previewText: previewText,
     preview_text: previewText,
+    annotation: payload.annotation || '',
     codeLang: payload.codeLang || '',
     folderId: payload.folderId || null,
     tags: Array.isArray(payload.tags) ? payload.tags : []
@@ -854,6 +857,38 @@ function captureVisibleTabWithFormat(windowId, opts) {
       else resolve(dataUrl);
     });
   });
+}
+
+function sleepBg(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+async function captureVisibleTabThrottled(windowId, opts) {
+  const maxPerSec = (chrome.tabs && typeof chrome.tabs.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND === 'number' &&
+    chrome.tabs.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND > 0)
+    ? chrome.tabs.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND
+    : 2;
+  const minIntervalMs = Math.ceil(1000 / maxPerSec) + 45;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const elapsed = Date.now() - lastCaptureTabTs;
+    if (elapsed < minIntervalMs) {
+      await sleepBg(minIntervalMs - elapsed);
+    }
+    try {
+      const url = await captureVisibleTabWithFormat(windowId, opts);
+      lastCaptureTabTs = Date.now();
+      return url;
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (attempt < 2 && /MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|quota/i.test(msg)) {
+        lastCaptureTabTs = Date.now();
+        await sleepBg(minIntervalMs + 150 * (attempt + 1));
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw new Error(bgT('errCapturePageFailed', 'Unable to capture the current page'));
 }
 
 async function reencodeDataUrlToJpeg(dataUrl, quality) {
@@ -1176,8 +1211,70 @@ function defaultRefererForImageUrl(url, explicitReferer) {
     if (/(^|\.)sinaimg\.cn$/.test(h)) return 'https://weibo.com/';
     if (/(^|\.)midjourney\.com$/.test(h)) return 'https://www.midjourney.com/';
     if (/(^|\.)cdninstagram\.com$/.test(h)) return 'https://www.instagram.com/';
+    if (/(^|\.)zcool\.cn$|(^|\.)zcool\.com\.cn$/.test(h)) return 'https://www.zcool.com.cn/';
+    if (/(^|\.)sketchfab\.com$/.test(h)) return 'https://sketchfab.com/';
+    if (/(^|\.)polyhaven\.(com|org)$/.test(h)) return 'https://polyhaven.com/';
+    if (/(^|\.)vimeocdn\.com$/.test(h)) return 'https://vimeo.com/';
+    if (/(^|\.)cosmos\.so$/.test(h)) return 'https://www.cosmos.so/';
   } catch (e) {}
   return '';
+}
+
+function sniffSafeFontMagicBg(bytes) {
+  if (!bytes || bytes.length < 4) return null;
+  if (bytes[0] === 0x77 && bytes[1] === 0x4f && bytes[2] === 0x46 && bytes[3] === 0x32) {
+    return { mime: 'font/woff2', format: 'woff2' };
+  }
+  if (bytes[0] === 0x77 && bytes[1] === 0x4f && bytes[2] === 0x46 && bytes[3] === 0x46) {
+    return { mime: 'font/woff', format: 'woff' };
+  }
+  if (bytes[0] === 0x4f && bytes[1] === 0x54 && bytes[2] === 0x54 && bytes[3] === 0x4f) {
+    return { mime: 'font/otf', format: 'opentype' };
+  }
+  if ((bytes[0] === 0x00 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) ||
+      (bytes[0] === 0x74 && bytes[1] === 0x72 && bytes[2] === 0x75 && bytes[3] === 0x65)) {
+    return { mime: 'font/ttf', format: 'truetype' };
+  }
+  return null;
+}
+
+async function fetchFontDataInWorker(msg) {
+  const rawUrl = String((msg && msg.url) || '').trim();
+  if (!/^https?:\/\//i.test(rawUrl)) {
+    return { ok: false, status: 400, error: 'Only http/https font URLs are supported' };
+  }
+  const maxBytes = (msg && typeof msg.maxBytes === 'number' && msg.maxBytes > 0)
+    ? Math.min(msg.maxBytes, MAX_FETCH_FONT_BYTES)
+    : MAX_FETCH_FONT_BYTES;
+  const timeoutMs = (msg && typeof msg.timeout === 'number' && msg.timeout > 0)
+    ? Math.min(msg.timeout, 15000)
+    : 5000;
+  const ac = new AbortController();
+  const timer = setTimeout(function () { ac.abort(); }, timeoutMs);
+  try {
+    const res = await fetch(rawUrl, { method: 'GET', credentials: 'omit', cache: 'force-cache', signal: ac.signal });
+    if (!res.ok) return { ok: false, status: res.status, error: 'HTTP ' + res.status };
+    const cl = parseInt(res.headers.get('content-length') || '0', 10);
+    if (cl > maxBytes) return { ok: false, status: 413, error: 'Font exceeds size cap' };
+    const buf = await res.arrayBuffer();
+    if (!buf || !buf.byteLength || buf.byteLength > maxBytes) {
+      return { ok: false, status: 413, error: 'Font empty or exceeds size cap' };
+    }
+    const bytes = new Uint8Array(buf);
+    const info = sniffSafeFontMagicBg(bytes);
+    if (!info) return { ok: false, status: 415, error: 'Invalid font binary magic' };
+    return {
+      ok: true,
+      dataUrl: 'data:' + info.mime + ';base64,' + bytesToBase64(bytes),
+      mime: info.mime,
+      format: info.format,
+      size: bytes.byteLength
+    };
+  } catch (e) {
+    return { ok: false, status: 0, error: String((e && e.message) || e) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function fetchImageDataInWorker(msg) {
@@ -1263,6 +1360,7 @@ async function fetchImageDataInWorker(msg) {
 const HANDLERS = {
   probe: function () { return probe(); },
   FETCH_IMAGE_DATA: function (msg) { return fetchImageDataInWorker(msg || {}); },
+  FETCH_FONT_DATA: function (msg) { return fetchFontDataInWorker(msg || {}); },
   folders: async function () {
     const r = await api('/api/folders', { timeout: 8000 });
     return {
@@ -1308,6 +1406,41 @@ const HANDLERS = {
     const payload = await applyStoredDefaults(msg, { kind: 'web_archive', mimeType: 'text/html' }, function () { return [bgT('tagWebArchive', 'web-archive')]; });
     return performUpload(payload, { skipQueue: !!(msg && msg.skipQueue) });
   },
+  uploadVideoFrame: async function (msg) {
+    const payload = await applyStoredDefaults(msg, { kind: 'video_frame' }, function () {
+      return [bgT('tagVideoFrame', 'video-frame'), bgT('tagTimestamp', 'timestamp')];
+    });
+    const res = await performUpload(payload, { skipQueue: !!(msg && msg.skipQueue) });
+    if (res && res.unsupported && payload.pageUrl && /^https?:/i.test(payload.pageUrl)) {
+      const fb = await performCollectAsset({
+        kind: 'web_bookmark',
+        domain: 'web_archive',
+        name: payload.title || 'Video Bookmark',
+        title: payload.title || 'Video Bookmark',
+        url: payload.pageUrl,
+        pageUrl: payload.pageUrl,
+        bodyText: payload.pageUrl,
+        bodyJson: payload.videoMeta || { url: payload.pageUrl, title: payload.title },
+        previewText: payload.annotation || payload.pageUrl,
+        annotation: payload.annotation || '',
+        folderId: payload.folderId || null,
+        tags: payload.tags || []
+      }, { skipQueue: !!(msg && msg.skipQueue) });
+      if (fb && fb.ok) fb.downgraded = true;
+      return fb;
+    }
+    return res;
+  },
+  collectReaderMarkdown: async function (msg) {
+    const payload = await applyStoredDefaults(msg, {
+      kind: 'markdown_note',
+      domain: 'text_code',
+      codeLang: 'markdown'
+    }, function () {
+      return [bgT('tagReader', 'reader'), 'markdown'];
+    });
+    return performCollectAsset(payload, { skipQueue: !!(msg && msg.skipQueue) });
+  },
   startWebArchive: function () {
     return dispatchActiveTab({
       msgType: 'trove:archive-page',
@@ -1315,6 +1448,33 @@ const HANDLERS = {
       urlError: bgT('errArchiveHttpOnly', 'Offline web archive only supports http/https pages'),
       catchError: bgT('errArchiveCannotRun', 'Unable to archive this page (refresh and try again)'),
       onResponse: function (r) { return r || { ok: false, error: bgT('errArchiveNoResponse', 'No response from web archive') }; }
+    });
+  },
+  startReaderMarkdown: function () {
+    return dispatchActiveTab({
+      msgType: 'trove:reader-markdown',
+      requireHttp: true,
+      urlError: bgT('errReaderHttpOnly', 'Reader Markdown only supports http/https pages'),
+      catchError: bgT('errReaderCannotRun', 'Unable to extract Markdown on this page (refresh and try again)'),
+      onResponse: function (r) { return r || { ok: false, error: bgT('errReaderNoResponse', 'No response from Reader Markdown') }; }
+    });
+  },
+  startCaptureVideoFrame: function () {
+    return dispatchActiveTab({
+      msgType: 'trove:capture-video-frame',
+      rejectInternal: true,
+      urlError: bgT('errVideoInternal', 'Video frame capture is not supported on built-in browser pages'),
+      catchError: bgT('errVideoCannotRun', 'Unable to capture video frame on this page (refresh and try again)'),
+      onResponse: function (r) { return r || { ok: false, error: bgT('errNoVideoFound', 'No active video found on this page') }; }
+    });
+  },
+  startCaptureFullPage: function () {
+    return dispatchActiveTab({
+      msgType: 'trove:capture-fullpage',
+      rejectInternal: true,
+      urlError: bgT('errInternalPageCapture', 'Screenshots are not supported on built-in browser pages'),
+      catchError: bgT('errFullPageCannotRun', 'Full-page screenshot is unavailable on this page (refresh and try again)'),
+      onResponse: function (r) { return r || { ok: false, error: bgT('errCapturePageFailed', 'Unable to capture the current page') }; }
     });
   },
   startExtractPalette: function () {
@@ -1329,7 +1489,16 @@ const HANDLERS = {
   captureVisibleRaw: async function (msg, sender) {
     const winId = (sender && sender.tab && sender.tab.windowId != null) ? sender.tab.windowId : null;
     try {
-      return { ok: true, dataUrl: await captureVisibleTabPng(winId) };
+      if (msg && (msg.throttled || msg.rawPng)) {
+        const dataUrl = msg.throttled
+          ? await captureVisibleTabThrottled(winId, { format: 'png' })
+          : await captureVisibleTabWithFormat(winId, { format: 'png' });
+        lastCaptureTabTs = Date.now();
+        return { ok: true, dataUrl: dataUrl };
+      }
+      const dataUrl = await captureVisibleTabPng(winId);
+      lastCaptureTabTs = Date.now();
+      return { ok: true, dataUrl: dataUrl };
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
     }
@@ -1443,10 +1612,13 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
 function getContextMenus() {
   return [
     { id: 'trove-collect', title: bgT('menuCollect', 'Save to Trove'), contexts: ['image', 'video', 'page', 'link'] },
+    { id: 'trove-capture-video-frame', title: bgT('menuCaptureVideoFrame', 'Capture Video Frame & Timestamp'), contexts: ['video', 'page'] },
     { id: 'trove-select', title: bgT('menuSelect', 'Box-Select Batch Download\u2026'), contexts: ['page', 'image', 'video'] },
     { id: 'trove-capture-region', title: bgT('menuCaptureRegion', 'Capture Region Screenshot\u2026'), contexts: ['page', 'image', 'video'] },
     { id: 'trove-capture-visible', title: bgT('menuCaptureVisible', 'Capture Visible Area'), contexts: ['page'] },
+    { id: 'trove-capture-fullpage', title: bgT('menuCaptureFullPage', 'Capture Full Page (Scroll)'), contexts: ['page'] },
     { id: 'trove-bookmark', title: bgT('menuBookmark', 'Save Page Bookmark'), contexts: ['page'] },
+    { id: 'trove-reader-markdown', title: bgT('menuReaderMarkdown', 'Save Clean Markdown (Reader)'), contexts: ['page'] },
     { id: 'trove-web-archive', title: bgT('menuWebArchive', 'Save Offline Web Archive'), contexts: ['page'] },
     { id: 'trove-extract-palette', title: bgT('menuExtractPalette', 'Extract Page Palette (6 Colors + CSS Vars)'), contexts: ['page'] },
     { id: 'trove-clip-selection', title: bgT('menuClipSelection', 'Clip Selection to Trove (Auto Text/Code/Prompt)'), contexts: ['selection'] },
@@ -1457,6 +1629,8 @@ function getContextMenus() {
 
 const MENU_TAB_MESSAGES = {
   'trove-web-archive': 'trove:archive-page',
+  'trove-reader-markdown': 'trove:reader-markdown',
+  'trove-capture-fullpage': 'trove:capture-fullpage',
   'trove-extract-palette': 'trove:extract-palette',
   'trove-select': 'trove:select',
   'trove-capture-region': 'trove:capture-region'
@@ -1557,6 +1731,8 @@ chrome.contextMenus.onClicked.addListener(function (info, tab) {
   } else if (id === 'trove-clip-selection' || id === 'trove-clip-code' || id === 'trove-clip-prompt') {
     const forced = id === 'trove-clip-code' ? 'code_snippet' : (id === 'trove-clip-prompt' ? 'prompt_template' : null);
     handleCollectSelection(info, tab, forced).catch(function () {});
+  } else if (id === 'trove-capture-video-frame') {
+    sendTabMessage(tab.id, { type: 'trove:capture-video-frame', fromContext: true }).catch(function () {});
   } else if (id === 'trove-collect') {
     chrome.tabs.sendMessage(tab.id, {
       type: 'trove:context-collect',

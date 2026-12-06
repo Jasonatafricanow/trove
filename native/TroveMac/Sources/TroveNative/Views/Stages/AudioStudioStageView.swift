@@ -21,6 +21,9 @@ struct AudioStudioStageView: View {
     let folderAllowed: Bool
     let onToast: (String, ToastSeverity) -> Void
     var onTranscriptUpdated: (([TranscriptSegment], [String]) -> Void)? = nil
+    var libHandle: TroveLibraryHandle? = nil
+    var vaultFilter: StageVaultFilter = .none
+    var onOpenABCompare: ((UInt32, UInt32) -> Void)? = nil
 
     private let audioEngine = AmbientAudioEngine.shared
     @ObservedObject private var transcriptionManager = MediaTranscriptionManager.shared
@@ -195,6 +198,31 @@ struct AudioStudioStageView: View {
 
                 waveformAndTransportSection
 
+                if libHandle != nil {
+                    HarmonicCompatibilityStripView(
+                        libHandle: libHandle,
+                        currentItemId: context.itemId,
+                        currentBPM: context.domainMeta?.audioBpm.map(Float.init),
+                        currentKey: context.domainMeta?.audioKey,
+                        currentUCS: context.domainMeta?.audioUcsCat,
+                        vaultFilter: vaultFilter,
+                        actionLabel: onOpenABCompare != nil
+                            ? TroveL10n.t("audio.harmonic.open_ab", fallback: "A/B 等响度比稿")
+                            : TroveL10n.t("audio.harmonic.audition", fallback: "试听"),
+                        onSelectTrack: { match in
+                            if let onOpenABCompare {
+                                onOpenABCompare(context.itemIdx, match.itemIdx)
+                            } else {
+                                AmbientAudioEngine.shared.play(
+                                    assetId: match.id,
+                                    title: match.title,
+                                    path: match.path
+                                )
+                            }
+                        }
+                    )
+                }
+
                 if !resolvedStems.isEmpty {
                     stemMixerSection
                 }
@@ -221,9 +249,9 @@ struct AudioStudioStageView: View {
         .onReceive(Self.coarsePatchPublisher) { patch in
             applyCoarsePatch(patch)
         }
-        .onChange(of: primaryURL) { _, _ in loadAudioStage() }
-        .onChange(of: context.itemId) { _, _ in loadAudioStage() }
-        .onChange(of: transcriptionManager.lastOutcomesByKey[assetKey]) { _, outcome in
+        .troveOnChange(of: primaryURL) { _, _ in loadAudioStage() }
+        .troveOnChange(of: context.itemId) { _, _ in loadAudioStage() }
+        .troveOnChange(of: transcriptionManager.lastOutcomesByKey[assetKey]) { _, outcome in
             guard let outcome else { return }
             self.transcriptSegments = outcome.segments
             self.soundTags = outcome.soundTags
@@ -1239,7 +1267,7 @@ private struct AudioStudioWaveformAndTimecodeLeafView: View {
         .onAppear {
             currentTime = isActiveInEngine ? AmbientAudioEngine.shared.currentTime : 0
         }
-        .onChange(of: isActiveInEngine) { _, active in
+        .troveOnChange(of: isActiveInEngine) { _, active in
             currentTime = active ? AmbientAudioEngine.shared.currentTime : 0
         }
         .onReceive(AmbientAudioEngine.shared.$currentTime) { nextTime in
@@ -1333,7 +1361,7 @@ private struct AudioStudioTranscriptSegmentsView: View {
                 activeSegmentIndex = nextIdx
             }
         }
-        .onChange(of: isActiveInEngine) { _, active in
+        .troveOnChange(of: isActiveInEngine) { _, active in
             if !active { activeSegmentIndex = nil }
         }
     }

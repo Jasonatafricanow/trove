@@ -1159,10 +1159,10 @@ struct CodeSandboxStageView: View {
         )
         .shadow(color: .black.opacity(isDark ? 0.45 : 0.18), radius: 28, y: 12)
         .onAppear { loadCodeAndPreview() }
-        .onChange(of: context.itemId) { _, _ in loadCodeAndPreview() }
-        .onChange(of: primaryURL) { _, _ in loadCodeAndPreview() }
-        .onChange(of: findQuery) { _, _ in recomputeFindMatches() }
-        .onChange(of: appState?.isWritable ?? true) { _, writable in
+        .troveOnChange(of: context.itemId) { _, _ in loadCodeAndPreview() }
+        .troveOnChange(of: primaryURL) { _, _ in loadCodeAndPreview() }
+        .troveOnChange(of: findQuery) { _, _ in recomputeFindMatches() }
+        .troveOnChange(of: appState?.isWritable ?? true) { _, writable in
             if !writable && isEditingVirtual {
                 isEditingVirtual = false
                 editDraft = codeText
@@ -1184,7 +1184,7 @@ struct CodeSandboxStageView: View {
                 }
             }
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "fF")) { press in
+        .troveOnKeyPress(characters: CharacterSet(charactersIn: "fF")) { press in
             if press.modifiers.contains(.command) {
                 showFindBar = true
                 isFindFocused = true
@@ -1192,7 +1192,7 @@ struct CodeSandboxStageView: View {
             }
             return .ignored
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "sS")) { press in
+        .troveOnKeyPress(characters: CharacterSet(charactersIn: "sS")) { press in
             if press.modifiers.contains(.command) && isEditingVirtual {
                 saveVirtualEdit()
                 return .handled
@@ -1359,7 +1359,7 @@ struct CodeSandboxStageView: View {
                 .foregroundStyle(.primary)
                 .focused($isFindFocused)
                 .onSubmit { stepFindMatch(1) }
-                .onKeyPress(.escape) {
+                .troveOnKeyPress(.escape) {
                     if showFindBar {
                         showFindBar = false
                         findQuery = ""

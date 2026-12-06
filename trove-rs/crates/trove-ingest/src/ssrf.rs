@@ -428,7 +428,7 @@ mod macos_proxy_api {
     type CFTypeID = usize;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
+    const K_CF_NUMBER_SINT64_TYPE: CFIndex = 4;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -450,7 +450,7 @@ mod macos_proxy_api {
             buffer_size: CFIndex,
             encoding: u32,
         ) -> u8;
-        fn CFNumberGetValue(number: CFNumberRef, the_type: i32, value_ptr: *mut c_void) -> u8;
+        fn CFNumberGetValue(number: CFNumberRef, the_type: CFIndex, value_ptr: *mut c_void) -> u8;
         fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
         fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
         fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;

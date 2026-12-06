@@ -697,6 +697,170 @@ private func verifyL0AstcTopLeftOrientation(device: MTLDevice) -> Bool {
     return topRed && botBlue
 }
 
+private func verifyL0Bc7TopLeftOrientationAndReadback(device: MTLDevice) -> Bool {
+    guard TroveMetalCapabilities.supportsBC7(for: device),
+          L0AstcAtlasStore.bc7BinMagic == 0x544C4234
+    else { return false }
+
+    let cellPx = 64
+    let mipCount = 4
+    var bgra = [UInt8](repeating: 0, count: cellPx * cellPx * 4)
+    for y in 0..<cellPx {
+        for x in 0..<cellPx {
+            let i = (y * cellPx + x) * 4
+            if y < cellPx / 2 {
+                if x < cellPx / 2 {
+                    // Top-left quadrant: pure Red (BGRA: 0, 0, 255, 255)
+                    bgra[i] = 0; bgra[i + 1] = 0; bgra[i + 2] = 255; bgra[i + 3] = 255
+                } else {
+                    // Top-right quadrant: pure Green (BGRA: 0, 255, 0, 255)
+                    bgra[i] = 0; bgra[i + 1] = 255; bgra[i + 2] = 0; bgra[i + 3] = 255
+                }
+            } else {
+                // Bottom half: pure Blue (BGRA: 255, 0, 0, 255)
+                bgra[i] = 255; bgra[i + 1] = 0; bgra[i + 2] = 0; bgra[i + 3] = 255
+            }
+        }
+    }
+
+    guard let mipChain = AtlasTileRasterizer.encodeBC7MipChain(bgra: bgra, cellPx: cellPx, mipCount: mipCount),
+          mipChain.count == 5440,
+          mipChain.count == AtlasTileRasterizer.expectedTotalBC7Bytes(cellPx: cellPx, mipCount: mipCount)
+    else { return false }
+
+    let uploadMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
+    let srcDesc = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: .bc7_rgbaUnorm_srgb,
+        width: cellPx,
+        height: cellPx,
+        mipmapped: true
+    )
+    srcDesc.mipmapLevelCount = mipCount
+    srcDesc.usage = [.shaderRead]
+    srcDesc.storageMode = uploadMode
+
+    let dstDesc = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: .bgra8Unorm_srgb,
+        width: cellPx,
+        height: cellPx,
+        mipmapped: false
+    )
+    dstDesc.usage = [.renderTarget, .shaderRead]
+    dstDesc.storageMode = uploadMode
+
+    let msl = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Bc7VerifyOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+    vertex Bc7VerifyOut verifyBc7Vert(uint vid [[vertex_id]]) {
+        const float2 pos[3] = {
+            float2(-1.0,  1.0),
+            float2( 3.0,  1.0),
+            float2(-1.0, -3.0)
+        };
+        const float2 uv[3] = {
+            float2(0.0, 0.0),
+            float2(2.0, 0.0),
+            float2(0.0, 2.0)
+        };
+        Bc7VerifyOut out;
+        out.position = float4(pos[vid], 0.0, 1.0);
+        out.uv = uv[vid];
+        return out;
+    }
+    fragment float4 verifyBc7Frag(
+        Bc7VerifyOut in [[stage_in]],
+        texture2d<float> t [[texture(0)]]
+    ) {
+        constexpr sampler s(filter::nearest, address::clamp_to_edge);
+        return t.sample(s, in.uv);
+    }
+    """
+
+    let rpd = MTLRenderPipelineDescriptor()
+    guard let srcTex = device.makeTexture(descriptor: srcDesc),
+          let dstTex = device.makeTexture(descriptor: dstDesc),
+          let lib = try? device.makeLibrary(source: msl, options: nil),
+          let vFn = lib.makeFunction(name: "verifyBc7Vert"),
+          let fFn = lib.makeFunction(name: "verifyBc7Frag")
+    else { return false }
+
+    rpd.vertexFunction = vFn
+    rpd.fragmentFunction = fFn
+    rpd.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
+
+    guard let pso = try? device.makeRenderPipelineState(descriptor: rpd),
+          let cq = device.makeCommandQueue(),
+          let cb = cq.makeCommandBuffer()
+    else { return false }
+
+    mipChain.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var offset = 0
+        var dim = cellPx
+        for mip in 0..<mipCount {
+            let bx = (dim + 3) / 4
+            let by = (dim + 3) / 4
+            let bpr = bx * 16
+            let sliceBytes = bpr * by
+            guard offset + sliceBytes <= mipChain.count else { break }
+            srcTex.replace(
+                region: MTLRegionMake2D(0, 0, dim, dim),
+                mipmapLevel: mip,
+                withBytes: base.advanced(by: offset),
+                bytesPerRow: bpr
+            )
+            offset += sliceBytes
+            dim = max(4, dim / 2)
+        }
+    }
+
+    let pass = MTLRenderPassDescriptor()
+    pass.colorAttachments[0].texture = dstTex
+    pass.colorAttachments[0].loadAction = .clear
+    pass.colorAttachments[0].storeAction = .store
+    pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+    guard let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return false }
+    enc.setRenderPipelineState(pso)
+    enc.setFragmentTexture(srcTex, index: 0)
+    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    enc.endEncoding()
+
+    let syncBefore = TroveMetalCapabilities.managedReadbackSyncCount
+    TroveMetalCapabilities.synchronizeForCPUReadback(texture: dstTex, on: cb)
+    cb.commit()
+    cb.waitUntilCompleted()
+
+    guard cb.status == .completed,
+          TroveMetalCapabilities.managedReadbackSyncCount > syncBefore
+    else { return false }
+
+    let bpr = cellPx * 4
+    var readback = [UInt8](repeating: 0, count: cellPx * bpr)
+    readback.withUnsafeMutableBytes { raw in
+        if let base = raw.baseAddress {
+            dstTex.getBytes(base, bytesPerRow: bpr, from: MTLRegionMake2D(0, 0, cellPx, cellPx), mipmapLevel: 0)
+        }
+    }
+
+    func pixel(_ x: Int, _ y: Int) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        let o = y * bpr + x * 4
+        return (r: readback[o + 2], g: readback[o + 1], b: readback[o], a: readback[o + 3])
+    }
+
+    let tl = pixel(16, 16)
+    let tr = pixel(48, 16)
+    let bl = pixel(16, 48)
+    let topLeftRed = tl.r > 220 && tl.g < 30 && tl.b < 30 && tl.a > 240
+    let topRightGreen = tr.g > 220 && tr.r < 30 && tr.b < 30 && tr.a > 240
+    let botBlue = bl.b > 220 && bl.r < 30 && bl.g < 30 && bl.a > 240
+    return topLeftRed && topRightGreen && botBlue
+}
+
 @MainActor
 private func runP1DisplayP3UnificationL0V2AndHDRToggle(tempRoot: URL) async -> E2ECaseResult {
     await E2EProbeUtil.runCase(suite: "p1", name: "p1_display_p3_unification_l0_v2_and_hdr_toggle") {
@@ -716,15 +880,21 @@ private func runP1DisplayP3UnificationL0V2AndHDRToggle(tempRoot: URL) async -> E
         let stateToggleOk = toggleOffOk && toggleOnOk && !appState.enableHDRPreview
 
         var metalOk = false
-        var astcOrientationOk = false
+        var l0OrientationOk = false
+        var usedBC7Backend = false
         var rendererHDROk = false
         var pipelineHDROk = false
         var hostViewOk = false
         var headroomVal: Double = 1.0
 
-        if let device = MTLCreateSystemDefaultDevice() {
+        if let device = TroveMetalCapabilities.sharedDevice {
             metalOk = true
-            astcOrientationOk = verifyL0AstcTopLeftOrientation(device: device)
+            if TroveMetalCapabilities.supportsASTC(for: device) {
+                l0OrientationOk = verifyL0AstcTopLeftOrientation(device: device)
+            } else {
+                usedBC7Backend = true
+                l0OrientationOk = verifyL0Bc7TopLeftOrientationAndReadback(device: device)
+            }
             let pipeline = MediaDecodePipeline(
                 device: device,
                 maxEntries: 32,
@@ -757,14 +927,16 @@ private func runP1DisplayP3UnificationL0V2AndHDRToggle(tempRoot: URL) async -> E
             hostView.teardownForRemoval()
         }
 
-        let passed = atlasP3Ok && skimP3Ok && l0V2Ok && stateToggleOk && metalOk && astcOrientationOk && rendererHDROk && pipelineHDROk && hostViewOk
+        let passed = atlasP3Ok && skimP3Ok && l0V2Ok && stateToggleOk && metalOk && l0OrientationOk && rendererHDROk && pipelineHDROk && hostViewOk
+        let backendLabel = usedBC7Backend ? "BC7 Mode 6" : "ASTC"
         return ProbeCaseOutcome(
             passed: passed,
             detail: passed
-                ? "Display P3 unified (Atlas/VideoSkim/MetalLayer), L0 ASTC v\(L0AstcAtlasStore.cacheFormatVersion) top-left orientation verified, MetalWallRenderer rgba16Float HDR pipeline & offscreen MetalWallHostView toggle verified"
-                : "atlasP3=\(atlasP3Ok) skimP3=\(skimP3Ok) l0V2=\(l0V2Ok)(v\(L0AstcAtlasStore.cacheFormatVersion)) astcOrient=\(astcOrientationOk) stateToggle=\(stateToggleOk) metal=\(metalOk) rendHDR=\(rendererHDROk) pipeHDR=\(pipelineHDROk) host=\(hostViewOk)(edr=\(headroomVal))",
+                ? "Display P3 unified (Atlas/VideoSkim/MetalLayer), L0 \(backendLabel) v\(L0AstcAtlasStore.cacheFormatVersion) top-left orientation verified, MetalWallRenderer rgba16Float HDR pipeline & offscreen MetalWallHostView toggle verified"
+                : "atlasP3=\(atlasP3Ok) skimP3=\(skimP3Ok) l0V2=\(l0V2Ok)(v\(L0AstcAtlasStore.cacheFormatVersion)) l0Orient(\(backendLabel))=\(l0OrientationOk) stateToggle=\(stateToggleOk) metal=\(metalOk) rendHDR=\(rendererHDROk) pipeHDR=\(pipelineHDROk) host=\(hostViewOk)(edr=\(headroomVal))",
             metrics: [
                 "l0_cache_version": Int(L0AstcAtlasStore.cacheFormatVersion),
+                "l0_backend": usedBC7Backend ? "bc7" : "astc",
                 "screen_max_edr_headroom": headroomVal,
             ]
         )

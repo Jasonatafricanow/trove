@@ -1760,10 +1760,11 @@ pub async fn post_watch_dirs(State(st): State<Arc<AppState>>, body: Bytes) -> Re
             };
             let canon_str = canon.to_string_lossy().into_owned();
             let want_norm = norm_path_str(&canon);
-            let exists = cfg
-                .rules
-                .iter()
-                .any(|r| norm_path_str(Path::new(&r.dir)) == want_norm);
+            let cur_lib_id = trove_core::platform::stable_library_key_in(&st.state_dir, &lib_path);
+            let exists = cfg.rules.iter().any(|r| {
+                r.matches_library_id(Some(&cur_lib_id))
+                    && norm_path_str(Path::new(&r.dir)) == want_norm
+            });
             if !exists {
                 cfg.rules.push(WatchRule {
                     id: format!("srv-{}", cfg.rules.len() + 1),
@@ -1774,6 +1775,7 @@ pub async fn post_watch_dirs(State(st): State<Arc<AppState>>, body: Bytes) -> Re
                     preserve_subdirs: false,
                     auto_tags: Vec::new(),
                     import_existing: false,
+                    library_id: Some(cur_lib_id),
                 });
             }
         }

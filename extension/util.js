@@ -1,8 +1,8 @@
-/* Trove 采集 v2 —— content script 公共工具（经典脚本，零构建、无模块系统）
+/* Trove 采集 v4 —— content script 公共工具（经典脚本，零构建、无模块系统）
  * 职责：
  *   1) 与 background 通信、chrome.storage 读写；
- *   2) 媒体源降级链：站点适配器 → video → img（含 data:/blob:）→ canvas → inline SVG → background-image → 链接；
- *   3) Canvas / SVG / data: / blob: / 登录态受限图提取为 Base64 Blob 走 POST /api/collect/upload 兜底；
+ *   2) 媒体源降级链：站点适配器 → video（含 blob: MSE 截帧 + 时间戳书签）→ img（含 data:/blob:）→ canvas → inline SVG → background-image → 链接；
+ *   3) Canvas / SVG / MSE Video Frame / data: / blob: / 登录态受限图提取为 Base64 Blob 走 POST /api/collect/upload 兜底；
  *   4) 统一智能提交（自动分流 /api/collect 与 /api/collect/upload，兼容旧端优雅降级）；
  *   5) 接入 GET /api/tags 的通用标签自动补全组件（兼容 Shadow DOM 与普通弹窗）。
  */
@@ -12,6 +12,7 @@
 
   // 站点插件往这里塞钩子：function (el) -> {url, title, type, referer?, preferUpload?, annotation?, thumb?} | null
   T.sourceHooks = T.sourceHooks || [];
+  T.videoMetaHooks = T.videoMetaHooks || [];
   T.siteAdapters = T.siteAdapters || Object.create(null);
   T.registerSite = function (name, meta) {
     if (name) T.siteAdapters[name] = meta || { installed: true };
@@ -143,9 +144,34 @@
     } catch (e) { return false; }
   }
 
-  // D8 取图源降级链：站点钩子 → video → img（远端/inline）→ canvas → inline SVG → background-image → 链接
+  function resolveVideoSource(video, el) {
+    if (!video) return null;
+    const u = usable(video.currentSrc) ? video.currentSrc : (usable(video.src) ? video.src : '');
+    if (u) return { url: abs(u), title: titleOf(el || video, null), type: 'video', el: video };
+    if (isMseOrBlobVideo(video) || video.readyState >= 2 || (video.videoWidth > 0 && video.videoHeight > 0)) {
+      const meta = extractVideoMeta(video);
+      return {
+        url: meta.timestampUrl || ('video-frame://' + location.hostname + '/' + meta.sec),
+        title: meta.displayTitle,
+        pageUrl: meta.timestampUrl || meta.pageUrl || location.href,
+        annotation: buildVideoBookmarkAnnotation(meta),
+        type: 'video-frame',
+        needUpload: true,
+        videoMeta: meta,
+        el: video
+      };
+    }
+    return null;
+  }
+
+  // D8 取图源降级链：直接命中 video（含 MSE 截帧）→ 站点钩子 → video → img（远端/inline）→ canvas → inline SVG → background-image → 链接
   T.resolveSource = function (el) {
     if (!el || el.nodeType !== 1) return null;
+    const directVideo = el.tagName === 'VIDEO' ? el : (el.closest ? el.closest('video') : null);
+    if (directVideo) {
+      const vs = resolveVideoSource(directVideo, el);
+      if (vs) return vs;
+    }
     for (let i = 0; i < T.sourceHooks.length; i++) {
       let r = null;
       try { r = T.sourceHooks[i](el); } catch (e) { r = null; }
@@ -161,14 +187,15 @@
           annotation: r.annotation || '',
           preferUpload: !!r.preferUpload,
           needUpload: !!(r.needUpload || inline),
+          videoMeta: r.videoMeta || null,
           el: r.el || el
         };
       }
     }
-    const video = el.tagName === 'VIDEO' ? el : (el.closest ? el.closest('video') : null);
-    if (video) {
-      const u = usable(video.currentSrc) ? video.currentSrc : (usable(video.src) ? video.src : '');
-      if (u) return { url: abs(u), title: titleOf(el, null), type: 'video', el: video };
+    const nestedVideo = findVideoInPlayer(el);
+    if (nestedVideo) {
+      const vs = resolveVideoSource(nestedVideo, el);
+      if (vs) return vs;
     }
     const img = el.tagName === 'IMG' ? el : (el.querySelector ? el.querySelector('img') : null);
     if (img) {
@@ -317,6 +344,10 @@
     if (!src) throw new Error(T.t('errInvalidMedia', 'Invalid media source'));
     const title = src.title || document.title || 'image';
 
+    if (src.type === 'video-frame' && src.el && src.el.tagName === 'VIDEO') {
+      return await T.captureVideoFramePayload(src.el, src);
+    }
+
     if (src.type === 'canvas' && src.el && typeof src.el.toDataURL === 'function') {
       let du;
       try { du = src.el.toDataURL('image/png'); }
@@ -448,7 +479,7 @@
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (!it) continue;
-      if (it.needUpload || it.preferUpload || isInlineMediaUri(it.url) || it.type === 'canvas' || it.type === 'svg') {
+      if (it.needUpload || it.preferUpload || isInlineMediaUri(it.url) || it.type === 'canvas' || it.type === 'svg' || it.type === 'video-frame') {
         uploadItems.push(it);
       } else if (usable(it.url)) {
         remoteItems.push(it);
@@ -625,6 +656,423 @@
   T.utf8ToBase64 = utf8ToBase64;
   T.safeFile = safeFile;
 
+  // ---------------- MSE <video> 当前帧高清截帧 + 原页面时间戳书签采集 ----------------
+  const VIDEO_PLAYER_CONTAINERS = '.html5-video-player, #movie_player, .bpx-player-video-wrap, .bpx-player-container, ' +
+    '#bilibili-player, .vp-video-wrapper, .vp-player, [data-testid="videoPlayer"], [data-testid="videoComponent"], ' +
+    '.xgplayer, .player-el, .video-player, .video-container, .player-container';
+  const MAX_VIDEO_FRAME_DIM = 3840;
+  const VIDEO_PNG_FALLBACK_CHARS = Math.floor(3.5 * 1024 * 1024 * 1.37);
+
+  function pad2(n) {
+    return n < 10 ? ('0' + n) : String(n);
+  }
+
+  function formatTimecode(seconds) {
+    const s = Math.max(0, Math.floor(Number(seconds) || 0));
+    const hrs = Math.floor(s / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    const secs = s % 60;
+    return hrs > 0 ? (hrs + ':' + pad2(mins) + ':' + pad2(secs)) : (pad2(mins) + ':' + pad2(secs));
+  }
+
+  function formatFilenameTimecode(seconds) {
+    const s = Math.max(0, Math.floor(Number(seconds) || 0));
+    const hrs = Math.floor(s / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    const secs = s % 60;
+    return hrs > 0 ? (hrs + 'h' + pad2(mins) + 'm' + pad2(secs) + 's') : (pad2(mins) + 'm' + pad2(secs) + 's');
+  }
+
+  function detectVideoSite(rawUrl) {
+    try {
+      const h = new URL(rawUrl || location.href).hostname.toLowerCase();
+      if (/(^|\.)youtube\.com$|^youtu\.be$/.test(h)) return 'youtube';
+      if (/(^|\.)bilibili\.com$/.test(h)) return 'bilibili';
+      if (/(^|\.)vimeo\.com$/.test(h)) return 'vimeo';
+      if (/(^|\.)x\.com$|(^|\.)twitter\.com$/.test(h)) return 'x';
+      if (/(^|\.)xiaohongshu\.com$|(^|\.)rednote\.com$/.test(h)) return 'xiaohongshu';
+      return h.replace(/^www\./, '');
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function buildVideoTimestampUrl(rawUrl, seconds, siteHint) {
+    const base = String(rawUrl || location.href);
+    const sec = Math.max(0, Math.floor(Number(seconds) || 0));
+    try {
+      const u = new URL(base, location.href);
+      const site = siteHint || detectVideoSite(u.href);
+      if (sec <= 0) return u.href;
+      if (site === 'vimeo') {
+        u.hash = 't=' + sec + 's';
+        return u.href;
+      }
+      u.searchParams.set('t', String(sec));
+      return u.href;
+    } catch (e) {
+      return base;
+    }
+  }
+
+  function isMseOrBlobVideo(video) {
+    if (!video || video.tagName !== 'VIDEO') return false;
+    const cs = String(video.currentSrc || '').trim();
+    const sr = String(video.src || '').trim();
+    if (/^blob:/i.test(cs) || /^blob:/i.test(sr)) return true;
+    if (!usable(cs) && !usable(sr) && (video.readyState >= 2 || video.videoWidth > 0)) return true;
+    return false;
+  }
+
+  function findVideoInPlayer(el, point) {
+    if (el && el.nodeType === 1) {
+      if (el.tagName === 'VIDEO') return el;
+      if (el.closest) {
+        const direct = el.closest('video');
+        if (direct) return direct;
+        const wrap = el.closest(VIDEO_PLAYER_CONTAINERS);
+        if (wrap) {
+          const v = wrap.querySelector('video');
+          if (v) return v;
+        }
+      }
+    }
+    if (point && typeof document.elementsFromPoint === 'function') {
+      try {
+        const stack = document.elementsFromPoint(point.x, point.y) || [];
+        for (let i = 0; i < stack.length; i++) {
+          if (stack[i] && stack[i].tagName === 'VIDEO') return stack[i];
+        }
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  function findPrimaryVideo(hintEl, point) {
+    const targeted = findVideoInPlayer(hintEl, point);
+    if (targeted && (targeted.readyState >= 2 || targeted.videoWidth > 0 || elementRectLargeEnough(targeted, 48))) {
+      return targeted;
+    }
+    const videos = document.querySelectorAll('video');
+    let best = null;
+    let bestScore = -1;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    for (let i = 0; i < videos.length; i++) {
+      const v = videos[i];
+      let r;
+      try { r = v.getBoundingClientRect(); } catch (e) { continue; }
+      if (r.width < 64 || r.height < 40) continue;
+      let cs;
+      try { cs = getComputedStyle(v); } catch (e) { cs = null; }
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
+      const visW = Math.max(0, Math.min(vw, r.right) - Math.max(0, r.left));
+      const visH = Math.max(0, Math.min(vh, r.bottom) - Math.max(0, r.top));
+      const area = visW * visH;
+      if (area <= 0 && !(v.videoWidth > 0 && v.readyState >= 2)) continue;
+      let score = Math.max(area, r.width * r.height * 0.15);
+      if (!v.paused && !v.ended) score *= 3.0;
+      if (v.readyState >= 2) score *= 2.0;
+      if (v.videoWidth > 0 && v.videoHeight > 0) score *= 1.5;
+      if (isMseOrBlobVideo(v)) score *= 1.15;
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+    return best;
+  }
+
+  function cleanSiteTitleSuffix(raw) {
+    return String(raw || '')
+      .replace(/\s*[-–—|_·]\s*(YouTube|Vimeo|哔哩哔哩_bilibili|_哔哩哔哩_bilibili|小红书|X|Twitter)\s*$/i, '')
+      .replace(/_哔哩哔哩_bilibili\s*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function extractVideoMeta(video) {
+    const site = detectVideoSite(location.href);
+    const currentTime = (video && Number.isFinite(video.currentTime) && video.currentTime >= 0) ? video.currentTime : 0;
+    const duration = (video && Number.isFinite(video.duration) && video.duration > 0) ? video.duration : 0;
+    const sec = Math.floor(currentTime);
+    const timecode = formatTimecode(sec);
+    const durationTimecode = duration > 0 ? formatTimecode(duration) : '';
+
+    let hookMeta = null;
+    for (let i = 0; i < T.videoMetaHooks.length; i++) {
+      try {
+        const res = T.videoMetaHooks[i](video, { currentTime: currentTime, duration: duration, sec: sec, timecode: timecode });
+        if (res && (res.title || res.pageUrl || res.timestampUrl || res.author)) {
+          hookMeta = res;
+          break;
+        }
+      } catch (e) {}
+    }
+
+    let basePageUrl = (hookMeta && hookMeta.pageUrl) || location.href;
+    let videoTitle = (hookMeta && hookMeta.title) || '';
+    let author = (hookMeta && hookMeta.author) || '';
+
+    // Built-in site-specific fallbacks for X / Xiaohongshu / Bilibili / YouTube / Vimeo
+    if (!videoTitle || !author) {
+      if (site === 'x' && video && video.closest) {
+        const tweet = video.closest('article[data-testid="tweet"]');
+        if (tweet) {
+          const textEl = tweet.querySelector('[data-testid="tweetText"]');
+          if (!videoTitle && textEl) videoTitle = String(textEl.textContent || '').replace(/\s+/g, ' ').trim();
+          const links = tweet.querySelectorAll('[data-testid="User-Name"] a[href^="/"]');
+          for (let i = 0; i < links.length && !author; i++) {
+            const txt = String(links[i].textContent || '').trim();
+            if (txt.indexOf('@') === 0) author = txt;
+          }
+          const status = tweet.querySelector('a[href*="/status/"]');
+          if (status && status.href) basePageUrl = status.href;
+        }
+      } else if (site === 'xiaohongshu') {
+        if (!videoTitle) videoTitle = firstText(document, ['#detail-title', '.title', '.desc']);
+        if (!author) author = firstText(document, ['.author-wrapper .username', '.author .name', '.username']);
+      } else if (site === 'bilibili') {
+        if (!videoTitle) videoTitle = firstText(document, ['h1.video-title', '.video-title', 'h1.title']);
+        if (!author) author = firstText(document, ['.up-name', '.up-info-container .name', 'a.up-name']);
+      } else if (site === 'youtube') {
+        if (!videoTitle) videoTitle = firstText(document, ['h1.ytd-watch-metadata yt-formatted-string', '#title h1 yt-formatted-string', 'h1.title']);
+        if (!author) author = firstText(document, ['ytd-channel-name #text a', '#owner #channel-name a', '#upload-info #channel-name a']);
+      } else if (site === 'vimeo') {
+        if (!videoTitle) videoTitle = firstText(document, ['h1', '[data-testid="video-title"]']);
+        if (!author) author = firstText(document, ['[data-testid="owner-name"]', '.clip_info-subline a', 'a[rel="author"]']);
+      }
+    }
+
+    if (!videoTitle && video && video.getAttribute) {
+      videoTitle = String(video.getAttribute('title') || video.getAttribute('aria-label') || '').trim();
+    }
+    if (!videoTitle) {
+      const og = document.querySelector('meta[property="og:title"]');
+      videoTitle = cleanSiteTitleSuffix((og && og.getAttribute('content')) || document.title || location.hostname || 'Video');
+    } else {
+      videoTitle = cleanSiteTitleSuffix(videoTitle);
+    }
+    videoTitle = (videoTitle || 'Video').slice(0, 100);
+    author = String(author || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+
+    const resolvedSite = (hookMeta && hookMeta.site) || site;
+    const timestampUrl = (hookMeta && hookMeta.timestampUrl) || buildVideoTimestampUrl(basePageUrl, sec, resolvedSite);
+    const displayTitle = (sec > 0 ? (videoTitle + ' @ ' + timecode) : videoTitle).slice(0, 120);
+
+    return {
+      site: resolvedSite,
+      videoTitle: videoTitle,
+      displayTitle: displayTitle,
+      author: author,
+      pageUrl: basePageUrl,
+      timestampUrl: timestampUrl,
+      currentTime: Math.round(currentTime * 100) / 100,
+      duration: Math.round(duration * 100) / 100,
+      sec: sec,
+      timecode: timecode,
+      durationTimecode: durationTimecode,
+      isMse: isMseOrBlobVideo(video),
+      videoWidth: (video && video.videoWidth) || 0,
+      videoHeight: (video && video.videoHeight) || 0,
+      width: (video && video.videoWidth) || 0,
+      height: (video && video.videoHeight) || 0,
+      captureMethod: 'canvas'
+    };
+  }
+
+  function buildVideoBookmarkAnnotation(meta) {
+    if (!meta) return '';
+    const lines = [];
+    const timePart = meta.durationTimecode
+      ? (meta.timecode + ' / ' + meta.durationTimecode + ' (' + meta.currentTime + 's)')
+      : (meta.timecode + ' (' + meta.currentTime + 's)');
+    lines.push('[Video Frame Bookmark] ' + timePart);
+    if (meta.videoTitle) lines.push('Title: ' + meta.videoTitle);
+    if (meta.author) lines.push('Author: ' + meta.author);
+    if (meta.timestampUrl) lines.push('Timestamp URL: ' + meta.timestampUrl);
+    if (meta.pageUrl && meta.pageUrl !== meta.timestampUrl) lines.push('Page URL: ' + meta.pageUrl);
+    if (meta.width > 0 && meta.height > 0) {
+      lines.push('Frame: ' + meta.width + '\u00d7' + meta.height + ' (' + (meta.captureMethod || 'canvas') + ')');
+    }
+    return lines.join('\n');
+  }
+
+  function canvasLooksEmpty(ctx, w, h) {
+    try {
+      const xs = [Math.floor(w * 0.2), Math.floor(w * 0.5), Math.floor(w * 0.8)];
+      const ys = [Math.floor(h * 0.2), Math.floor(h * 0.5), Math.floor(h * 0.8)];
+      for (let i = 0; i < xs.length; i++) {
+        for (let j = 0; j < ys.length; j++) {
+          const px = ctx.getImageData(xs[i], ys[j], 1, 1).data;
+          if (px[3] > 0) return false;
+        }
+      }
+      return true;
+    } catch (e) {
+      // SecurityError means tainted; let caller catch and fall back to viewport crop
+      throw e;
+    }
+  }
+
+  function drawVideoFrameToCanvas(video) {
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
+    const nw = video.videoWidth;
+    const nh = video.videoHeight;
+    const scale = Math.min(1, MAX_VIDEO_FRAME_DIM / Math.max(nw, nh));
+    const w = Math.max(1, Math.round(nw * scale));
+    const h = Math.max(1, Math.round(nh * scale));
+    const cv = document.createElement('canvas');
+    cv.width = w;
+    cv.height = h;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, w, h);
+    if (canvasLooksEmpty(ctx, w, h)) return null;
+    let du = cv.toDataURL('image/png');
+    let mimeType = 'image/png';
+    if (du.length > VIDEO_PNG_FALLBACK_CHARS) {
+      try {
+        const jpg = cv.toDataURL('image/jpeg', 0.92);
+        if (jpg && jpg.length < du.length) {
+          du = jpg;
+          mimeType = 'image/jpeg';
+        }
+      } catch (e) {}
+    }
+    return { dataUrl: du, mimeType: mimeType, width: w, height: h };
+  }
+
+  function clampedVideoRect(video) {
+    if (!video || !video.getBoundingClientRect) return null;
+    const r = video.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const left = Math.max(0, Math.min(vw, r.left));
+    const top = Math.max(0, Math.min(vh, r.top));
+    const right = Math.max(0, Math.min(vw, r.right));
+    const bottom = Math.max(0, Math.min(vh, r.bottom));
+    if ((right - left) < 16 || (bottom - top) < 16) return null;
+    return { left: left, top: top, right: right, bottom: bottom };
+  }
+
+  T.captureVideoFramePayload = async function (video, srcOpts) {
+    if (!video || video.tagName !== 'VIDEO') {
+      throw new Error(T.t('errNoVideoFound', 'No active video found on this page'));
+    }
+    const meta = extractVideoMeta(video);
+    let dataUrl = '';
+    let mimeType = 'image/png';
+
+    // 1) Primary path: direct HD <canvas> draw from <video> (captures native 1080p/4K frame even on blob: MSE!)
+    try {
+      const drawn = drawVideoFrameToCanvas(video);
+      if (drawn && drawn.dataUrl) {
+        dataUrl = drawn.dataUrl;
+        mimeType = drawn.mimeType;
+        meta.width = drawn.width;
+        meta.height = drawn.height;
+        meta.captureMethod = 'canvas';
+      }
+    } catch (e) {
+      dataUrl = '';
+    }
+
+    // 2) Fallback path: cross-origin tainted <canvas> or protected surface -> captureVisibleTab + exact getBoundingClientRect() crop
+    if (!dataUrl) {
+      const rect = clampedVideoRect(video);
+      if (!rect) {
+        throw new Error(T.t('errVideoNotVisible', 'Video is cross-origin restricted and not visible in viewport'));
+      }
+      if (T.dismissActiveToasts) T.dismissActiveToasts();
+      else if (T.dismissToasts) T.dismissToasts();
+      await new Promise(function (resolve) {
+        requestAnimationFrame(function () { requestAnimationFrame(resolve); });
+      });
+      const cap = await T.send({ type: 'captureVisibleRaw', rawPng: true });
+      if (!cap || !cap.ok || !cap.dataUrl) {
+        throw new Error((cap && cap.error) || T.t('errCaptureNotAllowed', 'Permission denied or page restricted'));
+      }
+      if (!T.cropDataUrl) {
+        throw new Error(T.t('errCaptureModuleMissing', 'Capture module not loaded'));
+      }
+      dataUrl = await T.cropDataUrl(cap.dataUrl, rect, { mimeType: 'image/png' });
+      mimeType = /^data:image\/jpe?g;/i.test(dataUrl) ? 'image/jpeg' : 'image/png';
+      meta.width = Math.round(rect.right - rect.left);
+      meta.height = Math.round(rect.bottom - rect.top);
+      meta.captureMethod = 'viewport-crop';
+    }
+
+    const parsed = parseDataUri(dataUrl);
+    if (!parsed || !parsed.dataBase64) {
+      throw new Error(T.t('errVideoFrameEncode', 'Failed to encode captured video frame'));
+    }
+    const ext = extFromMime(mimeType);
+    const stem = (meta.videoTitle || 'video').slice(0, 62) + '_' + formatFilenameTimecode(meta.sec);
+    const annotation = buildVideoBookmarkAnnotation(meta);
+
+    return {
+      dataBase64: parsed.dataBase64,
+      mimeType: mimeType,
+      filename: safeFile(stem, ext),
+      title: (srcOpts && srcOpts.title) || meta.displayTitle,
+      pageUrl: meta.timestampUrl || meta.pageUrl || location.href,
+      sourceUrl: meta.timestampUrl || meta.pageUrl || location.href,
+      annotation: annotation,
+      kind: 'video_frame',
+      videoMeta: meta
+    };
+  };
+
+  T.captureCurrentVideoFrame = async function (opts) {
+    opts = opts || {};
+    const tr = T.t || function (k, fb) { return fb !== undefined ? String(fb) : String(k || ''); };
+    if (!T.enabled) return { ok: false, off: true, error: tr('errCollectorDisabled', 'Collector is turned off') };
+    const video = opts.video || findPrimaryVideo(opts.el || null, opts.point || null);
+    if (!video) {
+      const err = tr('errNoVideoFound', 'No active video found on this page');
+      if (T.toast) T.toast(err);
+      return { ok: false, error: err };
+    }
+    try {
+      const payload = await T.captureVideoFramePayload(video, opts);
+      const st = await T.storageGet({ folderId: null, tags: '' });
+      const extraTags = [tr('tagVideoFrame', 'video-frame'), tr('tagTimestamp', 'timestamp')];
+      if (payload.videoMeta && payload.videoMeta.site && /^[a-z0-9_-]{2,20}$/i.test(payload.videoMeta.site)) {
+        extraTags.push(payload.videoMeta.site);
+      }
+      const baseTags = Array.isArray(opts.tags) ? opts.tags.slice() : T.parseTagStr(st.tags);
+      for (let i = 0; i < extraTags.length; i++) {
+        if (baseTags.indexOf(extraTags[i]) < 0) baseTags.push(extraTags[i]);
+      }
+
+      const r = await T.send(Object.assign({
+        type: 'uploadVideoFrame',
+        folderId: opts.folderId !== undefined ? opts.folderId : (st.folderId || null),
+        tags: baseTags
+      }, payload));
+
+      const tc = (payload.videoMeta && payload.videoMeta.timecode) || '00:00';
+      if (r && r.ok) {
+        if (T.toast) T.toast(tr('toastVideoFrameSaved', 'Saved video frame @ $1 with timestamp link', [tc]));
+      } else if (r && r.queued) {
+        if (T.toast) T.toast(r.error);
+      } else if (r && r.error) {
+        if (T.toast) T.toast(tr('toastVideoFrameFailed', 'Video frame capture failed: $1', [r.error]));
+      }
+      return r || { ok: false, error: tr('errUploadFailed', 'Upload failed') };
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (T.toast) T.toast(tr('toastVideoFrameFailed', 'Video frame capture failed: $1', [msg]));
+      return { ok: false, error: msg };
+    }
+  };
+
+  T.formatTimecode = formatTimecode;
+  T.buildVideoTimestampUrl = buildVideoTimestampUrl;
+  T.findPrimaryVideo = findPrimaryVideo;
+  T.extractVideoMeta = extractVideoMeta;
+
   // ---------------- 页面元信息（网页书签采集） ----------------
   T.collectPageMeta = function () {
     function metaContent(sel) {
@@ -724,7 +1172,7 @@
     });
   };
 
-  // ---------------- 声明式站点高画质适配器工厂（14 站共用） ----------------
+  // ---------------- 声明式站点高画质适配器工厂（多站共用） ----------------
   function firstText(root, sels) {
     if (!root || !sels) return '';
     const list = Array.isArray(sels) ? sels : [sels];
@@ -799,6 +1247,12 @@
       if (spec.preferUpload) res.preferUpload = true;
       return res;
     });
+
+    if (typeof spec.videoMetaOf === 'function') {
+      T.videoMetaHooks.push(function (video, ctx) {
+        return spec.videoMetaOf(video, ctx);
+      });
+    }
 
     if (spec.mark && T.watchCollectables) {
       T.watchCollectables(function () {

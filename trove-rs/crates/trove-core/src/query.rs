@@ -9,11 +9,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use trove_conditions::{
     aspect_ratio_matches_compiled, compile_aspect_ratio, compile_conditions,
-    expand_tag_ontology_term, normalize_key_to_camelot, pbr_slot_name_to_mask,
-    resolution_tier_name_to_rank, resolution_tier_rank, with_alnum_lower, AspectTarget,
-    CompiledConditions, EvalContext, EvalItem,
+    expand_tag_ontology_term, link_kind_bit, normalize_c2pa_source, normalize_key_to_camelot,
+    pbr_slot_name_to_mask, resolution_tier_name_to_rank, resolution_tier_rank, with_alnum_lower,
+    AspectTarget, CompiledConditions, EvalContext, EvalItem,
 };
-use trove_store::WatchStat;
 use trove_types::{
     color_bucket_of_rgb, day_start_ms as types_day_start_ms, hex_to_rgb, oklab_dist_sq,
     rgb_to_oklab, trait_bit_from_name, trait_bits, type_set, AssetDomain, AssetRepresentation,
@@ -24,12 +23,16 @@ use crate::library::Library;
 use crate::record::{contains_ignore_case, ItemRecord};
 
 static FILTER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(-)?(tag|ext|type|domain|rep|representation|subtype|trait|has|compound|members|font|license|cjk|fontstyle|lang|bpm|key|lufs|ucs|tris|triangles|pbr|arch|pages|site|fps|codec|ratio|res|bitrate|hasaudio|silent|mute|log|markers|bookmarks|unwatched|watched|playcount|lastviewed|name|url|annotation|folder|person|prompt|model|generator|lora|seed|sampler|steps|cfg|triage|camera|lens|taken|iso|aperture|shutter|focal|focalLength|duration|color|star|w|h|px|size|btime|mtime|createTime|timestamp)\s*(>=|<=|!=|>|<|=|:)\s*(.+)$")
+    Regex::new(r"(?i)^(-)?(tag|ext|type|domain|rep|representation|subtype|trait|has|compound|members|font|license|cjk|fontstyle|lang|bpm|key|lufs|ucs|tris|triangles|pbr|arch|pages|site|fps|codec|ratio|res|bitrate|hasaudio|silent|mute|log|markers|bookmarks|unwatched|watched|playcount|lastviewed|aesthetic|sharp|sharpness|blur|is|vlm|caption|style|lighting|mood|link|revs|revisions|c2pa|comments|name|url|annotation|folder|person|prompt|model|generator|lora|seed|sampler|steps|cfg|triage|camera|lens|taken|iso|aperture|shutter|focal|focalLength|duration|color|star|w|h|px|size|btime|mtime|createTime|timestamp)\s*(>=|<=|!=|>|<|=|:)\s*(.+)$")
         .unwrap()
 });
 
 static REL_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(\d{1,4})\s*([dwmy])$").unwrap()
+    Regex::new(r"(?i)^(?:(?:last|past)[_-]?)?(\d{1,4})\s*([dwmy])$").unwrap()
+});
+
+static ZH_REL_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:最近|近|过去)\s*(\d{1,4})\s*(天|日|周|个月|月|年)$").unwrap()
 });
 
 static ABS_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -126,24 +129,46 @@ pub fn parse_date_value(raw: &str) -> Option<(i64, i64)> {
         };
         return Some((day_start_ms(start), day_start_ms(d0 + Duration::days(1)) - 1));
     }
-    match s {
-        "今天" => {
+    if let Some(c) = ZH_REL_DATE_RE.captures(s) {
+        let n: i64 = c[1].parse().ok()?;
+        if n <= 0 {
+            return None;
+        }
+        let start = match &c[2] {
+            "天" | "日" => d0 - Duration::days(n - 1),
+            "周" => d0 - Duration::days(n * 7 - 1),
+            "月" | "个月" => shift_months(d0, -(n as i32)) + Duration::days(1),
+            _ => shift_years(d0, -(n as i32)) + Duration::days(1),
+        };
+        return Some((day_start_ms(start), day_start_ms(d0 + Duration::days(1)) - 1));
+    }
+    let s_low = s.to_ascii_lowercase();
+    match s_low.as_str() {
+        "今天" | "今日" | "today" => {
             return Some((day_start_ms(d0), day_start_ms(d0 + Duration::days(1)) - 1));
         }
-        "昨天" => {
+        "昨天" | "昨日" | "yesterday" => {
             let yday = d0 - Duration::days(1);
             return Some((day_start_ms(yday), day_start_ms(d0) - 1));
         }
-        "本周" => {
+        "本周" | "这周" | "thisweek" | "this_week" | "this-week" => {
             let start = d0 - Duration::days(d0.weekday().num_days_from_monday() as i64);
             return Some((day_start_ms(start), day_start_ms(d0 + Duration::days(1)) - 1));
         }
-        "本月" => {
+        "本月" | "这个月" | "thismonth" | "this_month" | "this-month" => {
             let start = NaiveDate::from_ymd_opt(d0.year(), d0.month(), 1)?;
             return Some((day_start_ms(start), day_start_ms(d0 + Duration::days(1)) - 1));
         }
-        "今年" => {
+        "今年" | "本年" | "thisyear" | "this_year" | "this-year" => {
             let start = NaiveDate::from_ymd_opt(d0.year(), 1, 1)?;
+            return Some((day_start_ms(start), day_start_ms(d0 + Duration::days(1)) - 1));
+        }
+        "最近一周" | "近一周" | "过去一周" => {
+            let start = d0 - Duration::days(6);
+            return Some((day_start_ms(start), day_start_ms(d0 + Duration::days(1)) - 1));
+        }
+        "最近一月" | "近一月" | "最近一个月" | "近一个月" | "过去一个月" => {
+            let start = d0 - Duration::days(29);
             return Some((day_start_ms(start), day_start_ms(d0 + Duration::days(1)) - 1));
         }
         _ => {}
@@ -439,6 +464,66 @@ enum TokenFilter {
     PlayCountRange { lo: f64, hi: f64, neg: bool },
     LastViewedDays { op: CmpOp, target_days: f64, neg: bool },
     LastViewedDaysRange { lo: f64, hi: f64, neg: bool },
+    // === v0.9.5 Vision Quality, VLM, Lineage, Revisions, C2PA & Comments DSL v3 filters ===
+    QualNum { field: QualNumField, op: CmpOp, target: f64, neg: bool },
+    QualNumRange { field: QualNumField, lo: f64, hi: f64, neg: bool },
+    QualFlag { flag: QualFlagKind, neg: bool },
+    VlmText { field: VlmTextField, val: String, neg: bool },
+    LinkKind { mask: u8, any: bool, none: bool, neg: bool },
+    RevCount { op: CmpOp, target: f64, neg: bool },
+    RevCountRange { lo: f64, hi: f64, neg: bool },
+    C2pa { mode: C2paFilterMode, neg: bool },
+    HasSparse { kind: SparsePresenceKind, neg: bool },
+    Comments { val: String, neg: bool },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum QualNumField {
+    Aesthetic,
+    Sharp,
+    Blur,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum QualFlagKind {
+    Blur,
+    EyesClosed,
+    Utility,
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum VlmTextField {
+    Any,
+    Caption,
+    Style,
+    Lighting,
+    Mood,
+}
+
+#[derive(Debug, Clone)]
+enum C2paFilterMode {
+    Any,
+    Source(&'static str),
+    Issuer(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SparsePresenceKind {
+    Links,
+    Revisions,
+    Vlm,
+    Quality,
+    C2pa,
+}
+
+#[derive(Clone, Copy)]
+struct QueryEvalCtx<'a> {
+    lib: &'a Library,
+    folder_names: &'a HashMap<String, String>,
+    use_ocr: bool,
+    now_ms: i64,
+    cold_text_hits: Option<&'a HashMap<String, HashSet<String>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -534,13 +619,14 @@ fn num_field_value(m: &ItemRecord, field: NumField) -> Option<f64> {
 }
 
 impl TokenFilter {
-    fn matches(
-        &self,
-        m: &ItemRecord,
-        folder_names: &HashMap<String, String>,
-        watch_stats: Option<&HashMap<String, WatchStat>>,
-        now_ms: i64,
-    ) -> bool {
+    fn matches(&self, m: &ItemRecord, ctx: &QueryEvalCtx<'_>) -> bool {
+        let folder_names = ctx.folder_names;
+        let watch_stats = if ctx.lib.watch_stats_by_id.is_empty() {
+            None
+        } else {
+            Some(&ctx.lib.watch_stats_by_id)
+        };
+        let now_ms = ctx.now_ms;
         let (hit, neg) = match self {
             TokenFilter::Tag { matcher, neg, .. } => (matcher.matches(&m.tags), *neg),
             TokenFilter::StrContains { field, val, neg } => {
@@ -798,6 +884,220 @@ impl TokenFilter {
                 });
                 (ok, *neg)
             }
+            TokenFilter::QualNum { field, op, target, neg } => {
+                let val_opt = if ctx.lib.quality_by_id.is_empty() {
+                    None
+                } else {
+                    ctx.lib.quality_by_id.get(&m.id).and_then(|q| match field {
+                        QualNumField::Aesthetic => q.aesthetic_score.map(f64::from),
+                        QualNumField::Sharp => q.sharp_score.map(f64::from),
+                        QualNumField::Blur => q.blur_score.map(f64::from),
+                    })
+                };
+                let ok = val_opt.is_some_and(|v| {
+                    if *op == CmpOp::Eq {
+                        (v - *target).abs() <= 1e-4
+                    } else if *op == CmpOp::Ne {
+                        (v - *target).abs() > 1e-4
+                    } else {
+                        op.cmp_f64(v, *target)
+                    }
+                });
+                (ok, *neg)
+            }
+            TokenFilter::QualNumRange { field, lo, hi, neg } => {
+                let val_opt = if ctx.lib.quality_by_id.is_empty() {
+                    None
+                } else {
+                    ctx.lib.quality_by_id.get(&m.id).and_then(|q| match field {
+                        QualNumField::Aesthetic => q.aesthetic_score.map(f64::from),
+                        QualNumField::Sharp => q.sharp_score.map(f64::from),
+                        QualNumField::Blur => q.blur_score.map(f64::from),
+                    })
+                };
+                (val_opt.is_some_and(|v| v >= *lo && v <= *hi), *neg)
+            }
+            TokenFilter::QualFlag { flag, neg } => {
+                let ok = match flag {
+                    QualFlagKind::Missing => m.original.is_none() && !m.is_virtual(),
+                    QualFlagKind::Blur => {
+                        !ctx.lib.quality_by_id.is_empty()
+                            && ctx.lib.quality_by_id.get(&m.id).is_some_and(|q| {
+                                q.blur_score.is_some_and(|b| b >= 0.5)
+                                    || q.sharp_score.is_some_and(|s| s < 0.23)
+                            })
+                    }
+                    QualFlagKind::EyesClosed => {
+                        !ctx.lib.quality_by_id.is_empty()
+                            && ctx
+                                .lib
+                                .quality_by_id
+                                .get(&m.id)
+                                .is_some_and(|q| q.eyes_closed)
+                    }
+                    QualFlagKind::Utility => {
+                        !ctx.lib.quality_by_id.is_empty()
+                            && ctx
+                                .lib
+                                .quality_by_id
+                                .get(&m.id)
+                                .is_some_and(|q| q.is_utility)
+                    }
+                };
+                (ok, *neg)
+            }
+            TokenFilter::VlmText { field, val, neg } => {
+                let ok = match field {
+                    VlmTextField::Any => {
+                        let hit_enr = !ctx.lib.ai_enrichment_by_id.is_empty()
+                            && ctx.lib.ai_enrichment_by_id.get(&m.id).is_some_and(|ae| {
+                                contains_ignore_case(&ae.caption, val)
+                                    || contains_ignore_case(&ae.style, val)
+                                    || contains_ignore_case(&ae.lighting, val)
+                                    || contains_ignore_case(&ae.mood, val)
+                            });
+                        hit_enr
+                            || (!ctx.lib.shadow_tags_by_id.is_empty()
+                                && ctx.lib.shadow_tags_by_id.get(&m.id).is_some_and(|st| {
+                                    st.iter().any(|t| contains_ignore_case(t, val))
+                                }))
+                    }
+                    VlmTextField::Caption => {
+                        !ctx.lib.ai_enrichment_by_id.is_empty()
+                            && ctx
+                                .lib
+                                .ai_enrichment_by_id
+                                .get(&m.id)
+                                .is_some_and(|ae| contains_ignore_case(&ae.caption, val))
+                    }
+                    VlmTextField::Style => {
+                        !ctx.lib.ai_enrichment_by_id.is_empty()
+                            && ctx
+                                .lib
+                                .ai_enrichment_by_id
+                                .get(&m.id)
+                                .is_some_and(|ae| contains_ignore_case(&ae.style, val))
+                    }
+                    VlmTextField::Lighting => {
+                        !ctx.lib.ai_enrichment_by_id.is_empty()
+                            && ctx
+                                .lib
+                                .ai_enrichment_by_id
+                                .get(&m.id)
+                                .is_some_and(|ae| contains_ignore_case(&ae.lighting, val))
+                    }
+                    VlmTextField::Mood => {
+                        !ctx.lib.ai_enrichment_by_id.is_empty()
+                            && ctx
+                                .lib
+                                .ai_enrichment_by_id
+                                .get(&m.id)
+                                .is_some_and(|ae| contains_ignore_case(&ae.mood, val))
+                    }
+                };
+                (ok, *neg)
+            }
+            TokenFilter::LinkKind { mask, any, none, neg } => {
+                let s_opt = if ctx.lib.rev_links_by_id.is_empty() {
+                    None
+                } else {
+                    ctx.lib.rev_links_by_id.get(&m.id)
+                };
+                let ok = if *any {
+                    s_opt.is_some_and(|s| s.link_count > 0)
+                } else if *none {
+                    s_opt.is_none_or(|s| s.link_count == 0)
+                } else {
+                    s_opt.is_some_and(|s| *mask != 0 && (s.link_kinds_mask & *mask) == *mask)
+                };
+                (ok, *neg)
+            }
+            TokenFilter::RevCount { op, target, neg } => {
+                let cnt = if ctx.lib.rev_links_by_id.is_empty() {
+                    0.0
+                } else {
+                    ctx.lib
+                        .rev_links_by_id
+                        .get(&m.id)
+                        .map_or(0, |s| s.rev_count) as f64
+                };
+                (op.cmp_f64(cnt, *target), *neg)
+            }
+            TokenFilter::RevCountRange { lo, hi, neg } => {
+                let cnt = if ctx.lib.rev_links_by_id.is_empty() {
+                    0.0
+                } else {
+                    ctx.lib
+                        .rev_links_by_id
+                        .get(&m.id)
+                        .map_or(0, |s| s.rev_count) as f64
+                };
+                (cnt >= *lo && cnt <= *hi, *neg)
+            }
+            TokenFilter::C2pa { mode, neg } => {
+                let summary = if ctx.lib.c2pa_by_id.is_empty() {
+                    None
+                } else {
+                    ctx.lib.c2pa_by_id.get(&m.id)
+                };
+                let has_trait = (m.effective_traits() & trait_bits::HAS_C2PA) != 0;
+                let ok = match mode {
+                    C2paFilterMode::Any => summary.is_some() || has_trait,
+                    C2paFilterMode::Source(want) => {
+                        let actual = summary
+                            .map(|c| c.digital_source_type.as_str())
+                            .unwrap_or(if has_trait { "unknown" } else { "none" });
+                        actual.eq_ignore_ascii_case(want)
+                    }
+                    C2paFilterMode::Issuer(sub) => summary
+                        .and_then(|c| c.issuer.as_deref())
+                        .is_some_and(|iss| contains_ignore_case(iss, sub)),
+                };
+                (ok, *neg)
+            }
+            TokenFilter::HasSparse { kind, neg } => {
+                let ok = match kind {
+                    SparsePresenceKind::Links => {
+                        !ctx.lib.rev_links_by_id.is_empty()
+                            && ctx
+                                .lib
+                                .rev_links_by_id
+                                .get(&m.id)
+                                .is_some_and(|s| s.link_count > 0)
+                    }
+                    SparsePresenceKind::Revisions => {
+                        !ctx.lib.rev_links_by_id.is_empty()
+                            && ctx
+                                .lib
+                                .rev_links_by_id
+                                .get(&m.id)
+                                .is_some_and(|s| s.rev_count > 0)
+                    }
+                    SparsePresenceKind::Vlm => {
+                        !ctx.lib.ai_enrichment_by_id.is_empty()
+                            && ctx.lib.ai_enrichment_by_id.contains_key(&m.id)
+                    }
+                    SparsePresenceKind::Quality => {
+                        !ctx.lib.quality_by_id.is_empty()
+                            && ctx.lib.quality_by_id.contains_key(&m.id)
+                    }
+                    SparsePresenceKind::C2pa => {
+                        (!ctx.lib.c2pa_by_id.is_empty() && ctx.lib.c2pa_by_id.contains_key(&m.id))
+                            || (m.effective_traits() & trait_bits::HAS_C2PA) != 0
+                    }
+                };
+                (ok, *neg)
+            }
+            TokenFilter::Comments { val, neg } => {
+                let ok = contains_ignore_case(m.annotation.as_str(), val)
+                    || (!ctx.lib.video_bookmark_text_by_id.is_empty()
+                        && ctx
+                            .lib
+                            .video_bookmark_text_by_id
+                            .get(&m.id)
+                            .is_some_and(|b| contains_ignore_case(b, val)));
+                (ok, *neg)
+            }
         };
         if neg { !hit } else { hit }
     }
@@ -826,86 +1126,58 @@ impl QueryExpr {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn matches(
-        &self,
-        m: &ItemRecord,
-        folder_names: &HashMap<String, String>,
-        ocr_map: Option<&HashMap<String, String>>,
-        payload_map: Option<&HashMap<String, String>>,
-        bookmark_map: Option<&HashMap<String, String>>,
-        nfo_map: Option<&HashMap<String, String>>,
-        watch_stats: Option<&HashMap<String, WatchStat>>,
-        now_ms: i64,
-        cold_text_hits: Option<&HashMap<String, HashSet<String>>>,
-    ) -> bool {
+    fn matches(&self, m: &ItemRecord, ctx: &QueryEvalCtx<'_>) -> bool {
         match self {
-            QueryExpr::And(xs) => xs.iter().all(|e| {
-                e.matches(
-                    m,
-                    folder_names,
-                    ocr_map,
-                    payload_map,
-                    bookmark_map,
-                    nfo_map,
-                    watch_stats,
-                    now_ms,
-                    cold_text_hits,
-                )
-            }),
-            QueryExpr::Or(xs) => xs.iter().any(|e| {
-                e.matches(
-                    m,
-                    folder_names,
-                    ocr_map,
-                    payload_map,
-                    bookmark_map,
-                    nfo_map,
-                    watch_stats,
-                    now_ms,
-                    cold_text_hits,
-                )
-            }),
-            QueryExpr::Not(e) => !e.matches(
-                m,
-                folder_names,
-                ocr_map,
-                payload_map,
-                bookmark_map,
-                nfo_map,
-                watch_stats,
-                now_ms,
-                cold_text_hits,
-            ),
-            QueryExpr::Filter(tf) => tf.matches(m, folder_names, watch_stats, now_ms),
+            QueryExpr::And(xs) => xs.iter().all(|e| e.matches(m, ctx)),
+            QueryExpr::Or(xs) => xs.iter().any(|e| e.matches(m, ctx)),
+            QueryExpr::Not(e) => !e.matches(m, ctx),
+            QueryExpr::Filter(tf) => tf.matches(m, ctx),
             QueryExpr::Term(t) => {
                 if m.matches_free_text_term(t) {
                     return true;
                 }
-                if let Some(om) = ocr_map {
-                    if let Some(ocr) = om.get(&m.id) {
+                if ctx.use_ocr && !ctx.lib.ocr_by_id.is_empty() {
+                    if let Some(ocr) = ctx.lib.ocr_by_id.get(&m.id) {
                         if contains_ignore_case(ocr, t) {
                             return true;
                         }
                     }
                 }
-                if let Some(pm) = payload_map {
-                    if let Some(body) = pm.get(&m.id) {
+                if !ctx.lib.payload_text_by_id.is_empty() {
+                    if let Some(body) = ctx.lib.payload_text_by_id.get(&m.id) {
                         if contains_ignore_case(body, t) {
                             return true;
                         }
                     }
                 }
-                if let Some(bm) = bookmark_map {
-                    if let Some(notes) = bm.get(&m.id) {
+                if !ctx.lib.video_bookmark_text_by_id.is_empty() {
+                    if let Some(notes) = ctx.lib.video_bookmark_text_by_id.get(&m.id) {
                         if contains_ignore_case(notes, t) {
                             return true;
                         }
                     }
                 }
-                if let Some(nm) = nfo_map {
-                    if let Some(ntxt) = nm.get(&m.id) {
+                if !ctx.lib.nfo_text_by_id.is_empty() {
+                    if let Some(ntxt) = ctx.lib.nfo_text_by_id.get(&m.id) {
                         if contains_ignore_case(ntxt, t) {
+                            return true;
+                        }
+                    }
+                }
+                if !ctx.lib.ai_enrichment_by_id.is_empty() {
+                    if let Some(ae) = ctx.lib.ai_enrichment_by_id.get(&m.id) {
+                        if contains_ignore_case(&ae.caption, t)
+                            || contains_ignore_case(&ae.style, t)
+                            || contains_ignore_case(&ae.lighting, t)
+                            || contains_ignore_case(&ae.mood, t)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                if !ctx.lib.shadow_tags_by_id.is_empty() {
+                    if let Some(stags) = ctx.lib.shadow_tags_by_id.get(&m.id) {
+                        if stags.iter().any(|st| contains_ignore_case(st, t)) {
                             return true;
                         }
                     }
@@ -923,7 +1195,7 @@ impl QueryExpr {
                         return true;
                     }
                 }
-                if let Some(cth) = cold_text_hits {
+                if let Some(cth) = ctx.cold_text_hits {
                     if let Some(ids) = cth.get(t.as_str()) {
                         if ids.contains(m.id.as_str()) {
                             return true;
@@ -1067,6 +1339,31 @@ fn compile_token_filter(
             } else if matches!(rlow.as_str(), "transcript" | "subtitles" | "subtitle") {
                 Some(TokenFilter::Trait {
                     bit: trait_bits::HAS_TRANSCRIPT | trait_bits::TIMED_SUBTITLE,
+                    neg,
+                })
+            } else if matches!(rlow.as_str(), "links" | "link") {
+                Some(TokenFilter::HasSparse {
+                    kind: SparsePresenceKind::Links,
+                    neg,
+                })
+            } else if matches!(rlow.as_str(), "revisions" | "revision" | "revs") {
+                Some(TokenFilter::HasSparse {
+                    kind: SparsePresenceKind::Revisions,
+                    neg,
+                })
+            } else if rlow == "c2pa" {
+                Some(TokenFilter::HasSparse {
+                    kind: SparsePresenceKind::C2pa,
+                    neg,
+                })
+            } else if matches!(rlow.as_str(), "vlm" | "ai_enrichment") {
+                Some(TokenFilter::HasSparse {
+                    kind: SparsePresenceKind::Vlm,
+                    neg,
+                })
+            } else if rlow == "quality" {
+                Some(TokenFilter::HasSparse {
+                    kind: SparsePresenceKind::Quality,
                     neg,
                 })
             } else {
@@ -1253,6 +1550,150 @@ fn compile_token_filter(
                 neg: lead_neg,
             })
         }
+        "aesthetic" | "sharp" | "sharpness" | "blur" => {
+            let qf = match f {
+                "aesthetic" => QualNumField::Aesthetic,
+                "blur" => QualNumField::Blur,
+                _ => QualNumField::Sharp,
+            };
+            if matches!(cmp_op, CmpOp::Eq | CmpOp::Ne) {
+                if let Some((lo, hi)) = parse_num_range(raw, false) {
+                    return Some(TokenFilter::QualNumRange {
+                        field: qf,
+                        lo,
+                        hi,
+                        neg,
+                    });
+                }
+            }
+            parse_num_filter(raw).map(|target| TokenFilter::QualNum {
+                field: qf,
+                op: cmp_op,
+                target,
+                neg: lead_neg,
+            })
+        }
+        "is" => {
+            let rlow = raw.trim().to_ascii_lowercase();
+            match rlow.as_str() {
+                "blur" | "blurry" => Some(TokenFilter::QualFlag {
+                    flag: QualFlagKind::Blur,
+                    neg,
+                }),
+                "eyesclosed" | "eyes_closed" | "eyes-closed" | "blink" => {
+                    Some(TokenFilter::QualFlag {
+                        flag: QualFlagKind::EyesClosed,
+                        neg,
+                    })
+                }
+                "utility" | "junk" => Some(TokenFilter::QualFlag {
+                    flag: QualFlagKind::Utility,
+                    neg,
+                }),
+                "missing" => Some(TokenFilter::QualFlag {
+                    flag: QualFlagKind::Missing,
+                    neg,
+                }),
+                "c2pa" => Some(TokenFilter::HasSparse {
+                    kind: SparsePresenceKind::C2pa,
+                    neg,
+                }),
+                "watched" => Some(TokenFilter::Watched { want: true, neg }),
+                "unwatched" => Some(TokenFilter::Watched { want: false, neg }),
+                _ => None,
+            }
+        }
+        "vlm" | "caption" | "style" | "lighting" | "mood" => {
+            let field = match f {
+                "caption" => VlmTextField::Caption,
+                "style" => VlmTextField::Style,
+                "lighting" => VlmTextField::Lighting,
+                "mood" => VlmTextField::Mood,
+                _ => VlmTextField::Any,
+            };
+            Some(TokenFilter::VlmText {
+                field,
+                val: raw.to_lowercase(),
+                neg,
+            })
+        }
+        "link" => {
+            let rlow = raw.trim().to_ascii_lowercase();
+            if matches!(rlow.as_str(), "any" | "1" | "true" | "yes") {
+                Some(TokenFilter::LinkKind {
+                    mask: 0,
+                    any: true,
+                    none: false,
+                    neg,
+                })
+            } else if matches!(rlow.as_str(), "none" | "0" | "false" | "no") {
+                Some(TokenFilter::LinkKind {
+                    mask: 0,
+                    any: false,
+                    none: true,
+                    neg,
+                })
+            } else {
+                let mut mask = 0u8;
+                for part in rlow.split([',', '+', '|']) {
+                    let p = part.trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    if let Some(b) = link_kind_bit(p) {
+                        mask |= b;
+                    } else {
+                        return None;
+                    }
+                }
+                (mask != 0).then_some(TokenFilter::LinkKind {
+                    mask,
+                    any: false,
+                    none: false,
+                    neg,
+                })
+            }
+        }
+        "revs" | "revisions" => {
+            if matches!(cmp_op, CmpOp::Eq | CmpOp::Ne) {
+                if let Some((lo, hi)) = parse_num_range(raw, false) {
+                    return Some(TokenFilter::RevCountRange { lo, hi, neg });
+                }
+            }
+            parse_num_filter(raw).map(|target| TokenFilter::RevCount {
+                op: cmp_op,
+                target,
+                neg: lead_neg,
+            })
+        }
+        "c2pa" => {
+            let rlow = raw.trim().to_ascii_lowercase();
+            if matches!(rlow.as_str(), "any" | "1" | "true" | "yes") {
+                Some(TokenFilter::C2pa {
+                    mode: C2paFilterMode::Any,
+                    neg,
+                })
+            } else if rlow == "no" {
+                Some(TokenFilter::C2pa {
+                    mode: C2paFilterMode::Source("none"),
+                    neg,
+                })
+            } else if let Some(src) = normalize_c2pa_source(&rlow) {
+                Some(TokenFilter::C2pa {
+                    mode: C2paFilterMode::Source(src),
+                    neg,
+                })
+            } else {
+                Some(TokenFilter::C2pa {
+                    mode: C2paFilterMode::Issuer(raw.to_lowercase()),
+                    neg,
+                })
+            }
+        }
+        "comments" => Some(TokenFilter::Comments {
+            val: raw.to_lowercase(),
+            neg,
+        }),
         _ => {
             let nf = match f {
                 "star" => NumField::Star,
@@ -1681,14 +2122,15 @@ pub fn cmp_items_lib(
     cmp_items(a, b, field, asc)
 }
 
-/// Zero-allocation stack wrapper pairing an `ItemRecord` with its sparse `WatchStat`
-/// so `trove-conditions` can evaluate `playCount` and `lastViewedDays` without bloating `ItemRecord`.
-struct ItemWithWatch<'a> {
+/// Zero-allocation stack wrapper pairing an `ItemRecord` with `Library`'s sparse RAM maps
+/// so `trove-conditions` can evaluate watch stats, comments/bookmarks, vision quality, VLM
+/// enrichment, lineage/revisions, and C2PA provenance without bloating `ItemRecord` (424 B).
+struct ItemWithSparse<'a> {
     rec: &'a ItemRecord,
-    stat: Option<WatchStat>,
+    lib: &'a Library,
 }
 
-impl EvalItem for ItemWithWatch<'_> {
+impl EvalItem for ItemWithSparse<'_> {
     fn item_name(&self) -> &str { self.rec.item_name() }
     fn item_name_lower(&self) -> Option<&str> { self.rec.item_name_lower() }
     fn item_url(&self) -> &str { self.rec.item_url() }
@@ -1755,9 +2197,158 @@ impl EvalItem for ItemWithWatch<'_> {
     fn item_video_bitrate_kbps(&self) -> Option<f64> { self.rec.item_video_bitrate_kbps() }
     fn item_video_has_audio(&self) -> Option<bool> { self.rec.item_video_has_audio() }
     fn item_video_bookmark_count(&self) -> u16 { self.rec.item_video_bookmark_count() }
-    fn item_play_count(&self) -> u32 { self.stat.map_or(0, |s| s.pc) }
+    fn item_play_count(&self) -> u32 {
+        if self.lib.watch_stats_by_id.is_empty() {
+            0
+        } else {
+            self.lib.watch_stats_by_id.get(&self.rec.id).map_or(0, |s| s.pc)
+        }
+    }
     fn item_last_viewed_at_ms(&self) -> Option<i64> {
-        self.stat.map(|s| s.lv).filter(|&v| v > 0)
+        if self.lib.watch_stats_by_id.is_empty() {
+            None
+        } else {
+            self.lib
+                .watch_stats_by_id
+                .get(&self.rec.id)
+                .map(|s| s.lv)
+                .filter(|&v| v > 0)
+        }
+    }
+    fn item_video_bookmark_text(&self) -> Option<&str> {
+        if self.lib.video_bookmark_text_by_id.is_empty() {
+            None
+        } else {
+            self.lib
+                .video_bookmark_text_by_id
+                .get(&self.rec.id)
+                .map(String::as_str)
+        }
+    }
+    fn item_qual_aesthetic(&self) -> Option<f64> {
+        if self.lib.quality_by_id.is_empty() {
+            None
+        } else {
+            self.lib
+                .quality_by_id
+                .get(&self.rec.id)
+                .and_then(|q| q.aesthetic_score)
+                .map(f64::from)
+        }
+    }
+    fn item_qual_sharp(&self) -> Option<f64> {
+        if self.lib.quality_by_id.is_empty() {
+            None
+        } else {
+            self.lib
+                .quality_by_id
+                .get(&self.rec.id)
+                .and_then(|q| q.sharp_score)
+                .map(f64::from)
+        }
+    }
+    fn item_qual_blur(&self) -> Option<f64> {
+        if self.lib.quality_by_id.is_empty() {
+            None
+        } else {
+            self.lib
+                .quality_by_id
+                .get(&self.rec.id)
+                .and_then(|q| q.blur_score)
+                .map(f64::from)
+        }
+    }
+    fn item_qual_eyes_closed(&self) -> bool {
+        !self.lib.quality_by_id.is_empty()
+            && self
+                .lib
+                .quality_by_id
+                .get(&self.rec.id)
+                .is_some_and(|q| q.eyes_closed)
+    }
+    fn item_qual_is_utility(&self) -> bool {
+        !self.lib.quality_by_id.is_empty()
+            && self
+                .lib
+                .quality_by_id
+                .get(&self.rec.id)
+                .is_some_and(|q| q.is_utility)
+    }
+    fn item_vlm_caption(&self) -> Option<&str> {
+        if self.lib.ai_enrichment_by_id.is_empty() {
+            None
+        } else {
+            self.lib
+                .ai_enrichment_by_id
+                .get(&self.rec.id)
+                .map(|e| e.caption.as_str())
+                .filter(|s| !s.is_empty())
+        }
+    }
+    fn item_vlm_style(&self) -> Option<&str> {
+        if self.lib.ai_enrichment_by_id.is_empty() {
+            None
+        } else {
+            self.lib
+                .ai_enrichment_by_id
+                .get(&self.rec.id)
+                .map(|e| e.style.as_str())
+                .filter(|s| !s.is_empty())
+        }
+    }
+    fn item_vlm_lighting(&self) -> Option<&str> {
+        if self.lib.ai_enrichment_by_id.is_empty() {
+            None
+        } else {
+            self.lib
+                .ai_enrichment_by_id
+                .get(&self.rec.id)
+                .map(|e| e.lighting.as_str())
+                .filter(|s| !s.is_empty())
+        }
+    }
+    fn item_vlm_mood(&self) -> Option<&str> {
+        if self.lib.ai_enrichment_by_id.is_empty() {
+            None
+        } else {
+            self.lib
+                .ai_enrichment_by_id
+                .get(&self.rec.id)
+                .map(|e| e.mood.as_str())
+                .filter(|s| !s.is_empty())
+        }
+    }
+    fn item_link_kinds_mask(&self) -> u8 {
+        if self.lib.rev_links_by_id.is_empty() {
+            0
+        } else {
+            self.lib
+                .rev_links_by_id
+                .get(&self.rec.id)
+                .map_or(0, |s| s.link_kinds_mask)
+        }
+    }
+    fn item_revision_count(&self) -> u16 {
+        if self.lib.rev_links_by_id.is_empty() {
+            0
+        } else {
+            self.lib
+                .rev_links_by_id
+                .get(&self.rec.id)
+                .map_or(0, |s| s.rev_count)
+        }
+    }
+    fn item_c2pa_source(&self) -> &str {
+        if !self.lib.c2pa_by_id.is_empty() {
+            if let Some(c) = self.lib.c2pa_by_id.get(&self.rec.id) {
+                return c.digital_source_type.as_str();
+            }
+        }
+        if (self.rec.effective_traits() & trait_bits::HAS_C2PA) != 0 {
+            "unknown"
+        } else {
+            "none"
+        }
     }
 }
 
@@ -1978,11 +2569,6 @@ fn query_core<'a>(
         expr.collect_required_terms(&mut req_terms);
         expr.collect_required_filters(&mut req_filters);
     }
-    let ocr_map = if use_ocr && !lib.ocr_by_id.is_empty() {
-        Some(&lib.ocr_by_id)
-    } else {
-        None
-    };
 
     let id_filter: Option<HashSet<&str>> = params.ids.map(|s| s.iter().map(String::as_str).collect());
     if id_filter.as_ref().is_some_and(|s| s.is_empty()) {
@@ -2398,26 +2984,6 @@ fn query_core<'a>(
     let mut matched_count = 0usize;
     let mut total_bytes = 0u64;
 
-    let payload_map = if lib.payload_text_by_id.is_empty() {
-        None
-    } else {
-        Some(&lib.payload_text_by_id)
-    };
-    let bookmark_map = if lib.video_bookmark_text_by_id.is_empty() {
-        None
-    } else {
-        Some(&lib.video_bookmark_text_by_id)
-    };
-    let nfo_map = if lib.nfo_text_by_id.is_empty() {
-        None
-    } else {
-        Some(&lib.nfo_text_by_id)
-    };
-    let watch_stats = if lib.watch_stats_by_id.is_empty() {
-        None
-    } else {
-        Some(&lib.watch_stats_by_id)
-    };
     let now_ms = chrono::Utc::now().timestamp_millis();
     let cold_text_hits: Option<HashMap<String, HashSet<String>>> = if lib.has_cold_text_content {
         if let (Some(ref expr), Some(ref mtx)) = (&query_expr, &lib.store) {
@@ -2450,10 +3016,18 @@ fn query_core<'a>(
         None
     };
 
+    let eval_ctx = QueryEvalCtx {
+        lib,
+        folder_names: effective_folder_names,
+        use_ocr,
+        now_ms,
+        cold_text_hits: cold_text_hits.as_ref(),
+    };
+
     let tag_matcher = tag_expanded.map(TagMatcher::from_expanded);
-    let cond_needs_watch = cond_pred
+    let cond_needs_sparse = cond_pred
         .as_ref()
-        .is_some_and(|cp| cp.uses_watch_stats() && watch_stats.is_some());
+        .is_some_and(CompiledConditions::uses_sparse_maps);
 
     let mut eval_idx = |idx: usize| {
         let m = &lib.records[idx];
@@ -2517,26 +3091,13 @@ fn query_core<'a>(
             }
         }
         if let Some(ref expr) = query_expr {
-            if !expr.matches(
-                m,
-                effective_folder_names,
-                ocr_map,
-                payload_map,
-                bookmark_map,
-                nfo_map,
-                watch_stats,
-                now_ms,
-                cold_text_hits.as_ref(),
-            ) {
+            if !expr.matches(m, &eval_ctx) {
                 return;
             }
         }
         if let Some(ref cp) = cond_pred {
-            let matched = if cond_needs_watch {
-                let wrapped = ItemWithWatch {
-                    rec: m,
-                    stat: watch_stats.unwrap().get(&m.id).copied(),
-                };
+            let matched = if cond_needs_sparse {
+                let wrapped = ItemWithSparse { rec: m, lib };
                 cp.matches_ref(&wrapped)
             } else {
                 cp.matches_ref(m)
@@ -3936,6 +4497,443 @@ mod tests {
             assert_eq!(total, 2);
             assert_eq!(sorted.len(), 2);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_bilingual_relative_dates_parsing_and_query() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use trove_store::Store;
+
+        // 1. Bilingual parity assertions
+        let today = parse_date_value("today").expect("today");
+        assert_eq!(parse_date_value("TODAY"), Some(today));
+        assert_eq!(parse_date_value("今天"), Some(today));
+        assert_eq!(parse_date_value("今日"), Some(today));
+
+        let yesterday = parse_date_value("yesterday").expect("yesterday");
+        assert_eq!(parse_date_value("昨天"), Some(yesterday));
+        assert_eq!(parse_date_value("昨日"), Some(yesterday));
+        assert!(yesterday.1 < today.0);
+
+        let this_week = parse_date_value("thisweek").expect("thisweek");
+        assert_eq!(parse_date_value("this_week"), Some(this_week));
+        assert_eq!(parse_date_value("本周"), Some(this_week));
+        assert_eq!(parse_date_value("这周"), Some(this_week));
+        assert!(this_week.0 <= today.0 && this_week.1 == today.1);
+
+        let this_month = parse_date_value("thismonth").expect("thismonth");
+        assert_eq!(parse_date_value("本月"), Some(this_month));
+        assert_eq!(parse_date_value("这个月"), Some(this_month));
+        assert!(this_month.0 <= today.0 && this_month.1 == today.1);
+
+        let this_year = parse_date_value("thisyear").expect("thisyear");
+        assert_eq!(parse_date_value("今年"), Some(this_year));
+        assert_eq!(parse_date_value("本年"), Some(this_year));
+        assert!(this_year.0 <= this_month.0 && this_year.1 == today.1);
+
+        let last7d = parse_date_value("last7d").expect("last7d");
+        assert_eq!(parse_date_value("7d"), Some(last7d));
+        assert_eq!(parse_date_value("最近7天"), Some(last7d));
+        assert_eq!(parse_date_value("近7天"), Some(last7d));
+        assert_eq!(parse_date_value("最近一周"), Some(last7d));
+        assert!(last7d.0 < yesterday.0 && last7d.1 == today.1);
+
+        let last30d = parse_date_value("last30d").expect("last30d");
+        assert_eq!(parse_date_value("30d"), Some(last30d));
+        assert_eq!(parse_date_value("最近30天"), Some(last30d));
+        assert_eq!(parse_date_value("近30天"), Some(last30d));
+        assert_eq!(parse_date_value("最近一月"), Some(last30d));
+        assert!(last30d.0 < last7d.0 && last30d.1 == today.1);
+
+        // 2. End-to-end btime DSL query with bilingual relative dates
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("trove_w2_dates_{nanos}.trovelib"));
+        let mut store = Store::create_managed(&dir, "DatesTest").unwrap();
+        let mut row_today = make_asset_row("D_TODAY", "today_shot", "png");
+        row_today.btime_ms = today.0 + 3_600_000;
+        let mut row_yday = make_asset_row("D_YDAY", "yday_shot", "png");
+        row_yday.btime_ms = yesterday.0 + 3_600_000;
+        let mut row_old = make_asset_row("D_OLD", "old_shot", "png");
+        row_old.btime_ms = last30d.0 - 10 * DAY_MS;
+        store
+            .upsert_assets_batch(
+                &[make_upsert(row_today), make_upsert(row_yday), make_upsert(row_old)],
+                "seed dates",
+            )
+            .unwrap();
+        drop(store);
+
+        let lib = Library::open(&dir, None).unwrap();
+        let ids_for = |q: &str| -> Vec<String> {
+            let (rows, _, _) = query_v2(
+                &lib,
+                &QueryParams {
+                    q: Some(q),
+                    sort: "name_asc",
+                    ..Default::default()
+                },
+                None,
+                0,
+            );
+            rows.into_iter().map(|r| r.id.clone()).collect()
+        };
+
+        assert_eq!(ids_for("btime:today"), vec!["D_TODAY"]);
+        assert_eq!(ids_for("btime:今天"), vec!["D_TODAY"]);
+        assert_eq!(ids_for("btime:yesterday"), vec!["D_YDAY"]);
+        assert_eq!(ids_for("btime:昨天"), vec!["D_YDAY"]);
+        assert_eq!(ids_for("btime:last7d"), vec!["D_TODAY", "D_YDAY"]);
+        assert_eq!(ids_for("btime:最近7天"), vec!["D_TODAY", "D_YDAY"]);
+        assert_eq!(ids_for("btime:last30d"), vec!["D_TODAY", "D_YDAY"]);
+        assert_eq!(ids_for("btime:最近30天"), vec!["D_TODAY", "D_YDAY"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_dsl_v3_82_conditions_sparse_lookups_fts5_short_cjk_and_delta_sync() {
+        use serde_json::json;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use trove_store::{AssetAiMetaRow, Store};
+        use trove_types::{AssetDomain, AssetRepresentation, AssetSubtype};
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("trove_w2_full_{nanos}.trovelib"));
+        let mut store = Store::create_managed(&dir, "Wave2Full").unwrap();
+        store.ensure_fts_index().unwrap();
+
+        let mut hero = make_asset_row("A_HERO", "hero_portrait", "png");
+        hero.annotation = "Client approved hero look".into();
+        let mut blur_ai = make_asset_row("A_BLUR", "blurry_gen", "mp4");
+        blur_ai.annotation = "".into();
+        let plain = make_asset_row("A_PLAIN", "bare_ref", "jpg");
+        let model = make_asset_row("A_MODEL", "flux_dev_v1", "safetensors");
+
+        let mut hero_up = make_upsert(hero);
+        hero_up.ai_meta = Some(AssetAiMetaRow {
+            asset_id: "A_HERO".into(),
+            generator: Some("ComfyUI".into()),
+            prompt: "neon portrait in rain".into(),
+            negative_prompt: String::new(),
+            model_name: Some("flux_dev_v1.safetensors".into()),
+            model_hash: None,
+            sampler: None,
+            scheduler: None,
+            seed: None,
+            steps: None,
+            cfg_scale: None,
+            loras_json: None,
+            workflow_json: None,
+            raw_params_text: None,
+        });
+        let blur_up = make_upsert(blur_ai);
+
+        store
+            .upsert_assets_batch(
+                &[hero_up, blur_up, make_upsert(plain), make_upsert(model)],
+                "seed wave2",
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE assets SET domain = ?1, subtype = ?2, representation = ?3 WHERE id = 'A_MODEL'",
+                [
+                    AssetDomain::CreativeAi as i64,
+                    AssetSubtype::AigcModel as i64,
+                    AssetRepresentation::Atomic as i64,
+                ],
+            )
+            .unwrap();
+
+        // Populate C2PA domain_meta JSON on A_HERO & A_BLUR
+        store
+            .workflow_mutate_json(
+                "domain_meta.upsert",
+                &json!({
+                    "assetId": "A_HERO",
+                    "metaJson": json!({
+                        "c2pa": {
+                            "hasC2pa": true,
+                            "issuer": "Sony Corporation",
+                            "digitalSourceType": "camera",
+                            "claimGenerator": "Sony ILCE-1",
+                            "actions": ["c2pa.captured"],
+                            "verifiedChain": true
+                        }
+                    }).to_string()
+                })
+                .to_string(),
+            )
+            .unwrap();
+        store
+            .workflow_mutate_json(
+                "domain_meta.upsert",
+                &json!({
+                    "assetId": "A_BLUR",
+                    "metaJson": json!({
+                        "c2pa": {
+                            "hasC2pa": true,
+                            "issuer": "OpenAI",
+                            "digitalSourceType": "ai_generated",
+                            "claimGenerator": "DALL-E",
+                            "actions": ["c2pa.created"],
+                            "verifiedChain": true
+                        }
+                    }).to_string()
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // Batch upsert quality & AI enrichment (with shadow tags + FTS5)
+        let (_, q_res) = store
+            .workflow_mutate_with_result_json(
+                "asset_quality.batch_upsert",
+                &json!({
+                    "items": [
+                        {"assetId": "A_HERO", "aestheticScore": 0.92, "sharpScore": 0.88, "blurScore": 0.08, "eyesClosed": false, "isUtility": false},
+                        {"assetId": "A_BLUR", "aestheticScore": 0.28, "sharpScore": 0.14, "blurScore": 0.84, "eyesClosed": true, "isUtility": true}
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(q_res, Some(json!({"upserted": 2})));
+
+        let (_, ai_res) = store
+            .workflow_mutate_with_result_json(
+                "asset_ai_enrichment.batch_upsert",
+                &json!({
+                    "items": [
+                        {
+                            "assetId": "A_HERO",
+                            "caption": "霓虹雨夜街头人像特写",
+                            "style": "Cyberpunk Noir",
+                            "lighting": "Volumetric Rim",
+                            "mood": "Melancholic",
+                            "shadowTags": ["霓虹", "雨夜", "neon_street"]
+                        },
+                        {
+                            "assetId": "A_BLUR",
+                            "caption": "blurry receipt scan",
+                            "style": "Utility Doc",
+                            "lighting": "Flat Overhead",
+                            "mood": "Neutral",
+                            "shadowTags": ["receipt"]
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(ai_res, Some(json!({"upserted": 2})));
+
+        // Video bookmark comment on A_BLUR (so `comments` matches without annotation)
+        store
+            .workflow_mutate_json(
+                "video_bookmarks.upsert",
+                &json!({
+                    "assetId": "A_BLUR",
+                    "bookmarks": [{"timeSec": 4.2, "label": "重点转场镜头", "note": "Need trim"}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // Timed transcript on A_BLUR (sets HAS_TRANSCRIPT + cold text + FTS5)
+        let (_, txt_res) = store
+            .workflow_mutate_with_result_json(
+                "asset_text.replace",
+                &json!({
+                    "assetId": "A_BLUR",
+                    "sourceKind": "transcript",
+                    "lang": "zh-Hans",
+                    "chunks": [
+                        {"chunkIndex": 0, "tsStartSec": 1.5, "tsEndSec": 5.0, "text": "光影转场测试台词"}
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(txt_res, Some(json!({"written": 1})));
+
+        // Reconcile AIGC lineage links (A_MODEL -> A_HERO model_sample)
+        let (_, link_res) = store
+            .workflow_mutate_with_result_json("aigc_links.reconcile", r#"{}"#)
+            .unwrap();
+        assert_eq!(link_res, Some(json!({"created": 1, "skipped": 0})));
+
+        // Add 2 revision rows to A_HERO via `asset_members(role='revision')`
+        store
+            .conn()
+            .execute(
+                "INSERT INTO asset_members (id, parent_asset_id, role, rel_path, ext, size_bytes, sort_order) \
+                 VALUES ('REV1', 'A_HERO', 'revision', 'media/a_/A_HERO__rev1__hero.png', 'png', 1024, 1), \
+                        ('REV2', 'A_HERO', 'revision', 'media/a_/A_HERO__rev2__hero.png', 'png', 2048, 2)",
+                [],
+            )
+            .unwrap();
+        drop(store);
+
+        let mut lib = Library::open(&dir, None).unwrap();
+
+        // 1. Verify read-only sparse RAM lookups for `#78 card_meta_slab` bits 7..=10
+        let hero_idx = lib.id_to_idx["A_HERO"];
+        let blur_idx = lib.id_to_idx["A_BLUR"];
+        let plain_idx = lib.id_to_idx["A_PLAIN"];
+
+        let q_hero = lib.quality_meta_for(hero_idx).expect("hero quality");
+        assert!((q_hero.aesthetic_score.unwrap() - 0.92).abs() < 1e-4);
+        assert!(!q_hero.eyes_closed && !q_hero.is_utility);
+        assert!(lib.quality_meta_for(plain_idx).is_none());
+
+        let ai_hero = lib.ai_enrichment_for(hero_idx).expect("hero ai");
+        assert_eq!(ai_hero.style, "Cyberpunk Noir");
+        assert!(lib.ai_enrichment_for(plain_idx).is_none());
+
+        assert_eq!(lib.rev_link_counts_for(hero_idx), Some((2, 1)));
+        assert!(lib.rev_link_counts_for(plain_idx).is_none());
+
+        let c2pa_hero = lib.c2pa_summary_for(hero_idx).expect("hero c2pa");
+        assert_eq!(c2pa_hero.digital_source_type, "camera");
+        assert_eq!(c2pa_hero.issuer.as_deref(), Some("Sony Corporation"));
+        assert_eq!(
+            lib.c2pa_summary_for(blur_idx).map(|c| c.digital_source_type.as_str()),
+            Some("ai_generated")
+        );
+        assert!(lib.c2pa_summary_for(plain_idx).is_none());
+
+        // Helper for DSL queries
+        let run_q = |lib: &Library, q: &str| -> Vec<String> {
+            let (rows, _, _) = query_v2(
+                lib,
+                &QueryParams {
+                    q: Some(q),
+                    sort: "name_asc",
+                    ..Default::default()
+                },
+                None,
+                0,
+            );
+            rows.into_iter().map(|r| r.id.clone()).collect()
+        };
+
+        // 2. DSL v3 prefixes + negations + ranges
+        assert_eq!(run_q(&lib, "aesthetic>=0.85"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "aesthetic:0.8..0.95"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "sharp>=0.8"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "blur<=0.2"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "is:blur"), vec!["A_BLUR"]);
+        assert_eq!(run_q(&lib, "is:eyesclosed"), vec!["A_BLUR"]);
+        assert_eq!(run_q(&lib, "is:utility"), vec!["A_BLUR"]);
+        assert!(!run_q(&lib, "-is:utility").contains(&"A_BLUR".to_string()));
+        assert_eq!(run_q(&lib, "vlm:街头"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "vlm:neon_street"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "caption:雨夜"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "style:cyberpunk"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "lighting:volumetric"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "mood:melancholic"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "link:model_sample"), vec!["A_MODEL", "A_HERO"]);
+        assert_eq!(run_q(&lib, "has:links"), vec!["A_MODEL", "A_HERO"]);
+        assert_eq!(run_q(&lib, "link:none"), vec!["A_PLAIN", "A_BLUR"]);
+        assert_eq!(run_q(&lib, "has:revisions"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "revs>=2"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "revs:1..3"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "c2pa:camera"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "c2pa:ai_generated"), vec!["A_BLUR"]);
+        assert_eq!(run_q(&lib, "c2pa:sony"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "has:c2pa"), vec!["A_BLUR", "A_HERO"]);
+        assert_eq!(run_q(&lib, "c2pa:none"), vec!["A_PLAIN", "A_MODEL"]);
+        assert_eq!(run_q(&lib, "has:transcript"), vec!["A_BLUR"]);
+        assert_eq!(run_q(&lib, "comments:approved"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "comments:转场"), vec!["A_BLUR"]);
+
+        // 3. FTS5 (>=3-char) + <3-char CJK Rust memory fallback on VLM, shadow tags & timed transcript
+        assert_eq!(run_q(&lib, "霓虹"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "雨夜"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "Cyberpunk"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "neon_street"), vec!["A_HERO"]);
+        assert_eq!(run_q(&lib, "光影转场"), vec!["A_BLUR"]);
+
+        // 4. Smart Folder conditions (unblocked `comments` + all 12 new properties) via `ItemWithSparse`
+        let run_cond = |lib: &Library, cond: serde_json::Value| -> Vec<String> {
+            let (rows, _, _) = query_v2(
+                lib,
+                &QueryParams {
+                    conditions: Some(&cond),
+                    sort: "name_asc",
+                    ..Default::default()
+                },
+                None,
+                0,
+            );
+            rows.into_iter().map(|r| r.id.clone()).collect()
+        };
+        assert_eq!(
+            run_cond(&lib, json!([{"match":"AND","rules":[{"property":"comments","method":"contain","value":"重点转场"}]}])),
+            vec!["A_BLUR"]
+        );
+        assert_eq!(
+            run_cond(&lib, json!([{"match":"AND","rules":[{"property":"comments","method":"contain","value":"Client approved"}]}])),
+            vec!["A_HERO"]
+        );
+        assert_eq!(
+            run_cond(&lib, json!([{"match":"AND","rules":[
+                {"property":"aestheticScore","method":">=","value":[0.9]},
+                {"property":"sharpScore","method":">","value":[0.8]},
+                {"property":"blurScore","method":"<=","value":[0.1]},
+                {"property":"eyesClosed","method":"equal","value":"false"},
+                {"property":"isUtility","method":"equal","value":"false"},
+                {"property":"vlmCaption","method":"contain","value":"街头人像"},
+                {"property":"vlmStyle","method":"contain","value":"Cyberpunk"},
+                {"property":"vlmLighting","method":"contain","value":"Volumetric"},
+                {"property":"vlmMood","method":"contain","value":"Melancholic"},
+                {"property":"linkKind","method":"intersection","value":["model_sample"]},
+                {"property":"revisionCount","method":">=","value":[2]},
+                {"property":"c2paSource","method":"equal","value":"camera"}
+            ]}])),
+            vec!["A_HERO"]
+        );
+        assert_eq!(
+            run_cond(&lib, json!([{"match":"AND","rules":[
+                {"property":"eyesClosed","method":"equal","value":"true"},
+                {"property":"isUtility","method":"equal","value":"true"},
+                {"property":"c2paSource","method":"equal","value":"ai_generated"}
+            ]}])),
+            vec!["A_BLUR"]
+        );
+
+        // 5. Incremental `sync_from_store_delta` refreshes sparse RAM maps without reopening
+        let (touched, hist) = {
+            let mtx = lib.store.as_ref().unwrap();
+            let mut s = mtx.lock().unwrap();
+            let (rep1, _) = s
+                .workflow_mutate_with_result_json(
+                    "asset_quality.batch_upsert",
+                    r#"{"items":[{"assetId":"A_PLAIN","aestheticScore":0.97,"sharpScore":0.95,"blurScore":0.02}]}"#,
+                )
+                .unwrap();
+            let (rep2, _) = s
+                .workflow_mutate_with_result_json(
+                    "asset_ai_enrichment.batch_upsert",
+                    r#"{"items":[{"assetId":"A_PLAIN","caption":"极简几何建筑","style":"Bauhaus","shadowTags":["极简"]}]}"#,
+                )
+                .unwrap();
+            let mut ids = rep1.touched_asset_ids;
+            ids.extend(rep2.touched_asset_ids);
+            (ids, rep2.history)
+        };
+        lib.sync_from_store_delta(&touched, false, Some(hist));
+
+        let plain_idx_after = lib.id_to_idx["A_PLAIN"];
+        assert!((lib.quality_meta_for(plain_idx_after).unwrap().aesthetic_score.unwrap() - 0.97).abs() < 1e-4);
+        assert_eq!(lib.ai_enrichment_for(plain_idx_after).unwrap().style, "Bauhaus");
+        assert_eq!(run_q(&lib, "aesthetic>=0.95"), vec!["A_PLAIN"]);
+        assert_eq!(run_q(&lib, "style:bauhaus"), vec!["A_PLAIN"]);
+        assert_eq!(run_q(&lib, "极简"), vec!["A_PLAIN"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

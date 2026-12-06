@@ -299,7 +299,7 @@ enum ShaderSandboxGuard {
             mipmapped: false
         )
         tex0Desc.usage = [.shaderRead]
-        tex0Desc.storageMode = .shared
+        tex0Desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
 
         let sampDesc = MTLSamplerDescriptor()
         sampDesc.minFilter = .linear
@@ -844,7 +844,7 @@ private final class ShaderSandboxMetalNSView: NSView {
     }
 
     override init(frame frameRect: NSRect) {
-        self.device = MTLCreateSystemDefaultDevice()
+        self.device = TroveMetalCapabilities.sharedDevice
         self.commandQueue = device?.makeCommandQueue()
         super.init(frame: frameRect)
         wantsLayer = true
@@ -873,7 +873,7 @@ private final class ShaderSandboxMetalNSView: NSView {
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 64, height: 64, mipmapped: false)
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        desc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         if let tex = device.makeTexture(descriptor: desc) {
             var px = [UInt8](repeating: 255, count: 64 * 64 * 4)
             for y in 0..<64 {
@@ -1301,11 +1301,11 @@ struct MetalShaderSandboxView: View {
             }
         }
         .onAppear { runValidationAndCanary(overrideSource: nil) }
-        .onChange(of: shaderURL) { _, _ in
+        .troveOnChange(of: shaderURL) { _, _ in
             isEditingSource = false
             runValidationAndCanary(overrideSource: nil)
         }
-        .onChange(of: initialSource) { _, next in
+        .troveOnChange(of: initialSource) { _, next in
             if shaderURL == nil, !isEditingSource, let next, !next.isEmpty, next != rawSource {
                 runValidationAndCanary(overrideSource: nil)
             }
@@ -1315,7 +1315,7 @@ struct MetalShaderSandboxView: View {
                 isPlaying.toggle()
             }
         }
-        .onKeyPress(keys: [.return]) { press in
+        .troveOnKeyPress(keys: [.return]) { press in
             if press.modifiers.contains(.command) && isEditingSource {
                 recompileLiveDraft()
                 return .handled
@@ -1649,7 +1649,7 @@ struct MetalShaderSandboxView: View {
                 return
 
             case .success(let guardedMSL):
-                guard let device = MTLCreateSystemDefaultDevice() else {
+                guard let device = TroveMetalCapabilities.sharedDevice else {
                     await MainActor.run {
                         self.rawSource = loadedText
                         self.detectedLanguage = detectedLang

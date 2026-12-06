@@ -1537,12 +1537,12 @@ private struct LightboxFaceEditPopover: View {
             editScope = face.isNamed ? .singleFaceOnly : .renameWholePerson
             collision = nil
         }
-        .onChange(of: faceNameDraft) { _, _ in
+        .troveOnChange(of: faceNameDraft) { _, _ in
             if collision != nil {
                 collision = nil
             }
         }
-        .onChange(of: editScope) { _, _ in
+        .troveOnChange(of: editScope) { _, _ in
             if collision != nil {
                 collision = nil
             }

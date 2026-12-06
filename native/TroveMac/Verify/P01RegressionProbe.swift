@@ -50,18 +50,22 @@ private func runP01CrossProcessFlock(tempRoot: URL) async -> E2ECaseResult {
         let lockFile = locksDir.appendingPathComponent("\(libKey).lock")
 
         // Spawn a separate process holding an exclusive POSIX flock on the exact library lock file for 0.85s.
+        // Uses universal `/usr/bin/perl` (native `x86_64` + `arm64e`, zero CLT/xcrun shim dependency under Rosetta 2).
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        let pyScript = """
-        import fcntl, sys, time
-        p = sys.argv[1]
-        with open(p, 'a+') as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            print('LOCKED', flush=True)
-            time.sleep(0.85)
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        let perlScript = """
+        use Fcntl qw(:flock);
+        use Time::HiRes qw(sleep);
+        my $p = $ARGV[0];
+        open(my $fh, "+>>", $p) or die "open failed: $!";
+        flock($fh, LOCK_EX) or die "flock failed: $!";
+        $| = 1;
+        print "LOCKED\\n";
+        sleep(0.85);
+        flock($fh, LOCK_UN);
+        close($fh);
         """
-        proc.arguments = ["-c", pyScript, lockFile.path]
+        proc.arguments = ["-e", perlScript, lockFile.path]
         let outPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = Pipe()

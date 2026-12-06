@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 import Metal
@@ -194,10 +195,14 @@ final class MetalMediaStageController: ObservableObject {
             if isOneToOneMode { isOneToOneMode = false }
             if svgRecolorMode != .original { svgRecolorMode = .original }
         }
+        let targetDevice = stageView?.device ?? TroveMetalCapabilities.sharedDevice
         let handoffTex: (tex: MTLTexture, isSRGB: Bool, isHDR: Bool)?
-        if let initTex = initialTexture {
+        if let initTex = initialTexture, targetDevice == nil || initTex.device === targetDevice {
             handoffTex = (initTex, false, initTex.pixelFormat == .rgba16Float)
-        } else if let iid = itemId, let res = mediaPipeline?.residentL2Texture(forItemId: iid) {
+        } else if let iid = itemId,
+                  let res = mediaPipeline?.residentL2Texture(forItemId: iid),
+                  targetDevice == nil || res.texture.device === targetDevice
+        {
             handoffTex = (res.texture, res.isSRGBSource, res.isHDR)
         } else {
             handoffTex = nil
@@ -240,10 +245,14 @@ final class MetalMediaStageController: ObservableObject {
             if compareMode != .single { compareMode = .single }
             return
         }
+        let targetDevice = stageView?.device ?? TroveMetalCapabilities.sharedDevice
         let handoffTex: (tex: MTLTexture, isSRGB: Bool, isHDR: Bool)?
-        if let initTex = initialTexture {
+        if let initTex = initialTexture, targetDevice == nil || initTex.device === targetDevice {
             handoffTex = (initTex, false, initTex.pixelFormat == .rgba16Float)
-        } else if let iid = itemId, let res = mediaPipeline?.residentL2Texture(forItemId: iid) {
+        } else if let iid = itemId,
+                  let res = mediaPipeline?.residentL2Texture(forItemId: iid),
+                  targetDevice == nil || res.texture.device === targetDevice
+        {
             handoffTex = (res.texture, res.isSRGBSource, res.isHDR)
         } else {
             handoffTex = nil
@@ -563,6 +572,7 @@ struct StageVertOut {
     float4 position [[position]];
     float2 screenPt;
     float2 uv;
+    float2 fullUV;
 };
 
 constant float2 kStageQuad[4] = {
@@ -599,6 +609,7 @@ vertex StageVertOut troveStageBackdropVertex(
     out.screenPt = unit * u.viewportAndScale.xy;
     out.position = float4(unit.x * 2.0 - 1.0, 1.0 - unit.y * 2.0, 0.0, 1.0);
     out.uv = unit;
+    out.fullUV = unit;
     return out;
 }
 
@@ -648,6 +659,7 @@ vertex StageVertOut troveStageImageVertex(
 
     out.position = float4(ndcX, ndcY, 0.0, 1.0);
     out.screenPt = screenPt;
+    out.fullUV = subUV;
     if (u.edrParams.w > 0.5) {
         out.uv = unit;
     } else if (u.inspectParams.y > 0.5) {
@@ -686,10 +698,11 @@ fragment float4 troveStageImageFragment(
 
     float4 activeCol = pSample;
     int cmpMode = int(u.compareParams.x + 0.5);
-    bool hasSec = (u.compareParams.w > 0.5) && (u.edrParams.w < 0.5);
+    bool hasSec = (u.compareParams.w > 0.5);
 
     if (hasSec && cmpMode > 0) {
-        float4 sSample = sampleStageTex(secondaryTex, samp, in.uv, secSRGB);
+        float2 secUV = (u.inspectParams.y > 0.5) ? in.uv : in.fullUV;
+        float4 sSample = sampleStageTex(secondaryTex, samp, secUV, secSRGB);
         sSample.rgb = stageTonemap(sSample.rgb, secHDR, headroom, isEDR);
         if (cmpMode == 1) {
             float splitX = u.viewportAndScale.x * clamp(u.compareParams.y, 0.0, 1.0);
@@ -813,10 +826,11 @@ kernel void troveStageHistogramKernel(
 }
 """
 
-// MARK: - Gigapixel Tiled Pyramid Cache (>8192 px, 1024x1024 on-demand GPU tiles)
+// MARK: - Gigapixel Multi-Level Mip & HDR (.rgba16Float) Tiled Pyramid Cache (>8192 px, 1024x1024 On-Demand Regions)
 
-private final class StageTiledPyramid {
+private final class StageTiledPyramid: @unchecked Sendable {
     struct TileKey: Hashable {
+        let level: Int
         let col: Int
         let row: Int
     }
@@ -825,56 +839,146 @@ private final class StageTiledPyramid {
         let key: TileKey
         let texture: MTLTexture
         let uvSubRect: SIMD4<Float> // u0, v0, uSpan, vSpan in full image space
+        let isHDR: Bool
+        let byteCost: Int
         var lastTick: UInt64
     }
 
     let device: MTLDevice
     let tileSize: Int = 1024
-    let maxResidentTiles: Int = 32
+    let maxResidentTiles: Int = 36
+    let maxResidentBytes: Int = 192 * 1024 * 1024
     let fullPixelWidth: Int
     let fullPixelHeight: Int
-    let cols: Int
-    let rows: Int
+    let maxMipLevel: Int
+    let isHDR: Bool
+
+    private let sourceURL: URL?
+    private let isRawLinear16: Bool
+    private let rawExposureEV: Float
+    private let ciContext: CIContext
 
     private let lock = NSLock()
-    private var fullCGImage: CGImage?
+    private var lazyBaseCI: CIImage?
+    private var didAttemptBaseCILoad: Bool = false
+    private var fallbackCGImage: CGImage?
     private var tiles: [TileKey: TileEntry] = [:]
+    private var residentBytes: Int = 0
     private var inFlight: Set<TileKey> = []
     private var tick: UInt64 = 0
     private var cancelled: Bool = false
     private let decodeQueue = DispatchQueue(label: "com.trove.stage.tiles", qos: .userInitiated, attributes: .concurrent)
     private var colorSpaceP3: CGColorSpace { RenderColorSpace.displayP3 }
+    private var colorSpaceExtendedLinearP3: CGColorSpace { RenderColorSpace.extendedLinearDisplayP3 }
 
-    init(device: MTLDevice, fullCGImage: CGImage) {
+    /// Region-on-demand disk-backed pyramid (never keeps a 100MP `CGImage` resident in RAM).
+    init(
+        device: MTLDevice,
+        sourceURL: URL,
+        fullPixelSize: CGSize,
+        isHDR: Bool,
+        isRawLinear16: Bool = false,
+        rawExposureEV: Float = 0.0
+    ) {
         self.device = device
-        self.fullCGImage = fullCGImage
+        self.sourceURL = sourceURL
+        self.isRawLinear16 = isRawLinear16
+        self.rawExposureEV = rawExposureEV
+        self.fallbackCGImage = nil
+        self.fullPixelWidth = max(1, Int(fullPixelSize.width.rounded()))
+        self.fullPixelHeight = max(1, Int(fullPixelSize.height.rounded()))
+        self.isHDR = isHDR
+        self.maxMipLevel = Self.computeMaxMipLevel(width: self.fullPixelWidth, height: self.fullPixelHeight)
+        self.ciContext = Self.makeCIContext(device: device)
+    }
+
+    /// Fallback initializer for non-file sources (e.g. Apple Photos URI) with multi-level mip & HDR support.
+    init(device: MTLDevice, fullCGImage: CGImage, isHDR: Bool = false) {
+        self.device = device
+        self.sourceURL = nil
+        self.isRawLinear16 = false
+        self.rawExposureEV = 0.0
+        self.fallbackCGImage = fullCGImage
         self.fullPixelWidth = max(1, fullCGImage.width)
         self.fullPixelHeight = max(1, fullCGImage.height)
-        self.cols = (self.fullPixelWidth + tileSize - 1) / tileSize
-        self.rows = (self.fullPixelHeight + tileSize - 1) / tileSize
+        self.isHDR = isHDR
+        self.maxMipLevel = Self.computeMaxMipLevel(width: self.fullPixelWidth, height: self.fullPixelHeight)
+        self.ciContext = Self.makeCIContext(device: device)
+    }
+
+    private static func computeMaxMipLevel(width: Int, height: Int) -> Int {
+        var longEdge = max(width, height)
+        var lvl = 0
+        while longEdge > 4096 && lvl < 4 {
+            longEdge = (longEdge + 1) / 2
+            lvl += 1
+        }
+        return lvl
+    }
+
+    private static func makeCIContext(device: MTLDevice) -> CIContext {
+        CIContext(
+            mtlDevice: device,
+            options: [
+                .workingColorSpace: RenderColorSpace.extendedLinearDisplayP3,
+                .workingFormat: CIFormat.RGBAh,
+                .cacheIntermediates: false,
+            ]
+        )
+    }
+
+    private func levelDimensions(for level: Int) -> (width: Int, height: Int, cols: Int, rows: Int, scaleFactor: Int) {
+        let clamped = max(0, min(maxMipLevel, level))
+        let scaleFactor = 1 << clamped
+        let lw = max(1, (fullPixelWidth + scaleFactor - 1) / scaleFactor)
+        let lh = max(1, (fullPixelHeight + scaleFactor - 1) / scaleFactor)
+        let c = (lw + tileSize - 1) / tileSize
+        let r = (lh + tileSize - 1) / tileSize
+        return (lw, lh, c, r, scaleFactor)
     }
 
     func invalidate() {
         lock.lock()
         cancelled = true
-        fullCGImage = nil
+        lazyBaseCI = nil
+        fallbackCGImage = nil
         tiles.removeAll()
+        residentBytes = 0
         inFlight.removeAll()
         lock.unlock()
     }
 
-    func visibleTiles(forNormalizedRect normRect: CGRect, onTileReady: @escaping @Sendable () -> Void) -> [TileEntry] {
+    func visibleTiles(
+        forNormalizedRect normRect: CGRect,
+        drawPixelSize: CGSize,
+        onTileReady: @escaping @Sendable () -> Void
+    ) -> [TileEntry] {
         let clampedMinX = max(0.0, min(1.0, normRect.minX))
         let clampedMaxX = max(0.0, min(1.0, normRect.maxX))
         let clampedMinY = max(0.0, min(1.0, normRect.minY))
         let clampedMaxY = max(0.0, min(1.0, normRect.maxY))
+        guard clampedMaxX > clampedMinX && clampedMaxY > clampedMinY else { return [] }
 
-        let c0 = max(0, min(cols - 1, Int(floor(clampedMinX * Double(fullPixelWidth) / Double(tileSize)))))
-        let c1 = max(c0, min(cols - 1, Int(floor(clampedMaxX * Double(fullPixelWidth) / Double(tileSize)))))
-        let r0 = max(0, min(rows - 1, Int(floor(clampedMinY * Double(fullPixelHeight) / Double(tileSize)))))
-        let r1 = max(r0, min(rows - 1, Int(floor(clampedMaxY * Double(fullPixelHeight) / Double(tileSize)))))
+        let ratio = max(
+            Double(fullPixelWidth) / max(1.0, Double(drawPixelSize.width)),
+            Double(fullPixelHeight) / max(1.0, Double(drawPixelSize.height))
+        )
+        let targetLevel: Int
+        if ratio <= 1.35 {
+            targetLevel = 0
+        } else {
+            targetLevel = min(maxMipLevel, max(0, Int(floor(log2(ratio)))))
+        }
 
-        var ready: [TileEntry] = []
+        let dims = levelDimensions(for: targetLevel)
+        let c0 = max(0, min(dims.cols - 1, Int(floor(clampedMinX * Double(dims.width) / Double(tileSize)))))
+        let c1 = max(c0, min(dims.cols - 1, Int(floor(clampedMaxX * Double(dims.width) / Double(tileSize)))))
+        let r0 = max(0, min(dims.rows - 1, Int(floor(clampedMinY * Double(dims.height) / Double(tileSize)))))
+        let r1 = max(r0, min(dims.rows - 1, Int(floor(clampedMaxY * Double(dims.height) / Double(tileSize)))))
+
+        var readyCoarse: [TileEntry] = []
+        var seenCoarse = Set<TileKey>()
+        var readyFine: [TileEntry] = []
         var missing: [TileKey] = []
 
         lock.lock()
@@ -886,19 +990,42 @@ private final class StageTiledPyramid {
         let curTick = tick
         for row in r0...r1 {
             for col in c0...c1 {
-                let k = TileKey(col: col, row: row)
+                let k = TileKey(level: targetLevel, col: col, row: row)
                 if var hit = tiles[k] {
                     hit.lastTick = curTick
                     tiles[k] = hit
-                    ready.append(hit)
-                } else if !inFlight.contains(k) {
-                    missing.append(k)
+                    readyFine.append(hit)
+                } else {
+                    // Paint any resident coarser ancestor tile underneath while this fine tile decodes.
+                    if targetLevel < maxMipLevel {
+                        for parentLvl in (targetLevel + 1)...maxMipLevel {
+                            let shift = parentLvl - targetLevel
+                            let pk = TileKey(level: parentLvl, col: col >> shift, row: row >> shift)
+                            if var pHit = tiles[pk], seenCoarse.insert(pk).inserted {
+                                pHit.lastTick = curTick
+                                tiles[pk] = pHit
+                                readyCoarse.append(pHit)
+                                break
+                            }
+                        }
+                    }
+                    if !inFlight.contains(k) {
+                        missing.append(k)
+                    }
                 }
             }
         }
-        let imgRef = fullCGImage
+        let canDecode = (sourceURL != nil || fallbackCGImage != nil)
         var toDispatch: [TileKey] = []
-        if imgRef != nil, !missing.isEmpty {
+        if canDecode, !missing.isEmpty {
+            // Prioritize tiles closest to viewport center for snappy panning
+            let midCol = Double(c0 + c1) * 0.5
+            let midRow = Double(r0 + r1) * 0.5
+            missing.sort { lhs, rhs in
+                let dl = hypot(Double(lhs.col) - midCol, Double(lhs.row) - midRow)
+                let dr = hypot(Double(rhs.col) - midCol, Double(rhs.row) - midRow)
+                return dl < dr
+            }
             toDispatch = Array(missing.prefix(8))
             for key in toDispatch {
                 inFlight.insert(key)
@@ -906,64 +1033,260 @@ private final class StageTiledPyramid {
         }
         lock.unlock()
 
-        if let imgRef, !toDispatch.isEmpty {
+        if !toDispatch.isEmpty {
             for key in toDispatch {
                 decodeQueue.async { [weak self] in
-                    self?.buildTile(key: key, sourceImage: imgRef, onReady: onTileReady)
+                    self?.buildTile(key: key, onReady: onTileReady)
                 }
             }
         }
-        return ready
+        // Coarser ancestor tiles paint first (descending level), then crisp target-level tiles on top.
+        if readyCoarse.count > 1 {
+            readyCoarse.sort { $0.key.level > $1.key.level }
+        }
+        return readyCoarse + readyFine
     }
 
-    private func buildTile(key: TileKey, sourceImage: CGImage, onReady: @escaping @Sendable () -> Void) {
-        let px0 = key.col * tileSize
-        let py0 = key.row * tileSize
-        let pw = min(tileSize, fullPixelWidth - px0)
-        let ph = min(tileSize, fullPixelHeight - py0)
-        guard pw > 0, ph > 0,
-              let cropped = sourceImage.cropping(to: CGRect(x: px0, y: py0, width: pw, height: ph))
+    private func resolveBaseCIImage() -> CIImage? {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return nil
+        }
+        if didAttemptBaseCILoad {
+            let cached = lazyBaseCI
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        var built: CIImage?
+        if let url = sourceURL, !ICloudPlatformService.isDataless(path: url.path) {
+            if isRawLinear16, let filter = CIRAWFilter(imageURL: url) {
+                filter.exposure = rawExposureEV
+                filter.boostAmount = 1.0
+                filter.isDraftModeEnabled = false
+                filter.extendedDynamicRangeAmount = 1.0
+                built = filter.outputImage
+            } else {
+                var opts: [CIImageOption: Any] = [.applyOrientationProperty: true]
+                if isHDR {
+                    if #available(macOS 14.0, *) {
+                        opts[.expandToHDR] = true
+                    }
+                }
+                built = CIImage(contentsOf: url, options: opts)
+                    ?? CIImage(contentsOf: url, options: [.applyOrientationProperty: true])
+            }
+        }
+
+        if var ci = built, !ci.extent.isEmpty {
+            if ci.extent.origin.x != 0 || ci.extent.origin.y != 0 {
+                ci = ci.transformed(by: CGAffineTransform(translationX: -ci.extent.origin.x, y: -ci.extent.origin.y))
+            }
+            let sx = Double(fullPixelWidth) / max(1.0, Double(ci.extent.width))
+            let sy = Double(fullPixelHeight) / max(1.0, Double(ci.extent.height))
+            if abs(sx - 1.0) > 0.002 || abs(sy - 1.0) > 0.002 {
+                ci = ci.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            }
+            built = ci
+        }
+
+        lock.lock()
+        if !cancelled && !didAttemptBaseCILoad {
+            didAttemptBaseCILoad = true
+            lazyBaseCI = built
+        }
+        let resolved = cancelled ? nil : lazyBaseCI
+        lock.unlock()
+        return resolved
+    }
+
+    private func renderTileCGImage(
+        key: TileKey,
+        lx0: Int,
+        ly0: Int,
+        lw: Int,
+        lh: Int,
+        levelW: Int,
+        levelH: Int,
+        scaleFactor: Int
+    ) -> CGImage? {
+        // 1. Primary path: CoreImage lazy region-on-demand decode (zero full-res CGImage in RAM!)
+        if let baseCI = resolveBaseCIImage() {
+            let levelCI: CIImage
+            if scaleFactor > 1 {
+                let s = 1.0 / Double(scaleFactor)
+                levelCI = baseCI.clampedToExtent().transformed(by: CGAffineTransform(scaleX: s, y: s))
+            } else {
+                levelCI = baseCI
+            }
+            // CoreImage uses bottom-left origin; Metal tile rows run top-down (v=0 at top).
+            let ciY = Double(max(0, levelH - (ly0 + lh)))
+            let ciRect = CGRect(x: Double(lx0), y: ciY, width: Double(lw), height: Double(lh))
+            let fmt: CIFormat = isHDR ? .RGBAh : .BGRA8
+            let cs: CGColorSpace = isHDR ? colorSpaceExtendedLinearP3 : colorSpaceP3
+            if let tileCG = ciContext.createCGImage(levelCI, from: ciRect, format: fmt, colorSpace: cs, deferred: false) {
+                return tileCG
+            }
+        }
+
+        // 2. Fallback path: non-file CGImage source (e.g. Apple Photos URI)
+        let fbCG: CGImage? = lock.withLock { cancelled ? nil : fallbackCGImage }
+        if let fbCG {
+            let fx0 = lx0 * scaleFactor
+            let fy0 = ly0 * scaleFactor
+            let fw = min(lw * scaleFactor, fullPixelWidth - fx0)
+            let fh = min(lh * scaleFactor, fullPixelHeight - fy0)
+            guard fw > 0, fh > 0 else { return nil }
+            return fbCG.cropping(to: CGRect(x: fx0, y: fy0, width: fw, height: fh))
+        }
+        return nil
+    }
+
+    private func buildTile(key: TileKey, onReady: @escaping @Sendable () -> Void) {
+        let dims = levelDimensions(for: key.level)
+        let lx0 = key.col * tileSize
+        let ly0 = key.row * tileSize
+        let lw = min(tileSize, dims.width - lx0)
+        let lh = min(tileSize, dims.height - ly0)
+        guard lw > 0, lh > 0,
+              let tileCG = renderTileCGImage(
+                  key: key,
+                  lx0: lx0,
+                  ly0: ly0,
+                  lw: lw,
+                  lh: lh,
+                  levelW: dims.width,
+                  levelH: dims.height,
+                  scaleFactor: dims.scaleFactor
+              )
         else {
             lock.withLock { _ = inFlight.remove(key) }
             return
         }
 
-        let bpr = pw * 4
-        var bytes = Data(count: ph * bpr)
-        let bi = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-        let drew: Bool = bytes.withUnsafeMutableBytes { ptr in
-            guard let base = ptr.baseAddress,
-                  let ctx = CGContext(
-                      data: base, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: bpr,
-                      space: colorSpaceP3, bitmapInfo: bi
-                  )
-            else { return false }
-            ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: pw, height: ph))
-            return true
-        }
-        guard drew else {
-            lock.withLock { _ = inFlight.remove(key) }
-            return
-        }
+        let uploadedTex: MTLTexture?
+        let tileIsHDR: Bool
+        let tileByteCost: Int
 
-        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb, width: pw, height: ph, mipmapped: false)
-        td.usage = [.shaderRead]
-        td.storageMode = .shared
-        guard let tex = device.makeTexture(descriptor: td) else {
-            lock.withLock { _ = inFlight.remove(key) }
-            return
-        }
-        bytes.withUnsafeBytes { ptr in
-            if let base = ptr.baseAddress {
-                tex.replace(region: MTLRegionMake2D(0, 0, pw, ph), mipmapLevel: 0, withBytes: base, bytesPerRow: bpr)
+        if isHDR {
+            let bpr = lw * 8
+            var bytes = Data(count: lh * bpr)
+            let drew: Bool = bytes.withUnsafeMutableBytes { ptr in
+                guard let base = ptr.baseAddress,
+                      let ctx = CGContext(
+                          data: base,
+                          width: lw,
+                          height: lh,
+                          bitsPerComponent: 16,
+                          bytesPerRow: bpr,
+                          space: colorSpaceExtendedLinearP3,
+                          bitmapInfo: RenderColorSpace.rgba16FloatBitmapInfo
+                      )
+                else { return false }
+                ctx.interpolationQuality = .high
+                ctx.draw(tileCG, in: CGRect(x: 0, y: 0, width: lw, height: lh))
+                return true
+            }
+            if drew {
+                let td = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float,
+                    width: lw,
+                    height: lh,
+                    mipmapped: false
+                )
+                td.usage = [.shaderRead]
+                td.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
+                if let tex = device.makeTexture(descriptor: td) {
+                    bytes.withUnsafeBytes { ptr in
+                        if let base = ptr.baseAddress {
+                            tex.replace(
+                                region: MTLRegionMake2D(0, 0, lw, lh),
+                                mipmapLevel: 0,
+                                withBytes: base,
+                                bytesPerRow: bpr
+                            )
+                        }
+                    }
+                    uploadedTex = tex
+                    tileIsHDR = true
+                    tileByteCost = lh * bpr
+                } else {
+                    uploadedTex = nil
+                    tileIsHDR = false
+                    tileByteCost = 0
+                }
+            } else {
+                uploadedTex = nil
+                tileIsHDR = false
+                tileByteCost = 0
+            }
+        } else {
+            let bpr = lw * 4
+            var bytes = Data(count: lh * bpr)
+            let drew: Bool = bytes.withUnsafeMutableBytes { ptr in
+                guard let base = ptr.baseAddress,
+                      let ctx = RenderColorSpace.makeP3BGRAContext(
+                          data: base,
+                          width: lw,
+                          height: lh,
+                          bytesPerRow: bpr
+                      )
+                else { return false }
+                ctx.interpolationQuality = .high
+                ctx.draw(tileCG, in: CGRect(x: 0, y: 0, width: lw, height: lh))
+                return true
+            }
+            if drew {
+                let td = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .bgra8Unorm_srgb,
+                    width: lw,
+                    height: lh,
+                    mipmapped: false
+                )
+                td.usage = [.shaderRead]
+                td.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
+                if let tex = device.makeTexture(descriptor: td) {
+                    bytes.withUnsafeBytes { ptr in
+                        if let base = ptr.baseAddress {
+                            tex.replace(
+                                region: MTLRegionMake2D(0, 0, lw, lh),
+                                mipmapLevel: 0,
+                                withBytes: base,
+                                bytesPerRow: bpr
+                            )
+                        }
+                    }
+                    uploadedTex = tex
+                    tileIsHDR = false
+                    tileByteCost = lh * bpr
+                } else {
+                    uploadedTex = nil
+                    tileIsHDR = false
+                    tileByteCost = 0
+                }
+            } else {
+                uploadedTex = nil
+                tileIsHDR = false
+                tileByteCost = 0
             }
         }
 
+        guard let tex = uploadedTex else {
+            lock.withLock { _ = inFlight.remove(key) }
+            return
+        }
+
+        let fullX0 = lx0 * dims.scaleFactor
+        let fullY0 = ly0 * dims.scaleFactor
+        let fullSpanW = min(lw * dims.scaleFactor, fullPixelWidth - fullX0)
+        let fullSpanH = min(lh * dims.scaleFactor, fullPixelHeight - fullY0)
         let uvRect = SIMD4<Float>(
-            Float(px0) / Float(fullPixelWidth),
-            Float(py0) / Float(fullPixelHeight),
-            Float(pw) / Float(fullPixelWidth),
-            Float(ph) / Float(fullPixelHeight)
+            Float(fullX0) / Float(fullPixelWidth),
+            Float(fullY0) / Float(fullPixelHeight),
+            Float(fullSpanW) / Float(fullPixelWidth),
+            Float(fullSpanH) / Float(fullPixelHeight)
         )
 
         var shouldNotify = false
@@ -971,10 +1294,22 @@ private final class StageTiledPyramid {
         inFlight.remove(key)
         if !cancelled {
             tick &+= 1
-            tiles[key] = TileEntry(key: key, texture: tex, uvSubRect: uvRect, lastTick: tick)
-            while tiles.count > maxResidentTiles {
-                if let victim = tiles.min(by: { $0.value.lastTick < $1.value.lastTick })?.key {
-                    tiles.removeValue(forKey: victim)
+            if let old = tiles.removeValue(forKey: key) {
+                residentBytes = max(0, residentBytes - old.byteCost)
+            }
+            tiles[key] = TileEntry(
+                key: key,
+                texture: tex,
+                uvSubRect: uvRect,
+                isHDR: tileIsHDR,
+                byteCost: tileByteCost,
+                lastTick: tick
+            )
+            residentBytes += tileByteCost
+            while tiles.count > maxResidentTiles || residentBytes > maxResidentBytes {
+                if let victim = tiles.min(by: { $0.value.lastTick < $1.value.lastTick }) {
+                    tiles.removeValue(forKey: victim.key)
+                    residentBytes = max(0, residentBytes - victim.value.byteCost)
                 } else { break }
             }
             shouldNotify = true
@@ -1016,7 +1351,7 @@ private final class MetalStagePipelineCache: @unchecked Sendable {
             self.commandQueue = device.makeCommandQueue()
 
             let opts = MTLCompileOptions()
-            opts.languageVersion = .version3_0
+            opts.languageVersion = .version2_4
             let lib = try? device.makeLibrary(source: kMetalMediaStageShaderSource, options: opts)
             self.library = lib
 
@@ -1064,6 +1399,7 @@ private final class MetalStagePipelineCache: @unchecked Sendable {
             self.repeatNearestSampler = device.makeSamplerState(descriptor: repNearDesc)
 
             let fDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb, width: 1, height: 1, mipmapped: false)
+            fDesc.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
             if let fb = device.makeTexture(descriptor: fDesc) {
                 var px: [UInt8] = [0, 0, 0, 0]
                 fb.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &px, bytesPerRow: 4)
@@ -1338,7 +1674,7 @@ final class MetalStageTextureCache: @unchecked Sendable {
         guard !path.isEmpty,
               !ApplePhotosURI.isApplePhotosPath(path),
               !ICloudPlatformService.isDataless(path: path),
-              let dev = MTLCreateSystemDefaultDevice()
+              let dev = TroveMetalCapabilities.sharedDevice
         else { return }
 
         let key = Self.makeKey(path: path, allowHDR: allowHDR)
@@ -1447,7 +1783,7 @@ final class MetalMediaStageNSView: NSView {
     }
 
     weak var controller: MetalMediaStageController?
-    private let device: MTLDevice?
+    let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
     private var sdrBackdropPSO: MTLRenderPipelineState?
     private var sdrImagePSO: MTLRenderPipelineState?
@@ -1487,7 +1823,7 @@ final class MetalMediaStageNSView: NSView {
     private var primaryDecodeTask: Task<Void, Never>?
     private var primaryUpgradeTask: Task<Void, Never>?
     private var secondaryDecodeTask: Task<Void, Never>?
-    private var displayLink: CADisplayLink?
+    private var displayLink: TroveDisplayLink?
     private var needsRender: Bool = true
     private var isDraggingSplitHandle: Bool = false
     private var isDraggingLoupe: Bool = false
@@ -1505,7 +1841,7 @@ final class MetalMediaStageNSView: NSView {
 
     init(frame frameRect: NSRect, controller: MetalMediaStageController) {
         self.controller = controller
-        let dev = MTLCreateSystemDefaultDevice()
+        let dev = TroveMetalCapabilities.sharedDevice
         self.device = dev
         if let dev {
             let cached = MetalStagePipelineCache.shared.bundle(for: dev)
@@ -1553,7 +1889,7 @@ final class MetalMediaStageNSView: NSView {
 
     override func makeBackingLayer() -> CALayer {
         let ml = CAMetalLayer()
-        ml.device = device ?? MTLCreateSystemDefaultDevice()
+        ml.device = device ?? TroveMetalCapabilities.sharedDevice
         ml.pixelFormat = .bgra8Unorm_srgb
         ml.colorspace = RenderColorSpace.displayP3
         ml.isOpaque = true
@@ -1598,6 +1934,7 @@ final class MetalMediaStageNSView: NSView {
 
     @objc private func handleScreenChange() {
         lastAppliedScreen = nil
+        displayLink?.updateDisplay(for: self)
         updateDynamicRange()
         updateDrawableSize()
         requestRender()
@@ -1663,10 +2000,9 @@ final class MetalMediaStageNSView: NSView {
 
     private func setupDisplayLinkIfNeeded() {
         guard displayLink == nil, window != nil else { return }
-        let dl = self.displayLink(target: self, selector: #selector(onDisplayLink(_:)))
-        dl.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-        dl.add(to: .main, forMode: .common)
-        displayLink = dl
+        displayLink = TroveDisplayLink(view: self, paused: false) { [weak self] in
+            self?.onDisplayLinkTick()
+        }
     }
 
     func requestRender() {
@@ -1773,7 +2109,7 @@ final class MetalMediaStageNSView: NSView {
             return
         }
 
-        if let handoffTexture {
+        if let handoffTexture, let dev = device, handoffTexture.device === dev {
             // Frame-0 zero-flash handoff straight from the wall's resident L2 GPU texture!
             primaryTexture = handoffTexture
             primaryIsSRGB = handoffIsSRGB
@@ -1847,12 +2183,22 @@ final class MetalMediaStageNSView: NSView {
                 }
                 decodedIsFullRes = true
             } else if isRaw && rawMode == .linear16BitFull {
-                decodedCG = MediaImageDecoder.decodeRAWLinear16Bit(
-                    atPath: path,
-                    exposureEV: rawExposureEV
-                )
-                isHDR = (decodedCG != nil)
-                decodedIsFullRes = true
+                nativePixelSize = MediaImageDecoder.probeOrientedPixelSize(atPath: path)
+                let natMax = max(nativePixelSize?.width ?? 0, nativePixelSize?.height ?? 0)
+                if natMax > 8192 {
+                    decodedCG = MediaImageDecoder.loadHDRCGImage(atPath: path, maxPixelSize: stage1TargetPx)
+                        ?? MediaImageDecoder.loadCGImage(atPath: path, maxPixelSize: stage1TargetPx)
+                        ?? MediaImageDecoder.decodeRAWLinear16Bit(atPath: path, exposureEV: rawExposureEV, draftMode: true)
+                    isHDR = (decodedCG != nil)
+                    decodedIsFullRes = true
+                } else {
+                    decodedCG = MediaImageDecoder.decodeRAWLinear16Bit(
+                        atPath: path,
+                        exposureEV: rawExposureEV
+                    )
+                    isHDR = (decodedCG != nil)
+                    decodedIsFullRes = true
+                }
             } else if isRaw {
                 nativePixelSize = MediaImageDecoder.probeOrientedPixelSize(atPath: path)
                 decodedCG = MediaImageDecoder.loadCGImage(atPath: path, maxPixelSize: stage1TargetPx)
@@ -1860,6 +2206,8 @@ final class MetalMediaStageNSView: NSView {
                 decodedIsFullRes = true
             } else {
                 // Progressive 2-stage raster path: fast viewport-sized Stage 1, lazy full-res Stage 2.
+                // Gigapixel (>8192px) disk images bind directly to the on-demand multi-level StageTiledPyramid
+                // without ever materializing a 100MP CGImage in RAM.
                 nativePixelSize = MediaImageDecoder.probeOrientedPixelSize(atPath: path)
                 let natMax = max(nativePixelSize?.width ?? 0, nativePixelSize?.height ?? 0)
                 let wantsHDR = allowHDR && MediaImageDecoder.isHDRImage(atPath: path)
@@ -1883,7 +2231,11 @@ final class MetalMediaStageNSView: NSView {
                     if let cg = decodedCG {
                         let nat = nativePixelSize ?? CGSize(width: cg.width, height: cg.height)
                         nativePixelSize = nat
-                        decodedIsFullRes = (nat.width <= CGFloat(cg.width) + 4 && nat.height <= CGFloat(cg.height) + 4)
+                        if max(nat.width, nat.height) > 8192 {
+                            decodedIsFullRes = true
+                        } else {
+                            decodedIsFullRes = (nat.width <= CGFloat(cg.width) + 4 && nat.height <= CGFloat(cg.height) + 4)
+                        }
                     }
                 }
             }
@@ -1907,16 +2259,32 @@ final class MetalMediaStageNSView: NSView {
                 return CGSize(width: cg.width, height: cg.height)
             }()
 
-            let needsTiling = decodedIsFullRes && max(cg.width, cg.height) > 8192
+            let resolvedMax = max(resolvedPx.width, resolvedPx.height)
+            let canDiskPyramid = (apLocalId == nil) && !isSvg && !(isRaw && rawMode == .embeddedPreview)
+            let needsDiskPyramid = canDiskPyramid && resolvedMax > 8192
+            let needsMemoryPyramid = !needsDiskPyramid && decodedIsFullRes && max(cg.width, cg.height) > 8192
             let baseTexture: MTLTexture?
             let outIsSRGB = false
             let outIsHDR: Bool
             let pyramid: StageTiledPyramid?
 
-            if needsTiling {
-                baseTexture = Self.makeMetalTexture(device: dev, commandQueue: mipQueue, from: cg, maxDimension: 4096, asHDR: false)
-                outIsHDR = false
-                pyramid = StageTiledPyramid(device: dev, fullCGImage: cg)
+            if needsDiskPyramid {
+                baseTexture = Self.makeMetalTexture(device: dev, commandQueue: mipQueue, from: cg, maxDimension: 4096, asHDR: isHDR)
+                let hdrActive = isHDR && (baseTexture?.pixelFormat == .rgba16Float || allowHDR)
+                outIsHDR = hdrActive
+                pyramid = StageTiledPyramid(
+                    device: dev,
+                    sourceURL: URL(fileURLWithPath: path),
+                    fullPixelSize: resolvedPx,
+                    isHDR: hdrActive,
+                    isRawLinear16: isRaw && rawMode == .linear16BitFull,
+                    rawExposureEV: rawExposureEV
+                )
+            } else if needsMemoryPyramid {
+                baseTexture = Self.makeMetalTexture(device: dev, commandQueue: mipQueue, from: cg, maxDimension: 4096, asHDR: isHDR)
+                let hdrActive = isHDR && (baseTexture?.pixelFormat == .rgba16Float)
+                outIsHDR = hdrActive
+                pyramid = StageTiledPyramid(device: dev, fullCGImage: cg, isHDR: hdrActive)
             } else {
                 let maxGPU = min(16384, max(cg.width, cg.height))
                 baseTexture = Self.makeMetalTexture(device: dev, commandQueue: mipQueue, from: cg, maxDimension: maxGPU, asHDR: isHDR)
@@ -2089,9 +2457,19 @@ final class MetalMediaStageNSView: NSView {
             let outIsHDR: Bool
             let pyramid: StageTiledPyramid?
             if needsTiling {
-                baseTexture = Self.makeMetalTexture(device: dev, commandQueue: mipQueue, from: cg, maxDimension: 4096, asHDR: false)
-                outIsHDR = false
-                pyramid = StageTiledPyramid(device: dev, fullCGImage: cg)
+                baseTexture = Self.makeMetalTexture(device: dev, commandQueue: mipQueue, from: cg, maxDimension: 4096, asHDR: isHDR)
+                let hdrActive = isHDR && (baseTexture?.pixelFormat == .rgba16Float)
+                outIsHDR = hdrActive
+                if apLocalId == nil {
+                    pyramid = StageTiledPyramid(
+                        device: dev,
+                        sourceURL: URL(fileURLWithPath: path),
+                        fullPixelSize: fullPx,
+                        isHDR: hdrActive
+                    )
+                } else {
+                    pyramid = StageTiledPyramid(device: dev, fullCGImage: cg, isHDR: hdrActive)
+                }
             } else {
                 let maxGPU = min(16384, max(fullW, fullH))
                 baseTexture = Self.makeMetalTexture(device: dev, commandQueue: mipQueue, from: cg, maxDimension: maxGPU, asHDR: isHDR)
@@ -2159,7 +2537,7 @@ final class MetalMediaStageNSView: NSView {
         handoffIsHDR: Bool
     ) {
         secondaryDecodeTask?.cancel()
-        if let handoffTexture {
+        if let handoffTexture, let dev = device, handoffTexture.device === dev {
             secondaryTexture = handoffTexture
             secondaryIsSRGB = handoffIsSRGB
             secondaryIsHDR = handoffIsHDR
@@ -2174,9 +2552,18 @@ final class MetalMediaStageNSView: NSView {
         let mipQueue = self.commandQueue
         secondaryDecodeTask = Task.detached(priority: .userInitiated) { [weak self] in
             let isHDR = allowHDR && MediaImageDecoder.isHDRImage(atPath: path)
-            let cg: CGImage? = isHDR
-                ? (MediaImageDecoder.decodeFullResolutionHDRCGImage(atPath: path) ?? MediaImageDecoder.decodeFullResolutionCGImage(atPath: path))
-                : MediaImageDecoder.decodeFullResolutionCGImage(atPath: path)
+            let probed = MediaImageDecoder.probeOrientedPixelSize(atPath: path)
+            let isOversized = max(probed?.width ?? 0, probed?.height ?? 0) > 8192
+            let cg: CGImage?
+            if isOversized {
+                cg = isHDR
+                    ? (MediaImageDecoder.loadHDRCGImage(atPath: path, maxPixelSize: 8192) ?? MediaImageDecoder.loadCGImage(atPath: path, maxPixelSize: 8192))
+                    : MediaImageDecoder.loadCGImage(atPath: path, maxPixelSize: 8192)
+            } else {
+                cg = isHDR
+                    ? (MediaImageDecoder.decodeFullResolutionHDRCGImage(atPath: path) ?? MediaImageDecoder.decodeFullResolutionCGImage(atPath: path))
+                    : MediaImageDecoder.decodeFullResolutionCGImage(atPath: path)
+            }
             guard !Task.isCancelled, let cg else { return }
             let tex = Self.makeMetalTexture(device: dev, commandQueue: mipQueue, from: cg, maxDimension: 8192, asHDR: isHDR)
             guard !Task.isCancelled, let tex else { return }
@@ -2303,7 +2690,7 @@ final class MetalMediaStageNSView: NSView {
             if drew {
                 let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: true)
                 td.usage = [.shaderRead]
-                td.storageMode = .shared
+                td.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
                 if let tex = device.makeTexture(descriptor: td) {
                     data.withUnsafeBytes { ptr in
                         if let base = ptr.baseAddress {
@@ -2333,7 +2720,7 @@ final class MetalMediaStageNSView: NSView {
         guard drew else { return nil }
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb, width: w, height: h, mipmapped: true)
         td.usage = [.shaderRead]
-        td.storageMode = .shared
+        td.storageMode = TroveMetalCapabilities.cpuUploadTextureStorageMode(for: device)
         guard let tex = device.makeTexture(descriptor: td) else { return nil }
         data.withUnsafeBytes { ptr in
             if let base = ptr.baseAddress {
@@ -2403,8 +2790,12 @@ final class MetalMediaStageNSView: NSView {
         let gridH = max(1, (tex.height + strideVal - 1) / strideVal)
         let tgW = min(16, pso.threadExecutionWidth)
         let tgH = max(1, min(16, pso.maxTotalThreadsPerThreadgroup / tgW))
-        enc.dispatchThreads(MTLSize(width: gridW, height: gridH, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1))
+        let groupsW = max(1, (gridW + tgW - 1) / tgW)
+        let groupsH = max(1, (gridH + tgH - 1) / tgH)
+        enc.dispatchThreadgroups(
+            MTLSize(width: groupsW, height: groupsH, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1)
+        )
         enc.endEncoding()
 
         let isHDRFlag = primaryIsHDR
@@ -2454,9 +2845,9 @@ final class MetalMediaStageNSView: NSView {
 
     // MARK: - 120Hz Metal Stage Render Pass
 
-    @objc private func onDisplayLink(_ sender: CADisplayLink) {
+    private func onDisplayLinkTick() {
         guard needsRender || (controller?.showZebras == true) else {
-            sender.isPaused = true
+            displayLink?.isPaused = true
             return
         }
         renderStageFrame()
@@ -2596,18 +2987,40 @@ final class MetalMediaStageNSView: NSView {
             if let s = activeSamp { enc.setFragmentSamplerState(s, index: 0) }
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-            // Gigapixel >8192px tiled detail overlay when zoomed past overview resolution
+            // Gigapixel >8192px multi-level mip & HDR (.rgba16Float) tiled detail overlay
+            // Compatible with Split Wipe / Onion Skin / Difference Compare modes via full-image secondary UVs.
             if let pyramid = tiledPyramid,
                !isTile3x3,
-               (ctrl?.compareMode ?? .single) == .single,
                max(drawW, drawH) * Float(scale) > Float(max(pTex.width, pTex.height)) * 1.05
             {
-                let normMinX = Double((0.0 - (centerX - drawW * 0.5)) / max(1.0, drawW))
-                let normMaxX = Double((vw  - (centerX - drawW * 0.5)) / max(1.0, drawW))
-                let normMinY = Double((0.0 - (centerY - drawH * 0.5)) / max(1.0, drawH))
-                let normMaxY = Double((vh  - (centerY - drawH * 0.5)) / max(1.0, drawH))
-                let visNorm = CGRect(x: normMinX, y: normMinY, width: max(0.01, normMaxX - normMinX), height: max(0.01, normMaxY - normMinY))
-                let readyTiles = pyramid.visibleTiles(forNormalizedRect: visNorm) { [weak self] in
+                let rad = -Float(rotDeg * .pi / 180.0)
+                let cs = cos(rad)
+                let sn = sin(rad)
+                let corners: [(Float, Float)] = [(0, 0), (vw, 0), (0, vh), (vw, vh)]
+                var minU = Double.greatestFiniteMagnitude
+                var maxU = -Double.greatestFiniteMagnitude
+                var minV = Double.greatestFiniteMagnitude
+                var maxV = -Double.greatestFiniteMagnitude
+                for (sx, sy) in corners {
+                    let dx = sx - centerX
+                    let dy = sy - centerY
+                    let lx = dx * cs - dy * sn
+                    let ly = dx * sn + dy * cs
+                    let u = Double(lx / max(1.0, drawW) + 0.5)
+                    let v = Double(ly / max(1.0, drawH) + 0.5)
+                    minU = min(minU, u)
+                    maxU = max(maxU, u)
+                    minV = min(minV, v)
+                    maxV = max(maxV, v)
+                }
+                let visNorm = CGRect(
+                    x: minU,
+                    y: minV,
+                    width: max(0.001, maxU - minU),
+                    height: max(0.001, maxV - minV)
+                )
+                let drawPxSize = CGSize(width: CGFloat(drawW) * scale, height: CGFloat(drawH) * scale)
+                let readyTiles = pyramid.visibleTiles(forNormalizedRect: visNorm, drawPixelSize: drawPxSize) { [weak self] in
                     DispatchQueue.main.async {
                         self?.requestRender()
                     }
@@ -2615,6 +3028,8 @@ final class MetalMediaStageNSView: NSView {
                 for tile in readyTiles {
                     var tu = uniforms
                     tu.uvSubRect = tile.uvSubRect
+                    tu.colorParams.x = 0.0 // tiles are always Display P3 / Extended Linear P3
+                    tu.colorParams.y = tile.isHDR ? 1.0 : 0.0
                     tu.edrParams.w = 1.0 // tile overlay mode
                     enc.setVertexBytes(&tu, length: MemoryLayout<StageUniformsGPU>.stride, index: 0)
                     enc.setFragmentBytes(&tu, length: MemoryLayout<StageUniformsGPU>.stride, index: 0)

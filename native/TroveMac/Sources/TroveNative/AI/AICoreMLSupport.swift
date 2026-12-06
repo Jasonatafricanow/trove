@@ -87,14 +87,19 @@ enum AICoreMLSupport {
         return try body(key)
     }
 
-    /// Loads a compiled `.mlmodelc` preferring `.cpuAndNeuralEngine` to avoid contending with
-    /// Trove's 120Hz Metal GPU render queue, falling back to `.all` if a model requires GPU ops.
+    /// Loads a compiled `.mlmodelc`:
+    /// - On Apple Silicon (`arm64`), prefers `.cpuAndNeuralEngine` to avoid contending with
+    ///   Trove's 120Hz Metal GPU render queue, falling back to `.all` if a model requires GPU ops.
+    /// - On Intel (`x86_64`), uses `.all` directly so CoreML can utilize discrete AMD Radeon Pro
+    ///   GPUs instead of forcing 100% CPU execution (Intel Macs have no Neural Engine).
     static func loadCompiledMLModel(at url: URL) throws -> MLModel {
+        #if arch(arm64)
         let aneCfg = MLModelConfiguration()
         aneCfg.computeUnits = .cpuAndNeuralEngine
         if let model = try? MLModel(contentsOf: url, configuration: aneCfg) {
             return model
         }
+        #endif
         let fallbackCfg = MLModelConfiguration()
         fallbackCfg.computeUnits = .all
         return try MLModel(contentsOf: url, configuration: fallbackCfg)
@@ -768,7 +773,7 @@ enum AICoreMLSupport {
         let side = max(64, min(1024, size))
         return offscreenSceneRenderLock.withLock {
             guard let loaded = Lightbox3DSceneLoader.loadScene(from: url),
-                  let device = MTLCreateSystemDefaultDevice()
+                  let device = TroveMetalCapabilities.sharedDevice
             else { return [] }
 
             let renderer = SCNRenderer(device: device, options: nil)
@@ -847,7 +852,7 @@ enum AICoreMLSupport {
         }
 
         return offscreenSceneRenderLock.withLock {
-            guard let device = MTLCreateSystemDefaultDevice() else { return [] }
+            guard let device = TroveMetalCapabilities.sharedDevice else { return [] }
 
             let scene = SCNScene()
             scene.background.contents = NSColor(red: 0.09, green: 0.095, blue: 0.11, alpha: 1.0)
@@ -969,7 +974,7 @@ enum AICoreMLSupport {
 
         // View 2: Chrome + Diffuse dual light-probe spheres under HDRI environment
         let probeView: CGImage? = offscreenSceneRenderLock.withLock {
-            guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+            guard let device = TroveMetalCapabilities.sharedDevice else { return nil }
             let scene = SCNScene()
             scene.background.contents = hdriCG
             scene.lightingEnvironment.contents = hdriCG

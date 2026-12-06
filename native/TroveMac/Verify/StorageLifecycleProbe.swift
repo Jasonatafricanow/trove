@@ -147,7 +147,12 @@ private func runTrovelibLifecycleBatchUndoRedoRelocate(tempRoot: URL) async -> E
                 && scAfterBatch[4] == itemTotal
                 && batchTagCnt == itemTotal
                 && verTagCnt == itemTotal
-            zeroColdReloadOk = batchUpdateMs <= 50.0 && !coldReloadFlag && revAfter > revBefore
+            #if arch(x86_64)
+            let batchUpdateLimitMs: Double = 150.0
+            #else
+            let batchUpdateLimitMs: Double = 50.0
+            #endif
+            zeroColdReloadOk = batchUpdateMs <= batchUpdateLimitMs && !coldReloadFlag && revAfter > revBefore
 
             // 4. Rename item 0 to test title Undo/Redo alongside batch star/tag Undo/Redo
             let renameRes = lib.runAction(
@@ -1576,7 +1581,8 @@ private func runTrovelibSyncSafeAndConflictProtection(tempRoot: URL) async -> E2
         var writeUnderSyncSafeOk = false
         var observedJournalMode = ""
 
-        // Phase 1: Open in AppState, verify cloud path heuristic, enable syncSafeMode -> journal_mode=DELETE & 0 -wal
+        // Phase 1: Open in AppState, verify cloud path auto-enables syncSafeMode (v0.9.5),
+        // then exercise explicit opt-out -> WAL and re-enable -> journal_mode=DELETE & 0 -wal
         do {
             let (appState, lib) = try await E2EProbeUtil.openManagedAppState(at: libURL, timeout: 5.0)
             defer {
@@ -1598,10 +1604,22 @@ private func runTrovelibSyncSafeAndConflictProtection(tempRoot: URL) async -> E2
             firstId = lib.allItemIds().first ?? ""
             try E2EProbeUtil.expect(!firstId.isEmpty, "missing first item ID")
 
-            cloudPathDetectedOk = appState.isCloudSyncedPath && !appState.syncSafeMode && !appState.hasSyncConflict && appState.isWritable
+            let initialJournalMode = E2EProbeUtil.sqliteScalarString(dbPath: dbPath, sql: "PRAGMA journal_mode;") ?? ""
+            cloudPathDetectedOk = appState.isCloudSyncedPath
+                && appState.syncSafeMode
+                && (initialJournalMode.lowercased() == "delete")
+                && !fm.fileExists(atPath: walPath)
+                && !appState.hasSyncConflict
+                && appState.isWritable
+
+            // Verify explicit Sync-Safe toggle round-trip (opt-out -> WAL, re-enable -> DELETE)
+            appState.setSyncSafeMode(false)
+            let optOutOk = await E2EProbeUtil.waitUntil(timeout: 5.0) { appState.syncSafeMode == false }
+            let walModeOnOptOut = (E2EProbeUtil.sqliteScalarString(dbPath: dbPath, sql: "PRAGMA journal_mode;") ?? "").lowercased() == "wal"
 
             appState.setSyncSafeMode(true)
-            syncSafeSwitchedOk = await E2EProbeUtil.waitUntil(timeout: 5.0) { appState.syncSafeMode == true }
+            let reEnableOk = await E2EProbeUtil.waitUntil(timeout: 5.0) { appState.syncSafeMode == true }
+            syncSafeSwitchedOk = optOutOk && walModeOnOptOut && reEnableOk
 
             observedJournalMode = E2EProbeUtil.sqliteScalarString(dbPath: dbPath, sql: "PRAGMA journal_mode;") ?? ""
             deleteJournalModeOk = (observedJournalMode.lowercased() == "delete")

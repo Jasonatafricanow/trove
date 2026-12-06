@@ -44,9 +44,32 @@ private func locateRepoRoot() -> URL? {
 }
 
 private func locateRustBinary(_ name: String) -> URL? {
-    guard let root = locateRepoRoot() else { return nil }
     let fm = FileManager.default
-    for sub in ["trove-rs/target/release/\(name)", "trove-rs/target/debug/\(name)"] {
+    if name == "trove",
+       let envPath = ProcessInfo.processInfo.environment["TROVE_CLI_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !envPath.isEmpty,
+       fm.isExecutableFile(atPath: envPath)
+    {
+        return URL(fileURLWithPath: envPath)
+    }
+    guard let root = locateRepoRoot() else { return nil }
+    #if arch(x86_64)
+    let archTriple = "x86_64-apple-darwin"
+    #elseif arch(arm64)
+    let archTriple = "aarch64-apple-darwin"
+    #else
+    let archTriple = ""
+    #endif
+    var subs: [String] = []
+    if !archTriple.isEmpty {
+        subs.append("trove-rs/target/\(archTriple)/release/\(name)")
+    }
+    subs.append("trove-rs/target/release/\(name)")
+    if !archTriple.isEmpty {
+        subs.append("trove-rs/target/\(archTriple)/debug/\(name)")
+    }
+    subs.append("trove-rs/target/debug/\(name)")
+    for sub in subs {
         let u = root.appendingPathComponent(sub)
         if fm.isExecutableFile(atPath: u.path) { return u }
     }

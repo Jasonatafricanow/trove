@@ -206,7 +206,7 @@ pub fn migrate_inplace_to_trovelib(
     // Virtual assets (`root_id == 'virtual'`) stay virtual with 0 disk copies; `state_attachments/`
     // covers are migrated into `<dst.trovelib>/attachments/`.
     let members_by_parent = src_store.load_all_asset_members_grouped()?;
-    let mut new_rel_by_id: HashMap<String, (String, bool, Option<Vec<u8>>)> =
+    let mut new_rel_by_id: HashMap<String, (String, bool, Option<Vec<u8>>, Option<Vec<u8>>, Option<String>)> =
         HashMap::with_capacity(src_items);
     let mut rewritten_thumbs: Vec<(String, String)> = Vec::new();
     let mut member_rel_rewrites: Vec<(String, String, bool)> = Vec::new();
@@ -230,18 +230,34 @@ pub fn migrate_inplace_to_trovelib(
             }
         }
         if asset.root_id == "virtual" {
-            new_rel_by_id.insert(asset.id.clone(), (asset.rel_path.clone(), false, None));
+            new_rel_by_id.insert(asset.id.clone(), (asset.rel_path.clone(), false, None, None, asset.extra_json.clone()));
             continue;
         }
+        let (orig_dir, orig_stem) = trove_store::split_rel_dir_and_stem(&asset.rel_path);
+        let orig_ctx = if orig_dir.is_empty() {
+            format!("inplace:{}", asset.root_id)
+        } else {
+            format!("inplace:{}/{orig_dir}", asset.root_id)
+        };
+        let merged_extra = trove_store::merge_source_context_into_extra_json(
+            asset.extra_json.as_deref(),
+            Some(&orig_ctx),
+            Some(&orig_stem),
+        );
         let new_rel = managed_media_rel_path(&asset.id, &asset.name, &asset.ext);
         let src_abs = src_store
             .resolve_asset_abs_path(&asset.root_id, &asset.rel_path)
             .ok();
         let is_missing: bool;
+        let mut pref_vec = asset.content_prefix_sha1.clone();
         let mut sha_vec = asset.content_sha256.clone();
 
         if let Some(ref sp) = src_abs {
-            if sp.exists() {
+            if trove_store::is_cloud_evicted_path(sp) {
+                // Cloud-evicted file: do not trigger cloud download during migration.
+                is_missing = true;
+                missing_files += 1;
+            } else if sp.exists() {
                 let dst_media = staging.join("media").join(&new_rel);
                 let outcome = place_entry(sp, &dst_media, opts.file_mode)?;
                 match outcome {
@@ -254,15 +270,34 @@ pub fn migrate_inplace_to_trovelib(
                 is_missing = false;
                 if opts.verify_sha256 && sp.is_file() {
                     let h1 = sha256_file(sp)?;
-                    let h2 = sha256_file(&dst_media)?;
+                    let (dst_pref, h2) = match trove_store::compute_cas_hashes_streaming(&dst_media)? {
+                        Some((p, s)) if s.len() == 32 => {
+                            let mut arr = [0u8; 32];
+                            arr.copy_from_slice(&s);
+                            (Some(p), arr)
+                        }
+                        _ => (None, sha256_file(&dst_media)?),
+                    };
                     if h1 != h2 {
                         return Err(MigrationError::VerificationFailed(format!(
                             "SHA-256 mismatch upgrading in-place asset {}",
                             asset.id
                         )));
                     }
+                    if pref_vec.is_none() {
+                        pref_vec = dst_pref;
+                    }
                     sha_vec = Some(h1.to_vec());
                     sha256_verified += 1;
+                } else if (pref_vec.is_none() || sha_vec.is_none()) && dst_media.is_file() {
+                    if let Ok(Some((p, s))) = trove_store::compute_cas_hashes_streaming(&dst_media) {
+                        if pref_vec.is_none() {
+                            pref_vec = Some(p);
+                        }
+                        if sha_vec.is_none() {
+                            sha_vec = Some(s);
+                        }
+                    }
                 }
             } else {
                 is_missing = true;
@@ -272,7 +307,10 @@ pub fn migrate_inplace_to_trovelib(
             is_missing = true;
             missing_files += 1;
         }
-        new_rel_by_id.insert(asset.id.clone(), (new_rel.clone(), is_missing, sha_vec));
+        new_rel_by_id.insert(
+            asset.id.clone(),
+            (new_rel.clone(), is_missing, pref_vec, sha_vec, merged_extra),
+        );
 
         // Copy non-primary companion members of Compound assets into `media/<shard2>/`
         if let Some(members) = members_by_parent.get(&asset.id) {
@@ -281,7 +319,16 @@ pub fn migrate_inplace_to_trovelib(
                     member_rel_rewrites.push((mem.id.clone(), new_rel.clone(), is_missing));
                     continue;
                 }
-                let m_new_rel = managed_media_rel_path(&mem.id, &mem.role, &mem.ext);
+                let orig_m_stem = {
+                    let (_, s) = trove_store::split_rel_dir_and_stem(&mem.rel_path);
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        mem.role.clone()
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+                let m_new_rel = managed_media_rel_path(&mem.id, &orig_m_stem, &mem.ext);
                 let m_src = src_store
                     .resolve_asset_abs_path(&mem.root_id, &mem.rel_path)
                     .ok();
@@ -363,11 +410,13 @@ pub fn migrate_inplace_to_trovelib(
         // different roots NEVER trigger `UNIQUE(root_id, rel_path)` violations!
         tx.execute_batch(
             "CREATE TEMP TABLE _mig_asset_map (
-                id          TEXT PRIMARY KEY,
-                new_rel     TEXT NOT NULL,
-                new_missing INTEGER NOT NULL,
-                new_sha256  BLOB,
-                new_thumb   TEXT
+                id              TEXT PRIMARY KEY,
+                new_rel         TEXT NOT NULL,
+                new_missing     INTEGER NOT NULL,
+                new_prefix_sha1 BLOB,
+                new_sha256      BLOB,
+                new_thumb       TEXT,
+                new_extra       TEXT
              );
              CREATE TEMP TABLE _mig_member_map (
                 id          TEXT PRIMARY KEY,
@@ -381,12 +430,12 @@ pub fn migrate_inplace_to_trovelib(
                 .map(|(aid, t)| (aid.as_str(), t.as_str()))
                 .collect();
             let mut ins_amap = tx.prepare_cached(
-                "INSERT INTO temp._mig_asset_map (id, new_rel, new_missing, new_sha256, new_thumb)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO temp._mig_asset_map (id, new_rel, new_missing, new_prefix_sha1, new_sha256, new_thumb, new_extra)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
-            for (aid, (new_rel, is_miss, sha_opt)) in &new_rel_by_id {
+            for (aid, (new_rel, is_miss, pref_opt, sha_opt, extra_opt)) in &new_rel_by_id {
                 let thumb_opt = thumb_by_id.get(aid.as_str()).copied();
-                ins_amap.execute(params![aid, new_rel, i64::from(*is_miss), sha_opt, thumb_opt])?;
+                ins_amap.execute(params![aid, new_rel, i64::from(*is_miss), pref_opt, sha_opt, thumb_opt, extra_opt])?;
             }
             let mut ins_mmap = tx.prepare_cached(
                 "INSERT INTO temp._mig_member_map (id, new_rel, new_missing)
@@ -412,13 +461,14 @@ pub fn migrate_inplace_to_trovelib(
              )
              SELECT
                 a.id, CASE WHEN a.root_id = 'virtual' THEN 'virtual' ELSE 'managed' END,
-                COALESCE(m.new_rel, a.rel_path), a.fs_dev, a.fs_ino, a.content_prefix_sha1,
+                COALESCE(m.new_rel, a.rel_path), a.fs_dev, a.fs_ino,
+                COALESCE(m.new_prefix_sha1, a.content_prefix_sha1),
                 COALESCE(m.new_sha256, a.content_sha256),
                 a.name, a.ext, a.mime, a.width, a.height, a.size_bytes, a.duration_sec,
                 a.btime_ms, a.mtime_ms, a.file_mtime_ns, a.star, a.triage, a.is_deleted,
                 a.deleted_at_ms, COALESCE(m.new_missing, a.is_missing), a.url, a.annotation,
                 a.dominant_rgb, a.palettes_json, COALESCE(m.new_thumb, a.thumb_rel_path),
-                a.thumb_max_dim, a.ai_privacy, a.extra_json,
+                a.thumb_max_dim, a.ai_privacy, COALESCE(m.new_extra, a.extra_json),
                 a.rotation_deg, a.focal_x, a.focal_y, a.media_flags, a.frame_count,
                 a.raw_preview_offset, a.raw_preview_len, a.color_profile, a.xmp_mtime_ns,
                 a.domain, a.representation, a.subtype, a.card_grammar, a.traits,
@@ -514,9 +564,11 @@ pub fn migrate_inplace_to_trovelib(
     dst_store.checkpoint(true)?;
     let effective_sync_safe = opts
         .sync_safe_mode
-        .unwrap_or_else(|| trove_store::cloud_provider_for_path(dst_trovelib) == Some("icloud"));
+        .unwrap_or_else(|| trove_store::is_cloud_synced_path(dst_trovelib));
     if effective_sync_safe {
         dst_store.set_sync_safe_mode(true)?;
+    } else if opts.sync_safe_mode == Some(false) {
+        dst_store.set_sync_safe_mode(false)?;
     }
     drop(dst_store);
     drop(src_store);
@@ -625,18 +677,227 @@ pub struct DirExportReport {
     pub elapsed_ms: u64,
 }
 
-/// Export a `.trovelib` package into a clean human-readable folder hierarchy with optional
-/// standard Adobe `.xmp` sidecars and a `trove-export-manifest.json` index (zero lock-in).
+/// Extract the unprefixed original filename stem from a managed or In-Place `rel_path`.
+fn unprefixed_member_stem(mem: &trove_store::AssetMemberRow) -> Option<String> {
+    let (_, raw_stem) = trove_store::split_rel_dir_and_stem(&mem.rel_path);
+    let trimmed = raw_stem.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = if mem.root_id == "managed" {
+        let by_id = trove_store::strip_managed_id_prefix(trimmed, &mem.id);
+        if by_id != trimmed {
+            by_id
+        } else if let Some((pref, rest)) = trimmed.split_once("__") {
+            if !pref.is_empty()
+                && !rest.is_empty()
+                && pref
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                rest
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let clean = stripped.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case(&mem.id) {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+/// Choose a lossless export stem for a compound companion member:
+/// - Sequence frames preserve original frame number & zero-padding (`shot_0002`, `render.0104`);
+/// - Font weights preserve original font filename (`Inter-Bold`, `Inter-SemiBoldItalic`);
+/// - RAW/PBR/3D/audio companions preserve original filename stem whenever available.
+fn export_member_stem(primary_stem: &str, mem: &trove_store::AssetMemberRow) -> String {
+    let raw_orig = unprefixed_member_stem(mem);
+    let role_low = mem.role.trim().to_ascii_lowercase();
+
+    // 1. Sequence frames: preserve exact original frame stem or reconstruct padded frame number
+    if role_low == "frame" || mem.frame_index.is_some() {
+        if let Some(ref orig) = raw_orig {
+            if trove_store::parse_sequence_stem(orig).is_some() {
+                return orig.clone();
+            }
+        }
+        if let Some(fnum) = mem.frame_index {
+            if let Some((prefix, _pf, width)) = trove_store::parse_sequence_stem(primary_stem) {
+                let pad = width.max(4);
+                return format!("{prefix}{fnum:0pad$}");
+            }
+            return format!("{primary_stem}_{fnum:04}");
+        }
+    }
+
+    // 2. Font family weights: preserve original font filename stem, else `<primary>-<sub_label>`
+    if role_low == "font_weight" || mem.weight_value.is_some() {
+        if let Some(ref orig) = raw_orig {
+            if !orig.eq_ignore_ascii_case("font_weight") && !orig.eq_ignore_ascii_case(&mem.role) {
+                return orig.clone();
+            }
+        }
+        let sub = mem.sub_label.trim();
+        if !sub.is_empty() {
+            let safe_sub = sanitize_filename_segment(sub, "Weight", 48);
+            return format!("{primary_stem}-{safe_sub}");
+        }
+        if let Some(w) = mem.weight_value {
+            return format!("{primary_stem}-{w}");
+        }
+    }
+
+    // 3. Generic compound members (RAW+JPG, PBR maps, 3D textures, audio stems, etc.)
+    if let Some(ref orig) = raw_orig {
+        if !orig.eq_ignore_ascii_case(&mem.role) {
+            return orig.clone();
+        }
+    }
+    format!("{primary_stem}_{}", mem.role)
+}
+
+/// Build deduplicated Lightroom/Bridge-standard `lr:hierarchicalSubject` paths (`A|B|C`)
+/// from folder hierarchy paths AND tag ontology parent chains (`tag_parents` + slash tags).
+fn build_hierarchical_subjects(
+    folder_paths: &[String],
+    tags: &[String],
+    tag_parents: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_unique = |s: String| {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    // 1. Folder hierarchy paths (`Projects/2026/Hero` -> `Projects|2026|Hero`)
+    for fp in folder_paths {
+        let segs: Vec<&str> = fp
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !segs.is_empty() {
+            push_unique(segs.join("|"));
+        }
+    }
+
+    // 2. Tag ontology parent chains (`tag_parents`) + slash-delimited hierarchical tags
+    fn emit_tag_chains(
+        leaf: &str,
+        tag_parents: &HashMap<String, Vec<String>>,
+        visited: &mut HashSet<String>,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        if depth >= 16 {
+            out.push(leaf.to_string());
+            return;
+        }
+        let low = leaf.to_lowercase();
+        let Some(parents) = tag_parents.get(&low).filter(|p| !p.is_empty()) else {
+            out.push(leaf.to_string());
+            return;
+        };
+        let mut expanded = false;
+        for parent in parents {
+            let p_low = parent.to_lowercase();
+            if !visited.insert(p_low.clone()) {
+                continue;
+            }
+            let mut sub = Vec::new();
+            emit_tag_chains(parent, tag_parents, visited, depth + 1, &mut sub);
+            for chain in sub {
+                out.push(format!("{chain}|{leaf}"));
+            }
+            visited.remove(&p_low);
+            expanded = true;
+        }
+        if !expanded {
+            out.push(leaf.to_string());
+        }
+    }
+
+    for tag in tags {
+        let t = tag.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.contains('/') {
+            let segs: Vec<&str> = t
+                .split('/')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if segs.len() >= 2 {
+                push_unique(segs.join("|"));
+            }
+        }
+        let mut visited = HashSet::new();
+        visited.insert(t.to_lowercase());
+        let mut chains = Vec::new();
+        emit_tag_chains(t, tag_parents, &mut visited, 0, &mut chains);
+        for c in chains {
+            if c.contains('|') {
+                push_unique(c);
+            }
+        }
+    }
+
+    out
+}
+
+fn load_tag_parents_map(store: &Store) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let Ok(mut stmt) = store
+        .conn()
+        .prepare("SELECT child_lower, parent_canonical FROM tag_parents ORDER BY child_lower, parent_canonical")
+    else {
+        return map;
+    };
+    if let Ok(mut rows) = stmt.query([]) {
+        while let Ok(Some(r)) = rows.next() {
+            if let (Ok(c), Ok(p)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                map.entry(c).or_default().push(p);
+            }
+        }
+    }
+    map
+}
+
+/// Export a `.trovelib`, In-Place folder library, or Eagle `.library` into a clean human-readable
+/// folder hierarchy with optional standard Adobe `.xmp` sidecars (`lr:hierarchicalSubject` + tags
+/// + rating + triage) and a `trove-export-manifest.json` index (zero lock-in).
 pub fn export_trovelib_to_directory(
-    src_trovelib: &Path,
+    src_lib: &Path,
     dst_dir: &Path,
     opts: DirExportOptions,
 ) -> MigrateResult<DirExportReport> {
+    export_library_to_directory(src_lib, dst_dir, opts, None)
+}
+
+/// Export any Trove-supported library (`.trovelib` managed, In-Place, or Eagle `.library`) into a
+/// lossless plain directory tree with sequence frame numbers, font weight names, and hierarchical XMP.
+pub fn export_library_to_directory(
+    src_lib: &Path,
+    dst_dir: &Path,
+    opts: DirExportOptions,
+    state_dir: Option<&Path>,
+) -> MigrateResult<DirExportReport> {
     let started = Instant::now();
-    if !src_trovelib.is_dir() || !src_trovelib.join("catalog.sqlite").is_file() {
+    if !src_lib.is_dir() {
         return Err(MigrationError::InvalidSource(format!(
-            "not a valid .trovelib package: {}",
-            src_trovelib.display()
+            "source library directory does not exist: {}",
+            src_lib.display()
         )));
     }
     if dst_dir.as_os_str().is_empty() {
@@ -644,9 +905,9 @@ pub fn export_trovelib_to_directory(
             "destination directory cannot be empty".into(),
         ));
     }
-    if same_path(src_trovelib, dst_dir) || path_is_inside(dst_dir, src_trovelib) {
+    if same_path(src_lib, dst_dir) || path_is_inside(dst_dir, src_lib) {
         return Err(MigrationError::InvalidDestination(
-            "destination directory cannot lie inside source .trovelib".into(),
+            "destination directory cannot lie inside source library".into(),
         ));
     }
     if !opts.dry_run && dst_dir.exists() {
@@ -656,8 +917,39 @@ pub fn export_trovelib_to_directory(
         )));
     }
 
-    let store = Store::open_managed(src_trovelib)?;
+    let eff_state = state_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state_dir_default(None));
+    let probed = trove_store::probe_library(src_lib, Some(&eff_state));
+
+    match probed.library_kind {
+        trove_store::LibraryKind::EagleLegacy => {
+            return export_eagle_legacy_to_directory(src_lib, dst_dir, opts, started);
+        }
+        trove_store::LibraryKind::PlainDir => {
+            return Err(MigrationError::InvalidSource(format!(
+                "not a valid .trovelib / In-Place / Eagle .library package: {}",
+                src_lib.display()
+            )));
+        }
+        trove_store::LibraryKind::TroveManaged | trove_store::LibraryKind::InPlace => {}
+    }
+
+    let store = match probed.library_kind {
+        trove_store::LibraryKind::TroveManaged => Store::open_managed(src_lib)?,
+        trove_store::LibraryKind::InPlace => Store::open_inplace_in_state_dir(
+            src_lib,
+            &eff_state,
+            &InPlaceOpenOptions {
+                initial_scan: Some(false),
+                library_id: probed.library_id.clone(),
+                ..Default::default()
+            },
+        )?,
+        _ => unreachable!(),
+    };
     let proj = store.load_projection()?;
+    let tag_parents = load_tag_parents_map(&store);
 
     // Build folder_id -> relative directory path
     let folder_by_id: HashMap<&str, &trove_store::read::FolderRow> =
@@ -728,6 +1020,8 @@ pub fn export_trovelib_to_directory(
             .get(asset.id.as_str())
             .cloned()
             .unwrap_or_default();
+        let hierarchical_subjects =
+            build_hierarchical_subjects(&asset_folder_paths, &tags, &tag_parents);
 
         // Anti-lock-in: materialize Virtual assets (`root_id == 'virtual'`) as open standard files
         if asset.root_id == "virtual" {
@@ -808,8 +1102,11 @@ pub fn export_trovelib_to_directory(
             }
         }
 
-        let src_media = src_trovelib.join("media").join(&asset.rel_path);
-        if !src_media.exists() {
+        let Ok(src_media) = store.resolve_asset_abs_path(&asset.root_id, &asset.rel_path) else {
+            missing_files += 1;
+            continue;
+        };
+        if trove_store::is_cloud_evicted_path(&src_media) || !src_media.exists() {
             missing_files += 1;
             continue;
         }
@@ -830,20 +1127,35 @@ pub fn export_trovelib_to_directory(
         total_bytes = total_bytes.saturating_add(fsz);
         exported_items += 1;
 
-        // Place companion members of Compound assets alongside the primary file
+        // Place companion members of Compound assets alongside the primary file, preserving
+        // sequence frame numbers and original font weight filenames (skipping internal revisions).
+        let mut exported_member_paths: Vec<String> = Vec::new();
         if let Some(members) = members_by_parent.get(&asset.id) {
             for mem in members {
-                if mem.is_primary || mem.is_missing || mem.rel_path.trim().is_empty() {
+                if mem.is_primary
+                    || mem.is_missing
+                    || mem.rel_path.trim().is_empty()
+                    || mem.role == trove_store::REVISION_MEMBER_ROLE
+                {
                     continue;
                 }
-                let m_src = src_trovelib.join("media").join(&mem.rel_path);
-                if m_src.exists() {
-                    let m_stem = format!("{stem}_{}", mem.role);
-                    let m_dst = unique_dest_file(&target_dir, &m_stem, &mem.ext);
-                    if place_entry(&m_src, &m_dst, opts.file_mode).is_ok() {
-                        total_bytes =
-                            total_bytes.saturating_add(fs::metadata(&m_dst).map(|m| m.len()).unwrap_or(0));
-                    }
+                let Ok(m_src) = store.resolve_asset_abs_path(&mem.root_id, &mem.rel_path) else {
+                    continue;
+                };
+                if trove_store::is_cloud_evicted_path(&m_src) || !m_src.exists() {
+                    continue;
+                }
+                let m_stem = export_member_stem(&stem, mem);
+                let m_dst = unique_dest_file(&target_dir, &m_stem, &mem.ext);
+                if place_entry(&m_src, &m_dst, opts.file_mode).is_ok() {
+                    total_bytes = total_bytes
+                        .saturating_add(fs::metadata(&m_dst).map(|m| m.len()).unwrap_or(0));
+                    let m_rel = m_dst
+                        .strip_prefix(&staging)
+                        .unwrap_or(&m_dst)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    exported_member_paths.push(m_rel);
                 }
             }
         }
@@ -852,6 +1164,7 @@ pub fn export_trovelib_to_directory(
             && (asset.star > 0
                 || asset.triage > 0
                 || !tags.is_empty()
+                || !hierarchical_subjects.is_empty()
                 || !asset.annotation.trim().is_empty())
         {
             let xmp = XmpSidecarData {
@@ -873,7 +1186,7 @@ pub fn export_trovelib_to_directory(
                 } else {
                     None
                 },
-                hierarchical_subjects: Vec::new(),
+                hierarchical_subjects,
                 has_subjects_block: !tags.is_empty(),
             };
             if write_sidecar_for_asset(&dst_file, &xmp).is_ok() {
@@ -886,7 +1199,7 @@ pub fn export_trovelib_to_directory(
             .unwrap_or(&dst_file)
             .to_string_lossy()
             .replace('\\', "/");
-        manifest_items.push(json!({
+        let mut item_entry = json!({
             "id": asset.id,
             "name": asset.name,
             "ext": asset.ext,
@@ -898,7 +1211,13 @@ pub fn export_trovelib_to_directory(
             "folderIds": asset_folder_ids,
             "url": asset.url,
             "annotation": asset.annotation,
-        }));
+        });
+        if !exported_member_paths.is_empty() {
+            if let Some(m) = item_entry.as_object_mut() {
+                m.insert("members".to_string(), json!(exported_member_paths));
+            }
+        }
+        manifest_items.push(item_entry);
     }
 
     if !opts.dry_run {
@@ -920,7 +1239,8 @@ pub fn export_trovelib_to_directory(
             .collect();
         let manifest_doc = json!({
             "format": "trove_directory_export",
-            "version": 1,
+            "version": 2,
+            "sourceKind": probed.library_kind.as_str(),
             "exportedAtMs": now_ms(),
             "libraryId": store.library_id(),
             "libraryName": store.name(),
@@ -941,7 +1261,200 @@ pub fn export_trovelib_to_directory(
     Ok(DirExportReport {
         ok: true,
         dry_run: opts.dry_run,
-        src_path: src_trovelib.to_string_lossy().into_owned(),
+        src_path: src_lib.to_string_lossy().into_owned(),
+        dst_path: dst_dir.to_string_lossy().into_owned(),
+        exported_items,
+        skipped_deleted,
+        missing_files,
+        xmp_written,
+        total_bytes,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Direct anti-lock-in directory export from a legacy Eagle `.library` (zero migration required).
+fn export_eagle_legacy_to_directory(
+    src_lib: &Path,
+    dst_dir: &Path,
+    opts: DirExportOptions,
+    started: Instant,
+) -> MigrateResult<DirExportReport> {
+    let lib = trove_core::Library::open(src_lib, None)
+        .map_err(|e| MigrationError::InvalidSource(format!("failed opening Eagle library: {e}")))?;
+
+    fn walk_eagle_folders(
+        nodes: &[Value],
+        prefix: &[String],
+        out: &mut HashMap<String, PathBuf>,
+        manifest_folders: &mut Vec<Value>,
+        parent_id: Option<&str>,
+    ) {
+        for n in nodes {
+            let Some(id) = n.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let name = n.get("name").and_then(Value::as_str).unwrap_or(id);
+            let seg = sanitize_filename_segment(name, id, 0);
+            let mut cur = prefix.to_vec();
+            cur.push(seg);
+            let mut rel = PathBuf::new();
+            for s in &cur {
+                rel.push(s);
+            }
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            out.insert(id.to_string(), rel);
+            manifest_folders.push(json!({
+                "id": id,
+                "parentId": parent_id,
+                "name": name,
+                "path": rel_str,
+            }));
+            if let Some(children) = n.get("children").and_then(Value::as_array) {
+                walk_eagle_folders(children, &cur, out, manifest_folders, Some(id));
+            }
+        }
+    }
+
+    let mut folder_rel: HashMap<String, PathBuf> = HashMap::new();
+    let mut manifest_folders: Vec<Value> = Vec::new();
+    walk_eagle_folders(&lib.folders, &[], &mut folder_rel, &mut manifest_folders, None);
+    let empty_parents: HashMap<String, Vec<String>> = HashMap::new();
+
+    let staging = staging_path_for(dst_dir);
+    let mut guard = if opts.dry_run {
+        None
+    } else {
+        fs::create_dir_all(&staging)?;
+        Some(StagingGuard::new(staging.clone()))
+    };
+
+    let mut exported_items = 0usize;
+    let mut skipped_deleted = 0usize;
+    let mut missing_files = 0usize;
+    let mut xmp_written = 0usize;
+    let mut total_bytes = 0u64;
+    let mut manifest_items: Vec<Value> = Vec::new();
+
+    for rec in &lib.records {
+        if rec.is_deleted && !opts.include_deleted {
+            skipped_deleted += 1;
+            continue;
+        }
+        let Some(ref src_media) = rec.original else {
+            missing_files += 1;
+            continue;
+        };
+        if trove_store::is_cloud_evicted_path(src_media) || !src_media.exists() {
+            missing_files += 1;
+            continue;
+        }
+        if opts.dry_run {
+            exported_items += 1;
+            total_bytes =
+                total_bytes.saturating_add(fs::metadata(src_media).map(|m| m.len()).unwrap_or(0));
+            continue;
+        }
+        let asset_folder_paths: Vec<String> = rec
+            .folders
+            .iter()
+            .filter_map(|fid| folder_rel.get(fid.as_str()))
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let sub_dir_rel = rec
+            .folders
+            .first()
+            .and_then(|fid| folder_rel.get(fid.as_str()))
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("Unfiled"));
+        let target_dir = staging.join(&sub_dir_rel);
+        fs::create_dir_all(&target_dir)?;
+        let stem = clean_name(&rec.name).unwrap_or_else(|_| rec.id.clone());
+        let dst_file = unique_dest_file(&target_dir, &stem, &rec.ext);
+        place_entry(src_media, &dst_file, opts.file_mode)?;
+        let fsz = fs::metadata(&dst_file).map(|m| m.len()).unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(fsz);
+        exported_items += 1;
+
+        let star = rec.star.unwrap_or(0);
+        let triage = i64::from(rec.triage);
+        let hierarchical_subjects =
+            build_hierarchical_subjects(&asset_folder_paths, &rec.tags, &empty_parents);
+
+        if opts.write_xmp_sidecars
+            && (star > 0
+                || triage > 0
+                || !rec.tags.is_empty()
+                || !hierarchical_subjects.is_empty()
+                || !rec.annotation.trim().is_empty())
+        {
+            let xmp = XmpSidecarData {
+                rating: if star > 0 { Some(star.clamp(0, 5) as u8) } else { None },
+                subjects: rec.tags.clone(),
+                description: if rec.annotation.trim().is_empty() {
+                    None
+                } else {
+                    Some(rec.annotation.to_string())
+                },
+                title: Some(rec.name.clone()),
+                label: None,
+                triage: if triage > 0 { Some(triage.clamp(0, 2) as u8) } else { None },
+                hierarchical_subjects,
+                has_subjects_block: !rec.tags.is_empty(),
+            };
+            if write_sidecar_for_asset(&dst_file, &xmp).is_ok() {
+                xmp_written += 1;
+            }
+        }
+
+        let rel_out = dst_file
+            .strip_prefix(&staging)
+            .unwrap_or(&dst_file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        manifest_items.push(json!({
+            "id": rec.id,
+            "name": rec.name,
+            "ext": rec.ext,
+            "path": rel_out,
+            "star": star,
+            "triage": triage,
+            "tags": rec.tags,
+            "folders": asset_folder_paths,
+            "folderIds": rec.folders,
+            "url": rec.url,
+            "annotation": rec.annotation,
+        }));
+    }
+
+    if !opts.dry_run {
+        let lib_name = src_lib
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("EagleLibrary");
+        let manifest_doc = json!({
+            "format": "trove_directory_export",
+            "version": 2,
+            "sourceKind": "eagle_legacy",
+            "exportedAtMs": now_ms(),
+            "libraryName": lib_name,
+            "exportedItems": exported_items,
+            "folders": manifest_folders,
+            "items": manifest_items,
+        });
+        fs::write(
+            staging.join("trove-export-manifest.json"),
+            serde_json::to_vec_pretty(&manifest_doc)?,
+        )?;
+        fs::rename(&staging, dst_dir)?;
+        if let Some(ref mut g) = guard {
+            g.disarm();
+        }
+    }
+
+    Ok(DirExportReport {
+        ok: true,
+        dry_run: opts.dry_run,
+        src_path: src_lib.to_string_lossy().into_owned(),
         dst_path: dst_dir.to_string_lossy().into_owned(),
         exported_items,
         skipped_deleted,
@@ -1783,6 +2296,210 @@ mod tests {
         assert_eq!(proj2.assets.len(), proj.assets.len());
         let hc = opened.health_check().unwrap();
         assert_eq!(hc.orphan_media_count, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave2_lossless_dir_export_preserves_seq_font_names_hierarchical_xmp_and_inplace_eagle() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "trove_w2_direxp20_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        // --- Part 1: Managed `.trovelib` with sequence, font family, revision member, nested folders, & tag hierarchy ---
+        let lib_dir = base.join("Studio.trovelib");
+        let mut st = Store::create_managed(&lib_dir, "Studio").unwrap();
+        st.conn()
+            .execute(
+                "INSERT INTO folders (id, name, parent_id, sort_order, created_at_ms, updated_at_ms)
+                 VALUES ('F_CLIENT', 'Client', NULL, 0, 1000, 1000),
+                        ('F_BRAND', 'Brand', 'F_CLIENT', 0, 1000, 1000)",
+                [],
+            )
+            .unwrap();
+        // Hierarchical tags: Design -> UI -> Icons
+        st.conn()
+            .execute(
+                "INSERT INTO tag_parents (child_lower, parent_canonical)
+                 VALUES ('ui', 'Design'), ('icons', 'UI')",
+                [],
+            )
+            .unwrap();
+
+        let png_1x1 = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x05\x00\x01\x0d\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
+        let write_media = |rel: &str, bytes: &[u8]| {
+            let p = lib_dir.join("media").join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, bytes).unwrap();
+        };
+        write_media("s1/SEQ1__shot_0001.png", png_1x1);
+        write_media("s2/SEQ2__shot_0002.png", png_1x1);
+        write_media("s3/SEQ3__shot_0003.png", png_1x1);
+        write_media("s1/SEQ1__rev1__shot_0001.png", b"internal-revision-must-not-leak");
+        write_media("f1/FNT1__Inter-Regular.ttf", b"OTTO-regular");
+        write_media("f2/FNT2__Inter-Bold.ttf", b"OTTO-bold");
+
+        let mk_row = |id: &str, rel: &str, name: &str, ext: &str, sz: i64| trove_store::AssetRow {
+            id: id.into(),
+            root_id: "managed".into(),
+            rel_path: rel.into(),
+            fs_dev: None,
+            fs_ino: None,
+            content_prefix_sha1: None,
+            content_sha256: None,
+            name: name.into(),
+            ext: ext.into(),
+            mime: None,
+            width: Some(1.0),
+            height: Some(1.0),
+            size_bytes: sz,
+            duration_sec: None,
+            btime_ms: 1000,
+            mtime_ms: 1000,
+            file_mtime_ns: 0,
+            star: 4,
+            triage: 0,
+            is_deleted: false,
+            deleted_at_ms: None,
+            is_missing: false,
+            url: String::new(),
+            annotation: "hero asset".into(),
+            dominant_rgb: None,
+            palettes_json: None,
+            thumb_rel_path: None,
+            thumb_max_dim: 0,
+            ai_privacy: 0,
+            extra_json: None,
+        };
+        st.upsert_assets_batch(
+            &[
+                trove_store::AssetUpsert {
+                    asset: mk_row("SEQ1", "s1/SEQ1__shot_0001.png", "shot_0001", "png", png_1x1.len() as i64),
+                    folder_ids: vec!["F_BRAND".into()],
+                    tags: vec!["Icons".into()],
+                    shadow_tags: vec![],
+                    exif: None,
+                    ai_meta: None,
+                    ocr: None,
+                    person_ids: vec![],
+                },
+                trove_store::AssetUpsert {
+                    asset: mk_row("FNT1", "f1/FNT1__Inter-Regular.ttf", "Inter-Regular", "ttf", 12),
+                    folder_ids: vec!["F_BRAND".into()],
+                    tags: vec![],
+                    shadow_tags: vec![],
+                    exif: None,
+                    ai_meta: None,
+                    ocr: None,
+                    person_ids: vec![],
+                },
+            ],
+            "seed managed compounds",
+        )
+        .unwrap();
+
+        // Populate compound members (sequence frames, font weights, and an internal revision member)
+        st.conn()
+            .execute(
+                "INSERT INTO asset_members (id, parent_asset_id, root_id, rel_path, role, is_primary, sort_order, frame_index, ext, size_bytes, is_missing)
+                 VALUES
+                   ('m_s1', 'SEQ1', 'managed', 's1/SEQ1__shot_0001.png', 'frame', 1, 0, 1, 'png', 67, 0),
+                   ('m_s2', 'SEQ1', 'managed', 's2/SEQ2__shot_0002.png', 'frame', 0, 1, 2, 'png', 67, 0),
+                   ('m_s3', 'SEQ1', 'managed', 's3/SEQ3__shot_0003.png', 'frame', 0, 2, 3, 'png', 67, 0),
+                   ('m_rev', 'SEQ1', 'managed', 's1/SEQ1__rev1__shot_0001.png', 'revision', 0, 99, 1, 'png', 31, 0),
+                   ('m_f1', 'FNT1', 'managed', 'f1/FNT1__Inter-Regular.ttf', 'font_weight', 1, 0, NULL, 'ttf', 12, 0),
+                   ('m_f2', 'FNT1', 'managed', 'f2/FNT2__Inter-Bold.ttf', 'font_weight', 0, 1, NULL, 'ttf', 9, 0)",
+                [],
+            )
+            .unwrap();
+        drop(st);
+
+        let managed_out = base.join("ExportManaged");
+        let rep_m = export_library_to_directory(&lib_dir, &managed_out, DirExportOptions::default(), None)
+            .unwrap();
+        assert_eq!(rep_m.exported_items, 2);
+        let brand_dir = managed_out.join("Client").join("Brand");
+        // Sequence frame numbers preserved!
+        assert!(brand_dir.join("shot_0001.png").is_file());
+        assert!(brand_dir.join("shot_0002.png").is_file());
+        assert!(brand_dir.join("shot_0003.png").is_file());
+        // Font weight filenames preserved!
+        assert!(brand_dir.join("Inter-Regular.ttf").is_file());
+        assert!(brand_dir.join("Inter-Bold.ttf").is_file());
+        // Internal `revision` member MUST NOT leak into exported directory!
+        let leaked_rev = fs::read_dir(&brand_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("rev1"));
+        assert!(!leaked_rev, "internal revision snapshot must not leak into directory export");
+        // XMP sidecar contains `lr:hierarchicalSubject` with folder path & tag_parents hierarchy!
+        let xmp_txt = fs::read_to_string(brand_dir.join("shot_0001.xmp")).unwrap();
+        assert!(
+            xmp_txt.contains("lr:hierarchicalSubject"),
+            "XMP must include lr:hierarchicalSubject: {xmp_txt}"
+        );
+        assert!(
+            xmp_txt.contains("Client|Brand"),
+            "XMP hierarchicalSubject must include folder path: {xmp_txt}"
+        );
+        assert!(
+            xmp_txt.contains("Design|UI|Icons"),
+            "XMP hierarchicalSubject must include tag_parents chain: {xmp_txt}"
+        );
+
+        // --- Part 2: Direct directory export from In-Place library (zero disk pollution!) ---
+        let ip_root = base.join("InPlacePhotos");
+        let state_dir = base.join("state");
+        fs::create_dir_all(ip_root.join("Trips")).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(ip_root.join("Trips").join("kyoto.png"), png_1x1).unwrap();
+        let ip = Store::open_inplace_in_state_dir(
+            &ip_root,
+            &state_dir,
+            &trove_store::InPlaceOpenOptions {
+                initial_scan: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(ip);
+
+        let ip_out = base.join("ExportInPlace");
+        let rep_ip = export_library_to_directory(
+            &ip_root,
+            &ip_out,
+            DirExportOptions::default(),
+            Some(&state_dir),
+        )
+        .unwrap();
+        assert_eq!(rep_ip.exported_items, 1);
+        assert!(ip_out.join("trove-export-manifest.json").is_file());
+        // Verify ZERO private files created inside In-Place root!
+        assert_eq!(fs::read_dir(&ip_root).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(ip_root.join("Trips")).unwrap().count(), 1);
+
+        // --- Part 3: Direct directory export from Eagle `.library` ---
+        let eagle_lib = base.join("Legacy.library");
+        let rep_e = export_trovelib_to_eagle(&lib_dir, &eagle_lib, EagleExportOptions::default()).unwrap();
+        assert_eq!(rep_e.exported_items, 2);
+        let eagle_dir_out = base.join("ExportFromEagle");
+        let rep_ed = export_library_to_directory(
+            &eagle_lib,
+            &eagle_dir_out,
+            DirExportOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_ed.exported_items, 2);
+        assert!(eagle_dir_out.join("Client").join("Brand").join("shot_0001.png").is_file());
+        assert!(eagle_dir_out.join("Client").join("Brand").join("shot_0001.xmp").is_file());
+        assert!(eagle_dir_out.join("trove-export-manifest.json").is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

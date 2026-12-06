@@ -1692,14 +1692,15 @@ final class AudioWaveformStripHostView: NSView, NSTableViewDataSource, NSTableVi
                 }
             }
 
+            let lufsSnapshot = lufsMap
             await MainActor.run { [weak self] in
                 // Guard against BOTH library rev change AND folder/filter queryHandle change (P1-3 fix).
                 guard let self,
                       self.appState?.libHandle?.rev == targetRev,
                       self.appState?.queryHandle?.ptr == targetQueryPtr
                 else { return }
-                if column == .lufs && !lufsMap.isEmpty {
-                    for (k, v) in lufsMap.prefix(Self.maxMetaCacheEntries) {
+                if column == .lufs && !lufsSnapshot.isEmpty {
+                    for (k, v) in lufsSnapshot.prefix(Self.maxMetaCacheEntries) {
                         self.lufsCache[k] = v
                     }
                 }
@@ -2004,17 +2005,19 @@ final class AudioWaveformStripHostView: NSView, NSTableViewDataSource, NSTableVi
     // MARK: - Keyboard Navigation & Instant Audition (↑ / ↓ Zero-Popup)
 
     func handleKeyDown(_ event: NSEvent) -> Bool {
+        if PrivacyVaultController.shared.isPrivacyShieldActive {
+            return false
+        }
         guard let st = appState else { return false }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
-        // ⌘⌫ -> Trash / Hide (or Restore in Trash)
+        // ⌘⌫ -> Trash / Hide (matches MainApp & NativeListTableView: never silently restores in Trash)
         if mods == .command && (event.keyCode == 51 || event.keyCode == 117) {
-            if !st.selectedItemIndices.isEmpty {
-                if st.scope == .trash {
-                    st.restoreSelectedFromTrash()
-                } else {
-                    st.moveSelectedToTrash()
-                }
+            if st.scope == .trash {
+                return false
+            }
+            if !st.selectedItemIndices.isEmpty && st.isWritable {
+                st.moveSelectedToTrash()
                 return true
             }
             return false
@@ -2159,6 +2162,15 @@ final class AudioWaveformStripHostView: NSView, NSTableViewDataSource, NSTableVi
         openItem.target = self
         openItem.representedObject = NSNumber(value: idx)
 
+        if st.selectedItemIndices.count >= 2 {
+            let abItem = menu.addItem(
+                withTitle: TroveL10n.t("audio.strip.ctx.compare_ab", fallback: "等响度 A/B 对比 (LUFS 自动补偿)"),
+                action: #selector(ctxOpenEqualLoudnessCompare),
+                keyEquivalent: ""
+            )
+            abItem.target = self
+        }
+
         menu.addItem(.separator())
 
         let reveal = menu.addItem(
@@ -2200,6 +2212,16 @@ final class AudioWaveformStripHostView: NSView, NSTableViewDataSource, NSTableVi
         AudioHoverPreviewController.shared.stopImmediately()
         if let n = sender.representedObject as? NSNumber {
             appState?.openLightbox(itemIdx: n.uint32Value)
+        }
+    }
+
+    @objc private func ctxOpenEqualLoudnessCompare() {
+        AudioHoverPreviewController.shared.stopImmediately()
+        AmbientAudioEngine.shared.pause()
+        guard let st = appState else { return }
+        let selected = Array(st.selectedItemIndices.sorted().prefix(2))
+        if selected.count >= 2 {
+            st.compareItemIndices = selected
         }
     }
 

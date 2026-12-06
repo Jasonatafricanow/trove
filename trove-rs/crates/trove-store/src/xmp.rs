@@ -661,9 +661,17 @@ fn patch_attr(open_tag: &mut String, self_closing: bool, name: &str, value: Opti
 }
 
 /// Build a fresh standard XMP 2.0 document or merge `data` into an existing XMP XML document
-/// while preserving unrelated namespaces, attributes, and element blocks.
+/// while preserving multi-`<rdf:Description>` structure, unrelated namespaces, attributes, and
+/// element blocks.
 pub fn merge_or_build_xmp_xml(existing: Option<&str>, data: &XmpSidecarData) -> String {
-    let rating_attr_val = data.rating.map(|r| r.min(5).to_string());
+    // Adobe Bridge / Lightroom / Capture One standard: Rejected (`triage == 2`, without a positive
+    // star override) is canonically written as `xmp:Rating="-1"` alongside `xmpDM:good="false"`.
+    let rating_attr_val: Option<String> = if data.triage == Some(2) && data.rating.unwrap_or(0) == 0
+    {
+        Some("-1".to_string())
+    } else {
+        data.rating.map(|r| r.min(5).to_string())
+    };
     let label_attr_val = data
         .label
         .as_deref()
@@ -683,10 +691,14 @@ pub fn merge_or_build_xmp_xml(existing: Option<&str>, data: &XmpSidecarData) -> 
         if find_open_tag(src, "rdf:Description", 0).is_some() {
             let mut xml = src.to_string();
 
-            // 1. Remove any element-form blocks that we re-emit canonically
+            // 1. Remove any element-form blocks that we re-emit canonically (including all legacy
+            //    triage aliases so stale values never resurrect on subsequent reads).
             for tag in [
                 "xmp:Rating",
                 "xmpDM:good",
+                "lr:pick",
+                "xmp:Pick",
+                "trove:Triage",
                 "dc:subject",
                 "dc:description",
                 "dc:title",
@@ -700,21 +712,59 @@ pub fn merge_or_build_xmp_xml(existing: Option<&str>, data: &XmpSidecarData) -> 
                 remove_element_block(&mut xml, "xmp:Label");
             }
 
-            // 2. Patch first <rdf:Description ...> opening tag attributes
+            // 2. Clean conflicting managed attributes from ALL subsequent `<rdf:Description>`
+            //    blocks (blocks 1..N) while preserving all blocks and their unrelated namespaces,
+            //    attributes (`crs:*`, `exif:*`, `photoshop:*`, `captureone:*`, etc.), and children.
+            if let Some((_, first_desc_e, _)) = find_open_tag(&xml, "rdf:Description", 0) {
+                let mut scan_pos = first_desc_e;
+                while let Some((d_s, d_e, d_self_closing)) =
+                    find_open_tag(&xml, "rdf:Description", scan_pos)
+                {
+                    let mut tag = xml[d_s..d_e].to_string();
+                    for stale_attr in [
+                        "dc:description",
+                        "dc:title",
+                        "xmp:Rating",
+                        "xmpDM:good",
+                        "lr:pick",
+                        "xmp:Pick",
+                        "trove:Triage",
+                    ] {
+                        patch_attr(&mut tag, d_self_closing, stale_attr, None);
+                    }
+                    if label_attr_val.is_some() {
+                        patch_attr(&mut tag, d_self_closing, "xmp:Label", None);
+                    }
+                    let next_pos = d_s + tag.len();
+                    xml.replace_range(d_s..d_e, &tag);
+                    scan_pos = next_pos;
+                }
+            }
+
+            // 3. Patch first `<rdf:Description ...>` opening tag attributes and insert canonical blocks.
             if let Some((desc_s, desc_e, self_closing)) = find_open_tag(&xml, "rdf:Description", 0) {
                 let mut open_tag = xml[desc_s..desc_e].to_string();
 
-                patch_attr(&mut open_tag, self_closing, "dc:description", None);
-                patch_attr(&mut open_tag, self_closing, "dc:title", None);
+                for stale_attr in [
+                    "dc:description",
+                    "dc:title",
+                    "lr:pick",
+                    "xmp:Pick",
+                    "trove:Triage",
+                ] {
+                    patch_attr(&mut open_tag, self_closing, stale_attr, None);
+                }
                 patch_attr(&mut open_tag, self_closing, "xmp:Rating", rating_attr_val.as_deref());
                 if label_attr_val.is_some() {
                     patch_attr(&mut open_tag, self_closing, "xmp:Label", label_attr_val);
                 }
                 patch_attr(&mut open_tag, self_closing, "xmpDM:good", triage_attr_val);
 
-                // Ensure required xmlns declarations exist
-                let ensure_ns = |tag: &mut String, full_xml: &str, ns_attr: &str, uri: &str| {
-                    if find_attr_span(tag, ns_attr).is_none() && !full_xml.contains(ns_attr) {
+                // Ensure required xmlns declarations exist in scope (either on this tag or on an
+                // enclosing ancestor like `<rdf:RDF>`, NOT merely on a sibling `<rdf:Description>`).
+                let ancestor_prefix = xml[..desc_s].to_string();
+                let ensure_ns = |tag: &mut String, ns_attr: &str, uri: &str| {
+                    if find_attr_span(tag, ns_attr).is_none() && !ancestor_prefix.contains(ns_attr) {
                         let at = if tag.ends_with("/>") {
                             tag.len() - 2
                         } else {
@@ -724,12 +774,11 @@ pub fn merge_or_build_xmp_xml(existing: Option<&str>, data: &XmpSidecarData) -> 
                     }
                 };
                 if rating_attr_val.is_some() || label_attr_val.is_some() {
-                    ensure_ns(&mut open_tag, &xml, "xmlns:xmp", "http://ns.adobe.com/xap/1.0/");
+                    ensure_ns(&mut open_tag, "xmlns:xmp", "http://ns.adobe.com/xap/1.0/");
                 }
                 if triage_attr_val.is_some() {
                     ensure_ns(
                         &mut open_tag,
-                        &xml,
                         "xmlns:xmpDM",
                         "http://ns.adobe.com/xmp/1.0/DynamicMedia/",
                     );
@@ -737,7 +786,6 @@ pub fn merge_or_build_xmp_xml(existing: Option<&str>, data: &XmpSidecarData) -> 
                 if subject_block.is_some() || desc_block.is_some() || title_block.is_some() {
                     ensure_ns(
                         &mut open_tag,
-                        &xml,
                         "xmlns:dc",
                         "http://purl.org/dc/elements/1.1/",
                     );
@@ -745,7 +793,6 @@ pub fn merge_or_build_xmp_xml(existing: Option<&str>, data: &XmpSidecarData) -> 
                 if hier_block.is_some() {
                     ensure_ns(
                         &mut open_tag,
-                        &xml,
                         "xmlns:lr",
                         "http://ns.adobe.com/lightroom/1.0/",
                     );
@@ -771,9 +818,11 @@ pub fn merge_or_build_xmp_xml(existing: Option<&str>, data: &XmpSidecarData) -> 
                         xml.replace_range(desc_s..desc_e, &expanded);
                     }
                 } else {
+                    let after_open = desc_s + open_tag.len();
                     xml.replace_range(desc_s..desc_e, &open_tag);
                     if !child_blocks.is_empty() {
-                        if let Some(close_pos) = xml.find("</rdf:Description>") {
+                        if let Some(rel_close) = xml[after_open..].find("</rdf:Description>") {
+                            let close_pos = after_open + rel_close;
                             let needs_nl = close_pos > 0 && xml.as_bytes()[close_pos - 1] != b'\n';
                             let mut ins = String::new();
                             if needs_nl {
@@ -1013,5 +1062,100 @@ mod tests {
         assert!(!dir.join("shot.png.xmp").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v095_b_xmp_multi_description_fidelity_and_reject_minus_one_writeback() {
+        // 1. Fresh Reject (`triage: Some(2)`, `rating: Some(0)` or `None`) emits `xmp:Rating="-1"`
+        //    and roundtrips back to `rating: Some(0), triage: Some(2)` (Adobe Bridge/Lightroom standard).
+        let fresh_rej = merge_or_build_xmp_xml(
+            None,
+            &XmpSidecarData {
+                rating: Some(0),
+                triage: Some(2),
+                ..Default::default()
+            },
+        );
+        assert!(fresh_rej.contains("xmp:Rating=\"-1\""), "Reject must write xmp:Rating=\"-1\": {fresh_rej}");
+        assert!(fresh_rej.contains("xmpDM:good=\"false\""));
+        let parsed_rej = parse_xmp_str(&fresh_rej);
+        assert_eq!(parsed_rej.rating, Some(0));
+        assert_eq!(parsed_rej.triage, Some(2));
+
+        // 2. Multi-<rdf:Description> (Capture One / ExifTool style):
+        //    Block 0 has `crs:*` WITHOUT `xmlns:xmp`; Block 1 has `xmp:Rating="4" xmp:Label="Red" xmpDM:good="true"`;
+        //    Block 2 has `exif:ISO="800" lr:pick="1" xmp:Pick="1" dc:title="Old"` + `<trove:Triage>2</trove:Triage>`.
+        let multi_src = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.75"/>
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/" xmp:Rating="4" xmp:Label="Red" xmpDM:good="true"/>
+  <rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:lr="http://ns.adobe.com/lightroom/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:trove="http://trove.local/ns/1.0/" exif:ISO="800" lr:pick="1" xmp:Pick="1" dc:title="Old">
+   <trove:Triage>2</trove:Triage>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+
+        // 2a. Merge Reject (`rating: None, triage: Some(2), label: None, title: Some("Hero")`)
+        let merged_rej = merge_or_build_xmp_xml(
+            Some(multi_src),
+            &XmpSidecarData {
+                rating: None,
+                triage: Some(2),
+                label: None,
+                title: Some("Hero".into()),
+                subjects: vec!["editorial".into()],
+                has_subjects_block: true,
+                ..Default::default()
+            },
+        );
+        // Must preserve all 3 <rdf:Description> blocks + crs/exif/xmp:Label untouched
+        assert_eq!(
+            merged_rej.matches("<rdf:Description").count(),
+            3,
+            "must preserve all multi-<rdf:Description> blocks: {merged_rej}"
+        );
+        assert!(merged_rej.contains("crs:Exposure2012=\"+0.75\""));
+        assert!(merged_rej.contains("exif:ISO=\"800\""));
+        assert!(merged_rej.contains("xmp:Label=\"Red\""), "unset label must preserve block #1 label");
+        assert!(merged_rej.contains("xmp:Rating=\"-1\""));
+        assert!(!merged_rej.contains("xmp:Rating=\"4\""), "stale block #1 rating must be stripped");
+        assert!(!merged_rej.contains("lr:pick="), "stale lr:pick must be stripped");
+        assert!(!merged_rej.contains("xmp:Pick="), "stale xmp:Pick must be stripped");
+        assert!(!merged_rej.contains("<trove:Triage>"), "stale <trove:Triage> element must be stripped");
+
+        // Block 0 itself must declare xmlns:xmp because xmlns:xmp was only on sibling Block 1
+        let (b0_s, b0_e, _) = find_open_tag(&merged_rej, "rdf:Description", 0).unwrap();
+        assert!(
+            merged_rej[b0_s..b0_e].contains("xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\""),
+            "block 0 must declare xmlns:xmp in scope: {}",
+            &merged_rej[b0_s..b0_e]
+        );
+
+        let parsed_a = parse_xmp_str(&merged_rej);
+        assert_eq!(parsed_a.rating, Some(0));
+        assert_eq!(parsed_a.triage, Some(2));
+        assert_eq!(parsed_a.label.as_deref(), Some("Red"));
+        assert_eq!(parsed_a.title.as_deref(), Some("Hero"));
+        assert_eq!(parsed_a.subjects, vec!["editorial"]);
+
+        // 2b. Clear rating & triage completely -> MUST NOT resurrect stale values from blocks 1..2!
+        let merged_clear = merge_or_build_xmp_xml(
+            Some(&merged_rej),
+            &XmpSidecarData {
+                rating: None,
+                triage: None,
+                label: None,
+                ..Default::default()
+            },
+        );
+        assert_eq!(merged_clear.matches("<rdf:Description").count(), 3);
+        let parsed_clear = parse_xmp_str(&merged_clear);
+        assert_eq!(parsed_clear.rating, None, "cleared rating must not resurrect: {merged_clear}");
+        assert_eq!(parsed_clear.triage, None, "cleared triage must not resurrect: {merged_clear}");
+        assert_eq!(parsed_clear.label.as_deref(), Some("Red"));
+        assert!(merged_clear.contains("crs:Exposure2012=\"+0.75\""));
+        assert!(merged_clear.contains("exif:ISO=\"800\""));
     }
 }

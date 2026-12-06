@@ -606,6 +606,14 @@ pub extern "C" fn trove_lib_workflow_get_json(
                 return json_err_str("workflow_get 仅支持原生 .trovelib / 原位库");
             };
             let guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rev_res) = guard.revisions_workflow_get_json(section) {
+                return match rev_res {
+                    Ok(data) => {
+                        into_c_string(json!({"status": "success", "data": data}).to_string())
+                    }
+                    Err(e) => json_err_str(&e.to_string()),
+                };
+            }
             match guard.workflow_get_json(section) {
                 Ok(data) => into_c_string(json!({"status": "success", "data": data}).to_string()),
                 Err(e) => json_err_str(&e.to_string()),
@@ -1038,26 +1046,105 @@ pub extern "C" fn trove_lib_workflow_mutate_json(
 
             handle.mark_self_write();
             let op_low = op.trim().to_ascii_lowercase();
+            enum WorkflowMutateOutcome {
+                Revision {
+                    data: Value,
+                    touched_asset_ids: Vec<String>,
+                    history: Option<trove_store::HistoryState>,
+                    sync_safe_mode: bool,
+                    xmp_mode: String,
+                },
+                Standard {
+                    rep: trove_store::MutationReport,
+                    extra_result: Option<Value>,
+                    sync_safe_mode: bool,
+                    xmp_mode: String,
+                    ap_sync_state: Option<Value>,
+                },
+            }
             let mutate_res = {
                 let rlib = handle.read_lib();
                 let Some(ref mtx) = rlib.store else {
                     return json_err_str("store unavailable");
                 };
                 let mut store = mtx.lock().unwrap_or_else(|e| e.into_inner());
-                store.workflow_mutate_json(op, payload_json).map(|rep| {
-                    let sync_safe = store.is_sync_safe_mode();
-                    let xmp_mode = store.xmp_mode().as_str().to_string();
-                    let ap_sync_state = if op_low == "apple_photos.reconcile_removals" {
-                        store.apple_photos_persisted_sync_state_json()
-                    } else {
-                        None
-                    };
-                    (rep, sync_safe, xmp_mode, ap_sync_state)
-                })
+                if let Some(rev_res) = store.revisions_workflow_mutate_json(op, payload_json) {
+                    rev_res.map(|(data, touched_asset_ids)| WorkflowMutateOutcome::Revision {
+                        data,
+                        touched_asset_ids,
+                        history: store.history_state().ok(),
+                        sync_safe_mode: store.is_sync_safe_mode(),
+                        xmp_mode: store.xmp_mode().as_str().to_string(),
+                    })
+                } else {
+                    store
+                        .workflow_mutate_with_result_json(op, payload_json)
+                        .map(|(rep, extra_result)| {
+                            let sync_safe_mode = store.is_sync_safe_mode();
+                            let xmp_mode = store.xmp_mode().as_str().to_string();
+                            let ap_sync_state = if op_low == "apple_photos.reconcile_removals" {
+                                store.apple_photos_persisted_sync_state_json()
+                            } else {
+                                None
+                            };
+                            WorkflowMutateOutcome::Standard {
+                                rep,
+                                extra_result,
+                                sync_safe_mode,
+                                xmp_mode,
+                                ap_sync_state,
+                            }
+                        })
+                }
             };
 
             match mutate_res {
-                Ok((rep, sync_safe_mode, xmp_mode, ap_sync_state)) => {
+                Ok(WorkflowMutateOutcome::Revision {
+                    mut data,
+                    touched_asset_ids,
+                    history,
+                    sync_safe_mode,
+                    xmp_mode,
+                }) => {
+                    handle.mark_self_write();
+                    let lib_rev = {
+                        let mut w = handle.write_lib();
+                        if !touched_asset_ids.is_empty() {
+                            w.sync_from_store_delta(&touched_asset_ids, false, history.clone());
+                            w.rev
+                        } else {
+                            if let Some(h) = history.clone() {
+                                w.history_state = h;
+                            }
+                            w.rev += 1;
+                            w.rev
+                        }
+                    };
+                    if let Some(m) = data.as_object_mut() {
+                        m.insert("op".to_string(), json!(op_low));
+                        m.insert("touchedAssetIds".to_string(), json!(touched_asset_ids));
+                        if let Some(h) = history {
+                            m.insert("history".to_string(), json!(h));
+                        }
+                        m.insert("syncSafeMode".to_string(), json!(sync_safe_mode));
+                        m.insert("xmpMode".to_string(), json!(xmp_mode));
+                        m.insert("libRev".to_string(), json!(lib_rev));
+                    }
+                    into_c_string(
+                        json!({
+                            "status": "success",
+                            "data": data,
+                        })
+                        .to_string(),
+                    )
+                }
+                Ok(WorkflowMutateOutcome::Standard {
+                    rep,
+                    extra_result,
+                    sync_safe_mode,
+                    xmp_mode,
+                    ap_sync_state,
+                }) => {
                     handle.mark_self_write();
                     let is_library_config_op = matches!(
                         op_low.as_str(),
@@ -1110,6 +1197,13 @@ pub extern "C" fn trove_lib_workflow_mutate_json(
                         "xmpMode": xmp_mode,
                         "libRev": lib_rev,
                     });
+                    if let Some(Value::Object(extra_map)) = extra_result {
+                        if let Some(m) = data.as_object_mut() {
+                            for (k, v) in extra_map {
+                                m.insert(k, v);
+                            }
+                        }
+                    }
                     if op_low == "apple_photos.reconcile_removals" {
                         if let Some(m) = data.as_object_mut() {
                             m.insert("removed".to_string(), json!(rep.touched_asset_ids.len()));

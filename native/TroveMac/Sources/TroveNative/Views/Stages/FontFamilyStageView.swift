@@ -18,6 +18,7 @@ private enum FontSpecimenMode: String, CaseIterable, Identifiable {
     case waterfall
     case paragraph
     case glyphGrid
+    case pairing
 
     var id: String { rawValue }
 
@@ -29,6 +30,8 @@ private enum FontSpecimenMode: String, CaseIterable, Identifiable {
             return TroveL10n.t("font.stage.mode.paragraph", fallback: "段落排版")
         case .glyphGrid:
             return TroveL10n.t("font.stage.mode.glyphs", fallback: "字形表")
+        case .pairing:
+            return TroveL10n.t("font.stage.mode.pairing", fallback: "配对试排")
         }
     }
 
@@ -37,6 +40,7 @@ private enum FontSpecimenMode: String, CaseIterable, Identifiable {
         case .waterfall: return "textformat.size"
         case .paragraph: return "text.alignleft"
         case .glyphGrid: return "square.grid.3x3"
+        case .pairing: return "textformat.alt"
         }
     }
 }
@@ -99,6 +103,14 @@ struct FontFamilyStageView: View {
     let onOpenDefaultApp: () -> Void
     let onToast: (String, ToastSeverity) -> Void
     var fontLensState: FontLensState? = nil
+    var libHandle: TroveLibraryHandle? = nil
+    var vaultFilter: StageVaultFilter = .none
+
+    private struct LibraryFontCandidate: Identifiable, Equatable, Sendable {
+        let id: String
+        let title: String
+        let path: String
+    }
 
     @ObservedObject private var activationService = FontActivationService.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -128,6 +140,11 @@ struct FontFamilyStageView: View {
     @ViewState private var glyphSearch: String = ""
     @ViewState private var loadTask: Task<Void, Never>? = nil
     @ViewState private var glyphTask: Task<Void, Never>? = nil
+    @ViewState private var pairedBodyFontURL: URL? = nil
+    @ViewState private var pairedBodyFontTitle: String = ""
+    @ViewState private var swapPairingRoles: Bool = false
+    @ViewState private var libraryFontCandidates: [LibraryFontCandidate] = []
+    @ViewState private var isLoadingLibraryFonts: Bool = false
 
     private var activeEntry: FontFamilyMatrixEntry? {
         entries.first(where: { $0.id == selectedEntryId }) ?? entries.first
@@ -228,24 +245,32 @@ struct FontFamilyStageView: View {
                 sampleText = nextLive
             }
         }
-        .onChange(of: sampleText) { _, nextText in
+        .troveOnChange(of: sampleText) { _, nextText in
             if let lens = fontLensState, !nextText.isEmpty, lens.draftText != nextText {
                 lens.draftText = nextText
             }
         }
-        .onChange(of: colorScheme) { _, next in
+        .troveOnChange(of: colorScheme) { _, next in
             if !hasUserToggledCanvas { isLightCanvas = (next == .light) }
         }
-        .onChange(of: primaryURL) { _, _ in loadFamilyFaces() }
-        .onChange(of: context.itemId) { _, _ in loadFamilyFaces() }
-        .onChange(of: specimenMode) { _, next in
+        .troveOnChange(of: primaryURL) { _, _ in loadFamilyFaces() }
+        .troveOnChange(of: context.itemId) { _, _ in loadFamilyFaces() }
+        .troveOnChange(of: specimenMode) { _, next in
             if next == .glyphGrid, let current = activeEntry {
+                loadGlyphTableIfNeeded(for: current)
+            } else if next == .pairing {
+                loadLibraryFontsIfNeeded()
+            }
+        }
+        .troveOnChange(of: selectedEntryId) { _, _ in
+            if specimenMode == .glyphGrid, let current = activeEntry {
                 loadGlyphTableIfNeeded(for: current)
             }
         }
-        .onChange(of: selectedEntryId) { _, _ in
-            if specimenMode == .glyphGrid, let current = activeEntry {
-                loadGlyphTableIfNeeded(for: current)
+        .troveOnChange(of: vaultFilter) { _, _ in
+            libraryFontCandidates = []
+            if specimenMode == .pairing {
+                loadLibraryFontsIfNeeded()
             }
         }
         .onDisappear {
@@ -690,6 +715,121 @@ struct FontFamilyStageView: View {
                 subFgColor: subFgColor,
                 dividerColor: dividerColor
             )
+        case .pairing:
+            pairingWorkbenchCanvas(current: current)
+        }
+    }
+
+    @ViewBuilder
+    private func pairingWorkbenchCanvas(current: FontFamilyMatrixEntry) -> some View {
+        let primaryTitle = context.domainMeta?.fontFamily ?? current.face.familyName
+        let secondURL = pairedBodyFontURL ?? current.url
+        let secondTitle = pairedBodyFontTitle.isEmpty ? primaryTitle : pairedBodyFontTitle
+        let hURL = swapPairingRoles ? secondURL : current.url
+        let hTitle = swapPairingRoles ? secondTitle : primaryTitle
+        let bURL = swapPairingRoles ? current.url : secondURL
+        let bTitle = swapPairingRoles ? primaryTitle : secondTitle
+
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Text(TroveL10n.t("font.pairing.second_font_label", fallback: "配对字体:"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                if !libraryFontCandidates.isEmpty {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { pairedBodyFontURL?.path ?? "" },
+                            set: { newPath in
+                                if let match = libraryFontCandidates.first(where: { $0.path == newPath }) {
+                                    pairedBodyFontURL = URL(fileURLWithPath: match.path)
+                                    pairedBodyFontTitle = match.title
+                                }
+                            }
+                        )
+                    ) {
+                        Text(TroveL10n.t("font.pairing.same_family", fallback: "当前字体自配对")).tag("")
+                        ForEach(libraryFontCandidates) { cand in
+                            Text(cand.title).tag(cand.path)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 240)
+                } else if isLoadingLibraryFonts {
+                    ProgressView().controlSize(.mini)
+                }
+
+                Button {
+                    TroveFilePanel.beginChooseFile(
+                        title: TroveL10n.t("font.pairing.pick_file", fallback: "选择第二款配对字体文件…"),
+                        allowedContentTypes: [.font]
+                    ) { url in
+                        pairedBodyFontURL = url
+                        pairedBodyFontTitle = url.deletingPathExtension().lastPathComponent
+                    }
+                } label: {
+                    Label(TroveL10n.t("font.pairing.pick_local", fallback: "本地字体…"), systemImage: "folder")
+                        .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+            DualFontPairingStageView(
+                headingURL: hURL,
+                headingTitle: hTitle,
+                bodyURL: bURL,
+                bodyTitle: bTitle,
+                onSwapFonts: { swapPairingRoles.toggle() },
+                onToast: onToast
+            )
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func loadLibraryFontsIfNeeded() {
+        guard let lib = libHandle, libraryFontCandidates.isEmpty, !isLoadingLibraryFonts else { return }
+        isLoadingLibraryFonts = true
+        let selfPath = primaryURL.path
+        let filter = vaultFilter
+        Task.detached(priority: .utility) {
+            var out: [LibraryFontCandidate] = []
+            var seen = Set<String>()
+            for ext in ["ttf", "otf", "ttc", "otc"] {
+                guard let q = lib.runQueryV2(q: filter.queryArg, ext: ext, sort: "mtime_desc") else { continue }
+                let cap = min(q.total, 40)
+                for pos in 0..<cap {
+                    if out.count >= 40 { break }
+                    guard let idx = q.itemIdx(at: pos) else { continue }
+                    let brief = lib.itemBrief(itemIdx: idx)
+                    guard filter.isAllowed(brief: brief),
+                          let path = lib.originalPath(itemIdx: idx),
+                          !path.isEmpty,
+                          path != selfPath,
+                          !ICloudPlatformService.isDataless(path: path),
+                          FileManager.default.fileExists(atPath: path),
+                          seen.insert(path).inserted
+                    else { continue }
+                    let title = brief?.name ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                    let id = lib.itemId(itemIdx: idx) ?? path
+                    out.append(LibraryFontCandidate(id: id, title: title, path: path))
+                }
+            }
+            let finalFonts = out
+            await MainActor.run {
+                libraryFontCandidates = finalFonts
+                if pairedBodyFontURL == nil, let first = finalFonts.first {
+                    pairedBodyFontURL = URL(fileURLWithPath: first.path)
+                    pairedBodyFontTitle = first.title
+                }
+                isLoadingLibraryFonts = false
+            }
         }
     }
 

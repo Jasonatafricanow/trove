@@ -10,19 +10,20 @@
 
 | 目录 | 范围 |
 | --- | --- |
-| `native/TroveMac/` | macOS 15+ Apple Silicon 原生客户端，Swift + Metal，纯命令行工具可编译 |
-| `trove-rs/` | Rust 11-crate 引擎、CLI、HTTP 服务、MCP 服务与 C-ABI 桥接层 |
-| `extension/` | Chromium Manifest V3 浏览器采集扩展，原生 ES/CSS，无需打包器 |
-| `tools/` | 构建、发行、契约校验与分级门禁脚本 |
+| `native/TroveMac/` | macOS 原生客户端（`arm64` macOS 15+ 与 `x86_64` macOS 13+），Swift + Metal，纯命令行工具可编译 |
+| `trove-rs/` | Rust 11-crate 引擎、内置 `trove` CLI、HTTP 服务、MCP 服务与 C-ABI 桥接层 |
+| `extension/` | Chromium Manifest V3 浏览器采集扩展 v4，原生 ES/CSS，无需打包器（21 站适配） |
+| `integrations/raycast/` | 官方 Raycast 扩展（3 条命令，基于内置 `trove` CLI 与 `trove://`） |
+| `tools/` | 构建、双架构发行、契约校验与分级门禁脚本 |
 | `src/` | 早期 Python / Web / Electron 版本，**已进入维护冻结态**，仅接受安全与回归修复 |
 
 ---
 
 ## 本地环境
 
-- macOS 15 及以上，Apple Silicon 架构
+- macOS 15 及以上（Apple Silicon `arm64`），或 macOS 13 及以上（Intel `x86_64`）
 - Xcode Command Line Tools，执行 `xcode-select --install` 即可，无需完整 Xcode
-- Rust stable 工具链
+- Rust stable 工具链（在 Apple Silicon 上交叉构建 Intel 版时需执行 `rustup target add x86_64-apple-darwin`）
 - Python 3.10 及以上，仅用标准库
 - Node.js 20 及以上，用于检查扩展语法
 
@@ -42,10 +43,14 @@
 # 3. 修改 Rust 引擎或 FFI 后运行
 ./tools/gate.sh rust
 
-# 4. 单独构建生产版桌面应用
-./tools/build_native_mac_app.sh
+# 4. Legacy Intel x86_64 与非 Apple GPU（BC7 L0 / .managed）回归校验
+./tools/gate.sh intel --simulate-non-apple
 
-# 5. 跨栈或发版前全量校验
+# 5. 单独构建生产版桌面应用（Apple Silicon 或 Legacy Intel）
+./tools/build_native_mac_app.sh
+./tools/build_native_mac_app.sh --legacy-intel
+
+# 6. 跨栈或发版前全量校验
 ./tools/gate.sh release
 ```
 

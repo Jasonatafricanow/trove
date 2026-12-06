@@ -180,16 +180,16 @@ struct TagManagerSheet: View {
                 selectGroup(first)
             }
         }
-        .onChange(of: appState.tags) { _, _ in
+        .troveOnChange(of: appState.tags) { _, _ in
             recomputeFilteredTags()
         }
-        .onChange(of: searchText) { _, _ in
+        .troveOnChange(of: searchText) { _, _ in
             recomputeFilteredTags()
         }
-        .onChange(of: sortMode) { _, _ in
+        .troveOnChange(of: sortMode) { _, _ in
             recomputeFilteredTags()
         }
-        .onChange(of: appState.tagGroups) { _, _ in
+        .troveOnChange(of: appState.tagGroups) { _, _ in
             recomputeGroupsByTagLower()
         }
         .sheet(isPresented: $showMergeSheet) {
@@ -444,7 +444,7 @@ struct TagManagerSheet: View {
             Divider()
 
             if items.isEmpty {
-                ContentUnavailableView(
+                TroveEmptyStateView(
                     appState.tags.isEmpty
                         ? TroveL10n.t("tagmgr.empty.no_tags_title", fallback: "当前资源库暂无标签")
                         : TroveL10n.t("tagmgr.empty.no_match_title", fallback: "未找到匹配的标签"),
@@ -781,7 +781,7 @@ struct TagManagerSheet: View {
             if isCreatingNewGroup || selectedGroup != nil {
                 tagGroupEditorPane
             } else {
-                ContentUnavailableView {
+                TroveEmptyStateView {
                     Label(TroveL10n.t("tagmgr.groups.select_or_new_title", fallback: "选择或新建一个标签组"), systemImage: "tag.square")
                 } description: {
                     Text(TroveL10n.t("tagmgr.groups.select_or_new_desc", fallback: "将相关标签归入同一分组（如「风格」「色彩」「项目阶段」），方便侧栏快速展开浏览。"))

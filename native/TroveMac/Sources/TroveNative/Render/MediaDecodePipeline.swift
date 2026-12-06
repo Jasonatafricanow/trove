@@ -10,16 +10,29 @@ struct TextureKey: Hashable {
     let itemId: String
     let bucketPx: Int
 
+    /// Default L0 cell dimension matching active GPU backend (`128` for ASTC 8×8, `64` for BC7 4×4).
+    static var defaultL0CellPx: Int {
+        guard let dev = TroveMetalCapabilities.sharedDevice else { return 128 }
+        return TroveMetalCapabilities.supportsASTC(for: dev) ? 128 : 64
+    }
+
     /// Exact physical pixel bucket with 1.0x+ sharpness target:
-    /// <= 112 -> 128 (L0 116px Display P3 content, unified ASTC 8x8)
-    /// <= 240 -> 256 (L1 244px Display P3 content)
-    /// <= 512 -> 512 (L2 Display P3 / HDR)
-    /// <= 1024 -> 1024 (L2 Display P3 / HDR)
-    /// > 1024 -> 2048 (L3 original penetration)
-    static func bucket(forDisplayMaxSide px: Float, backingScale: CGFloat) -> Int {
+    /// - ASTC (`l0CellPx == 128`): `<= 112 -> 128` (L0 116px Display P3), `<= 240 -> 256` (L1 244px)
+    /// - BC7 (`l0CellPx == 64`): `<= 60 -> 64` (L0 56px Display P3), `<= 240 -> 256` (L1 244px — avoids 128px L2 storm!)
+    /// - `<= 512 -> 512`, `<= 1024 -> 1024`, `> 1024 -> 2048` (L2/L3 Display P3 / HDR)
+    static func bucket(
+        forDisplayMaxSide px: Float,
+        backingScale: CGFloat,
+        l0CellPx: Int = TextureKey.defaultL0CellPx
+    ) -> Int {
         let target = Double(px) * Double(max(1.0, backingScale))
-        if target <= 112.0 { return 128 }
-        if target <= 240.0 { return 256 }
+        if l0CellPx < 128 {
+            if target <= 60.0 { return 64 }
+            if target <= 240.0 { return 256 }
+        } else {
+            if target <= 112.0 { return 128 }
+            if target <= 240.0 { return 256 }
+        }
         if target <= 512.0 { return 512 }
         if target <= 1024.0 { return 1024 }
         return 2048
@@ -333,9 +346,19 @@ final class MediaDecodePipeline {
     ) {
         self.device = device
         self.blitQueue = device.makeCommandQueue()
+        let effectiveL2Bytes = min(
+            maxBytes,
+            TroveMetalCapabilities.vramBudgetBytes(
+                for: device,
+                physicalFraction: 0.06,
+                vramFraction: 0.15,
+                minBytes: min(maxBytes, 64 * 1024 * 1024),
+                maxBytes: maxBytes
+            )
+        )
         self.maxL2Entries = maxEntries
-        self.maxL2Bytes = maxBytes
-        self.l2Cache = BoundedLRUCache<TextureKey, L2Node>(maxCount: maxEntries, maxBytes: maxBytes)
+        self.maxL2Bytes = effectiveL2Bytes
+        self.l2Cache = BoundedLRUCache<TextureKey, L2Node>(maxCount: maxEntries, maxBytes: effectiveL2Bytes)
         let resolvedThumbDir = diskCacheDir ?? TrovePaths.nativeThumbCacheDir()
         self.diskCacheDir = resolvedThumbDir
         let resolvedSlowRoot: URL
@@ -354,9 +377,19 @@ final class MediaDecodePipeline {
             }
         }
 
-        // Lazy L1 startup: 4 slices (88 MiB) instead of 16 slices (352 MiB); cap 32 on <=16GB Macs, 48 on >16GB
+        // Lazy L1 startup: 4 slices (88 MiB) instead of 16 slices (352 MiB); cap 32 on <=16GB Macs, 48 on >16GB,
+        // further bounded by `device.recommendedMaxWorkingSetSize` so 1.5 GB Intel iGPUs & 2-4 GB AMD dGPUs never OOM.
         let physGB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
-        let l1MaxSlices = physGB <= 18 ? 32 : 48
+        let baseL1Slices = physGB <= 18 ? 32 : 48
+        let l1SliceBytes = 22 * 1024 * 1024
+        let l1VramBudget = TroveMetalCapabilities.vramBudgetBytes(
+            for: device,
+            physicalFraction: 0.12,
+            vramFraction: 0.25,
+            minBytes: 4 * l1SliceBytes,
+            maxBytes: baseL1Slices * l1SliceBytes
+        )
+        let l1MaxSlices = min(baseL1Slices, max(4, l1VramBudget / l1SliceBytes))
         self.l1Pool = L1PageArrayPool(device: device, initialSlices: 4, maxSlices: l1MaxSlices)
         self.l0Store = L0AstcAtlasStore(device: device, expectedItemCount: 2048)
 
@@ -1130,13 +1163,14 @@ final class MediaDecodePipeline {
 
         let empty = TextureRef(kind: .none, uvRect: .zero, texOrSliceIndex: -1, texture: nil, pixelWidth: 0, pixelHeight: 0, isSRGBSource: false, firstLoadedAt: 0)
 
+        let l0Cell = l0Store?.cellPx ?? 128
         var baseRef = l0Ref ?? l1Ref ?? empty
         var hiRef = empty
-        var topBucket = l0Ref != nil ? (l0Store?.cellPx ?? 128) : 0
+        var topBucket = l0Ref != nil ? l0Cell : 0
 
-        if desiredBucket <= 128, let l0 = l0Ref {
+        if desiredBucket <= l0Cell, let l0 = l0Ref {
             baseRef = l0
-            topBucket = l0Store?.cellPx ?? 128
+            topBucket = l0Cell
         } else if desiredBucket <= 256 {
             if let l2 = l2Ref {
                 hiRef = l2
@@ -1576,11 +1610,14 @@ final class MediaDecodePipeline {
             enqueueSlowFallback(req: req, pKey: pKey, itemId: itemId, thumbPath: safeThumbPath, origPath: safeOrigPath, gen: gen)
             return
         }
-        if (isImageSeq || isPbrMaterial || isHdri360),
-           validSlowCachedThumbURL(itemId: itemId, maxPixel: req.bucketPx, sourcePath: safeOrigPath ?? safeThumbPath) == nil
-        {
-            enqueueSlowFallback(req: req, pKey: pKey, itemId: itemId, thumbPath: safeThumbPath, origPath: safeOrigPath, gen: gen)
-            return
+        if (isImageSeq || isPbrMaterial || isHdri360) {
+            let hdrWanted = self.enableHDRDecode && (isImageSeq || isHdri360)
+            let hasCached = (hdrWanted && validSlowCachedThumbURL(itemId: itemId, maxPixel: req.bucketPx, sourcePath: safeOrigPath ?? safeThumbPath, isHDR: true) != nil)
+                || (!hdrWanted && validSlowCachedThumbURL(itemId: itemId, maxPixel: req.bucketPx, sourcePath: safeOrigPath ?? safeThumbPath, isHDR: false) != nil)
+            if !hasCached {
+                enqueueSlowFallback(req: req, pKey: pKey, itemId: itemId, thumbPath: safeThumbPath, origPath: safeOrigPath, gen: gen)
+                return
+            }
         }
 
         let pick = chooseImageSourcePath(
@@ -1715,7 +1752,14 @@ final class MediaDecodePipeline {
                 }
             }
         }
-        if cgImg == nil, let cachedURL = validSlowCachedThumbURL(itemId: itemId, maxPixel: req.bucketPx, sourcePath: safeOrigPath ?? safeThumbPath) {
+        if cgImg == nil && hdrEnabled,
+           let cachedHDR = validSlowCachedThumbURL(itemId: itemId, maxPixel: req.bucketPx, sourcePath: safeOrigPath ?? safeThumbPath, isHDR: true),
+           let hdrImg = MediaImageDecoder.loadHDRCGImage(atPath: cachedHDR.path, maxPixelSize: req.bucketPx)
+        {
+            cgImg = hdrImg
+            decodedHDR = Self.isHDRCGImage(hdrImg)
+        }
+        if cgImg == nil, let cachedURL = validSlowCachedThumbURL(itemId: itemId, maxPixel: req.bucketPx, sourcePath: safeOrigPath ?? safeThumbPath, isHDR: false) {
             cgImg = MediaImageDecoder.loadCGImage(atPath: cachedURL.path, maxPixelSize: req.bucketPx)
         }
         if cgImg == nil, (origIsDataless || thumbIsDataless), let cloudPath = origPath ?? thumbPath {
@@ -1817,7 +1861,8 @@ final class MediaDecodePipeline {
                 dispatchReadyCallback(cb)
                 return
             }
-            stageL2Upload(req: req, pKey: pKey, itemId: itemId, image: img, isHDR: false, gen: gen, isSlowWorker: true)
+            let isHDR = self.enableHDRDecode && Self.isHDRCGImage(img)
+            stageL2Upload(req: req, pKey: pKey, itemId: itemId, image: img, isHDR: isHDR, gen: gen, isSlowWorker: true)
             return
         }
         finishDecodeFailure(pKey: pKey, gen: gen, isSlowWorker: true)
@@ -1902,7 +1947,7 @@ final class MediaDecodePipeline {
         dispatchReadyCallback(cb)
     }
 
-    // MARK: - 256-Sharded Slow Fallback Disk Cache (`STATE_DIR/thumbcache/slow/<shard2>/`, 512 MiB LRU + mtime check)
+    // MARK: - Per-Library 256-Sharded Slow Fallback Disk Cache (`STATE_DIR/thumbcache/slow/<libraryId>/<shard2>/`, 512 MiB LRU + mtime check)
 
     private static func shardHex(for itemId: String) -> String {
         var h: UInt64 = 1469598103934665603
@@ -1913,6 +1958,21 @@ final class MediaDecodePipeline {
         return String(format: "%02x", UInt8(h & 0xFF))
     }
 
+    private func resolvedSlowCacheLibraryFolder() -> String {
+        let (libId, libPath): (String, String) = lock.withLock { (boundLibraryId, boundLibPath) }
+        let trimmed = libId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.isSafeLibraryId(trimmed) {
+            return trimmed
+        }
+        if !libPath.isEmpty {
+            let fallback = TrovePaths.libraryKey(for: URL(fileURLWithPath: libPath))
+            if Self.isSafeLibraryId(fallback) {
+                return fallback
+            }
+        }
+        return "default"
+    }
+
     private static func fileMtimeNs(atPath path: String?) -> Int64 {
         guard let path, !path.isEmpty else { return 1 }
         var st = stat()
@@ -1920,19 +1980,28 @@ final class MediaDecodePipeline {
         return Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
     }
 
-    func diskCachedThumbURL(itemId: String, maxPixel: Int) -> URL? {
+    func diskCachedThumbURL(itemId: String, maxPixel: Int, isHDR: Bool = false) -> URL? {
         guard let root = slowCacheRootDir ?? diskCacheDir else { return nil }
+        let libFolder = resolvedSlowCacheLibraryFolder()
         let shard = Self.shardHex(for: itemId)
-        return root.appendingPathComponent(shard, isDirectory: true)
-            .appendingPathComponent("\(itemId)_\(maxPixel).png")
+        let fileName = isHDR ? "\(itemId)_\(maxPixel)_hdr.tiff" : "\(itemId)_\(maxPixel).png"
+        return root
+            .appendingPathComponent(libFolder, isDirectory: true)
+            .appendingPathComponent(shard, isDirectory: true)
+            .appendingPathComponent(fileName)
     }
 
-    private func validSlowCachedThumbURL(itemId: String, maxPixel: Int, sourcePath: String?) -> URL? {
-        guard let cachedURL = diskCachedThumbURL(itemId: itemId, maxPixel: maxPixel),
+    private func validSlowCachedThumbURL(
+        itemId: String,
+        maxPixel: Int,
+        sourcePath: String?,
+        isHDR: Bool = false
+    ) -> URL? {
+        guard let cachedURL = diskCachedThumbURL(itemId: itemId, maxPixel: maxPixel, isHDR: isHDR),
               FileManager.default.fileExists(atPath: cachedURL.path)
         else { return nil }
 
-        // Validate cached PNG is not older than source file's mtime
+        // Validate cached thumbnail is not older than source file's mtime
         if let src = sourcePath, !src.isEmpty {
             var srcSt = stat()
             var cacheSt = stat()
@@ -1948,12 +2017,23 @@ final class MediaDecodePipeline {
         return cachedURL
     }
 
+    private func cacheSlowThumb(image: CGImage, itemId: String?, maxPixel: Int) {
+        guard let itemId else { return }
+        let hdr = Self.isHDRCGImage(image)
+        if let cachedURL = diskCachedThumbURL(itemId: itemId, maxPixel: maxPixel, isHDR: hdr) {
+            writeDiskThumb(image: image, to: cachedURL)
+        }
+    }
+
     private func writeDiskThumb(image: CGImage, to url: URL) {
         let dir = url.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else { return }
+        let uti: CFString = url.pathExtension.lowercased() == "tiff"
+            ? ("public.tiff" as CFString)
+            : ("public.png" as CFString)
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, uti, 1, nil) else { return }
         CGImageDestinationAddImage(dest, image, nil)
         CGImageDestinationFinalize(dest)
 
@@ -2357,11 +2437,26 @@ final class MediaDecodePipeline {
             return nil
         }
 
-        // 1. Check 256-sharded mtime-validated slow disk cache first
-        if let itemId, let cachedURL = validSlowCachedThumbURL(itemId: itemId, maxPixel: maxPixel, sourcePath: targetPath),
-           let cachedImg = MediaImageDecoder.loadCGImage(atPath: cachedURL.path, maxPixelSize: maxPixel)
-        {
-            return cachedImg
+        // 1. Check per-library 256-sharded mtime-validated slow disk cache first (HDR TIFF preferred when HDR enabled)
+        let hdrEnabled = self.enableHDRDecode
+        let isLivePhoto = (compoundKind == .livePhoto) || ((traits.rawValue & Self.traitLivePhoto) != 0)
+        let isImageSequence = (compoundKind == .imageSequence) || ((traits.rawValue & Self.traitImageSequence) != 0)
+        let isHdri360 = ((traits.rawValue & Self.traitHdri360) != 0) || ext == "hdr"
+        let mayProduceHDR = hdrEnabled && (isLivePhoto || isImageSequence || isHdri360 || Self.isCandidateHDRPath(targetPath))
+
+        if let itemId {
+            if hdrEnabled,
+               let cachedHDR = validSlowCachedThumbURL(itemId: itemId, maxPixel: maxPixel, sourcePath: targetPath, isHDR: true),
+               let cachedHDRImg = MediaImageDecoder.loadHDRCGImage(atPath: cachedHDR.path, maxPixelSize: maxPixel)
+            {
+                return cachedHDRImg
+            }
+            if !mayProduceHDR,
+               let cachedURL = validSlowCachedThumbURL(itemId: itemId, maxPixel: maxPixel, sourcePath: targetPath, isHDR: false),
+               let cachedImg = MediaImageDecoder.loadCGImage(atPath: cachedURL.path, maxPixelSize: maxPixel)
+            {
+                return cachedImg
+            }
         }
 
         // Download-storm Gate 3: NEVER decode video/SVG/font/audio/QuickLook content from an SF_DATALESS file.
@@ -2369,8 +2464,7 @@ final class MediaDecodePipeline {
             return ICloudPlatformService.nonMaterializingQuickLookThumbnail(atPath: targetPath, maxPixelSize: min(512, maxPixel))
         }
 
-        // 1b. Phase 2 Live Photo still-frame priority cover (decode HEIC/JPG/DNG still before companion MOV)
-        let isLivePhoto = (compoundKind == .livePhoto) || ((traits.rawValue & Self.traitLivePhoto) != 0)
+        // 1b. Phase 2 Live Photo still-frame priority cover (decode HEIC/JPG/DNG still before companion MOV; preserves HDR)
         if isLivePhoto {
             let members = resolveCompoundMembers(itemIdx: itemIdx, itemId: itemId)
             let memberPairs: [(role: String, path: String)] = members.compactMap { m in
@@ -2380,17 +2474,15 @@ final class MediaDecodePipeline {
             if let img = MediaImageDecoder.decodeLivePhotoStillCoverCGImage(
                 primaryPath: resolvedOrig ?? targetPath,
                 memberPaths: memberPairs,
-                maxPixelSize: maxPixel
+                maxPixelSize: maxPixel,
+                preferHDR: hdrEnabled
             ) {
-                if let itemId, let cachedURL = diskCachedThumbURL(itemId: itemId, maxPixel: maxPixel) {
-                    writeDiskThumb(image: img, to: cachedURL)
-                }
+                cacheSlowThumb(image: img, itemId: itemId, maxPixel: maxPixel)
                 return img
             }
         }
 
-        // 1c. Phase 2 Image Sequence first/middle frame cover (promotes middle frame if frame 0 is black fade-in)
-        let isImageSequence = (compoundKind == .imageSequence) || ((traits.rawValue & Self.traitImageSequence) != 0)
+        // 1c. Phase 2 Image Sequence first/middle frame cover (promotes middle frame if frame 0 is black fade-in; preserves HDR)
         if isImageSequence {
             let members = resolveCompoundMembers(itemIdx: itemIdx, itemId: itemId)
             let orderedFrames: [String] = members
@@ -2405,11 +2497,10 @@ final class MediaDecodePipeline {
             let frameCandidates = orderedFrames.isEmpty ? [targetPath] : orderedFrames
             if let img = MediaImageDecoder.decodeImageSequenceCoverCGImage(
                 framePaths: frameCandidates,
-                maxPixelSize: maxPixel
+                maxPixelSize: maxPixel,
+                preferHDR: hdrEnabled
             ) {
-                if let itemId, let cachedURL = diskCachedThumbURL(itemId: itemId, maxPixel: maxPixel) {
-                    writeDiskThumb(image: img, to: cachedURL)
-                }
+                cacheSlowThumb(image: img, itemId: itemId, maxPixel: maxPixel)
                 return img
             }
         }
@@ -2481,29 +2572,30 @@ final class MediaDecodePipeline {
         }
 
         // 1h. Phase 3 360° HDRI ACES Filmic rectilinear viewport cover (0 live Metal views on wall)
-        let isHdri360 = ((traits.rawValue & Self.traitHdri360) != 0) || ext == "hdr"
         if isHdri360 {
+            if hdrEnabled && ext == "exr",
+               let hdrImg = MediaImageDecoder.loadHDRCGImage(atPath: targetPath, maxPixelSize: max(256, min(1024, maxPixel)))
+            {
+                cacheSlowThumb(image: hdrImg, itemId: itemId, maxPixel: maxPixel)
+                return hdrImg
+            }
             if let img = AICoreMLSupport.renderHDRI360Snapshots(
                 url: URL(fileURLWithPath: targetPath),
                 size: max(256, min(512, maxPixel)),
                 aiIndexingAllowed: true
             ).first {
-                if let itemId, let cachedURL = diskCachedThumbURL(itemId: itemId, maxPixel: maxPixel) {
-                    writeDiskThumb(image: img, to: cachedURL)
-                }
+                cacheSlowThumb(image: img, itemId: itemId, maxPixel: maxPixel)
                 return img
             }
         }
 
-        // 2. Video poster with brightness-variance black-frame avoidance
+        // 2. Video poster with brightness-variance black-frame avoidance (including native MKV/WebM VideoToolbox)
         let isInteractiveMotion = (traits.rawValue & Self.traitInteractiveMotion) != 0
         let isVid = (!isInteractiveMotion && !Self.nonVisualNoQuickLookExts.contains(ext))
             && (assetDomain == .motionVideo || mediaKind == MediaKind.video.rawValue || TroveFormat.isVideoExt(ext))
         if isVid {
             if let img = MediaImageDecoder.decodeVideoPoster(atPath: targetPath, maxPixelSize: maxPixel) {
-                if let itemId, let cachedURL = diskCachedThumbURL(itemId: itemId, maxPixel: maxPixel) {
-                    writeDiskThumb(image: img, to: cachedURL)
-                }
+                cacheSlowThumb(image: img, itemId: itemId, maxPixel: maxPixel)
                 return img
             }
         }

@@ -261,7 +261,7 @@ struct SidebarView: View {
         .onAppear {
             loadPinnedFavoritesForCurrentLibrary()
         }
-        .onChange(of: appState.libraryPath) { _, _ in
+        .troveOnChange(of: appState.libraryPath) { _, _ in
             tagFilterText = ""
             loadPinnedFavoritesForCurrentLibrary()
         }
@@ -499,19 +499,33 @@ struct SidebarView: View {
                     ) {
                         selectScope(.people)
                     }
-                    sidebarRow(
-                        TroveL10n.t("scope.moodboards", fallback: "情绪板"),
+                    SidebarItemDropTargetRow(
+                        title: TroveL10n.t("scope.moodboards", fallback: "情绪板"),
                         icon: "rectangle.3.group",
                         count: appState.extendedMeta.doc.moodboards.count,
                         iconTint: .pink,
-                        tag: .moodboards
+                        scope: .moodboards,
+                        appState: appState,
+                        animationsEnabled: animationsEnabled,
+                        onSelect: { selectScope(.moodboards) },
+                        onDropItemIds: { ids in
+                            _ = appState.addItemIdsToMoodboard(ids, boardId: appState.activeMoodboardId)
+                        }
                     )
-                    sidebarRow(
-                        appState.trashScopeTitle,
+                    SidebarItemDropTargetRow(
+                        title: appState.trashScopeTitle,
                         icon: appState.trashScopeSymbol,
                         count: appState.deletedCount,
                         iconTint: appState.isInPlaceLibrary ? .teal : Color.red.opacity(0.82),
-                        tag: .trash
+                        scope: .trash,
+                        appState: appState,
+                        animationsEnabled: animationsEnabled,
+                        canAcceptItemDrop: appState.scope != .trash,
+                        onSelect: { selectScope(.trash) },
+                        onDropItemIds: { ids in
+                            guard appState.scope != .trash else { return }
+                            appState.moveItemIdsToTrash(ids)
+                        }
                     )
                     .help(
                         appState.isInPlaceLibrary
@@ -560,22 +574,47 @@ struct SidebarView: View {
                 if expPinned {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(activePinnedFolders) { f in
-                            sidebarRow(
-                                f.name,
+                            SidebarItemDropTargetRow(
+                                title: f.name,
                                 icon: f.isPhysicalFS ? "folder" : "pin.fill",
                                 count: f.count,
                                 iconTint: TroveFormat.colorFromName(appState.effectiveFolderColor(folderId: f.id, fallback: nil)) ?? .orange,
-                                tag: .folder(f.id)
+                                scope: .folder(f.id),
+                                appState: appState,
+                                animationsEnabled: animationsEnabled,
+                                canAcceptItemDrop: !f.isPhysicalFS,
+                                blockedItemDropToast: f.isPhysicalFS
+                                    ? TroveL10n.t("sidebar.drop.err_physical_item", fallback: "物理磁盘目录为只读镜像，如需多归类请拖入「虚拟合集」")
+                                    : nil,
+                                onSelect: { selectScope(.folder(f.id)) },
+                                onDropItemIds: { ids in
+                                    appState.addItems(ids: ids, toFolder: f.id)
+                                },
+                                onDropFileURLs: { urls in
+                                    appState.importExternalURLs(urls, targetFolderId: f.id)
+                                }
                             )
                             .contextMenu {
                                 Button(TroveL10n.t("sidebar.action.unpin", fallback: "取消置顶")) { togglePinFolder(f.id) }
                             }
                         }
                         ForEach(activePinnedTags) { t in
-                            sidebarRow(t.name, icon: "number", count: t.count, iconTint: .orange, tag: .tag(t.name))
-                                .contextMenu {
-                                    Button(TroveL10n.t("sidebar.action.unpin", fallback: "取消置顶")) { togglePinTag(t.name) }
+                            SidebarItemDropTargetRow(
+                                title: t.name,
+                                icon: "number",
+                                count: t.count,
+                                iconTint: .orange,
+                                scope: .tag(t.name),
+                                appState: appState,
+                                animationsEnabled: animationsEnabled,
+                                onSelect: { selectScope(.tag(t.name)) },
+                                onDropItemIds: { ids in
+                                    appState.appendTags([t.name], toItemIds: ids)
                                 }
+                            )
+                            .contextMenu {
+                                Button(TroveL10n.t("sidebar.action.unpin", fallback: "取消置顶")) { togglePinTag(t.name) }
+                            }
                         }
                     }
                     .transition(.opacity)
@@ -1086,10 +1125,22 @@ struct SidebarView: View {
                         sidebarEmptyPlaceholder(TroveL10n.t("sidebar.tags.empty_filter", fallback: "无匹配标签"))
                     } else {
                         ForEach(filteredTags) { t in
-                            sidebarRow(t.name, icon: "number", count: t.count, iconTint: .teal, tag: .tag(t.name))
-                                .contextMenu {
-                                    tagContextMenu(tagName: t.name)
+                            SidebarItemDropTargetRow(
+                                title: t.name,
+                                icon: "number",
+                                count: t.count,
+                                iconTint: .teal,
+                                scope: .tag(t.name),
+                                appState: appState,
+                                animationsEnabled: animationsEnabled,
+                                onSelect: { selectScope(.tag(t.name)) },
+                                onDropItemIds: { ids in
+                                    appState.appendTags([t.name], toItemIds: ids)
                                 }
+                            )
+                            .contextMenu {
+                                tagContextMenu(tagName: t.name)
+                            }
                         }
                     }
 
@@ -1451,17 +1502,20 @@ private struct SidebarTagGroupRow: View {
                             .padding(.vertical, 3)
                     } else {
                         ForEach(group.tags, id: \.self) { tagName in
-                            SidebarItemRow(
+                            SidebarItemDropTargetRow(
                                 title: tagName,
                                 icon: "number",
                                 count: appState.summary.tagCountByLower[tagName.lowercased()],
                                 iconTint: TroveFormat.colorFromName(group.color) ?? Color.teal,
-                                isSelected: appState.scope == .tag(tagName),
+                                scope: .tag(tagName),
                                 leadingPadding: 24,
-                                animationsEnabled: animationsEnabled
-                            ) {
-                                appState.setScope(.tag(tagName))
-                            }
+                                appState: appState,
+                                animationsEnabled: animationsEnabled,
+                                onSelect: { appState.setScope(.tag(tagName)) },
+                                onDropItemIds: { ids in
+                                    appState.appendTags([tagName], toItemIds: ids)
+                                }
+                            )
                             .contextMenu {
                                 let isEx = appState.filters.excludedTags.contains(tagName)
                                 Button(TroveL10n.t("sidebar.tag.filter", fallback: "按此标签筛选")) { appState.setScope(.tag(tagName)) }
@@ -1587,7 +1641,7 @@ private struct FolderTreeRow: View {
                 }
             }
         }
-        .onChange(of: isExpanded) { _, next in
+        .troveOnChange(of: isExpanded) { _, next in
             if appState.shouldPersistUserPreferences {
                 UserDefaults.standard.set(next, forKey: expandDefaultsKey)
             }
@@ -2317,7 +2371,132 @@ private struct FolderTreeRow: View {
     }
 }
 
-// MARK: - Droppable Root Rows & People Row
+// MARK: - Droppable Root Rows, Item Drop Target Rows & People Row
+
+private struct SidebarItemDropTargetRow: View {
+    private static let itemIdType = UTType(exportedAs: "com.trove.item-id")
+
+    let title: String
+    let icon: String
+    let count: Int?
+    var iconTint: Color? = nil
+    let scope: SidebarScope
+    var leadingPadding: CGFloat = 8
+    @ObservedObject var appState: AppState
+    let animationsEnabled: Bool
+    var canAcceptItemDrop: Bool = true
+    var blockedItemDropToast: String? = nil
+    let onSelect: () -> Void
+    let onDropItemIds: ([String]) -> Void
+    var onDropFileURLs: (([URL]) -> Void)? = nil
+
+    @ViewState private var isDropTargeted = false
+
+    private var dropTypes: [UTType] {
+        onDropFileURLs != nil ? [Self.itemIdType, .fileURL, .folder] : [Self.itemIdType]
+    }
+
+    var body: some View {
+        SidebarItemRow(
+            title: title,
+            icon: icon,
+            count: count,
+            iconTint: iconTint,
+            isSelected: appState.scope == scope,
+            isDropTargeted: isDropTargeted && appState.isWritable && (canAcceptItemDrop || onDropFileURLs != nil),
+            leadingPadding: leadingPadding,
+            animationsEnabled: animationsEnabled,
+            action: onSelect
+        )
+        .onDrop(of: dropTypes, isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers: providers)
+        }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        guard !PrivacyVaultController.shared.isPrivacyShieldActive else { return false }
+        let itemProviders = providers.filter {
+            $0.hasItemConformingToTypeIdentifier("com.trove.item-id")
+        }
+        if !itemProviders.isEmpty {
+            guard appState.isWritable else {
+                appState.showToast(appState.readOnlyReasonMessage, severity: .warning)
+                return false
+            }
+            guard canAcceptItemDrop else {
+                if let msg = blockedItemDropToast {
+                    appState.showToast(msg)
+                }
+                return false
+            }
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var foundIds: [String] = []
+            for p in itemProviders {
+                group.enter()
+                p.loadDataRepresentation(forTypeIdentifier: "com.trove.item-id") { data, _ in
+                    if let data, let id = String(data: data, encoding: .utf8), !id.isEmpty {
+                        lock.lock()
+                        foundIds.append(id)
+                        lock.unlock()
+                    }
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                if !foundIds.isEmpty {
+                    onDropItemIds(foundIds)
+                }
+            }
+            return true
+        }
+
+        if let onDropFileURLs {
+            let fileProviders = providers.filter {
+                $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+                    || $0.hasItemConformingToTypeIdentifier(UTType.folder.identifier)
+            }
+            if !fileProviders.isEmpty {
+                guard appState.isWritable else {
+                    appState.showToast(appState.readOnlyReasonMessage, severity: .warning)
+                    return false
+                }
+                let group = DispatchGroup()
+                let lock = NSLock()
+                var droppedURLs: [URL] = []
+                for p in fileProviders {
+                    let typeId = p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+                        ? UTType.fileURL.identifier
+                        : UTType.folder.identifier
+                    group.enter()
+                    p.loadItem(forTypeIdentifier: typeId, options: nil) { item, _ in
+                        var resolved: URL?
+                        if let url = item as? URL {
+                            resolved = url
+                        } else if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
+                            resolved = URL(string: str)
+                        } else if let str = item as? String {
+                            resolved = URL(string: str)
+                        }
+                        if let resolved, resolved.isFileURL {
+                            lock.lock()
+                            droppedURLs.append(resolved)
+                            lock.unlock()
+                        }
+                        group.leave()
+                    }
+                }
+                group.notify(queue: .main) {
+                    if !droppedURLs.isEmpty {
+                        onDropFileURLs(droppedURLs)
+                    }
+                }
+                return true
+            }
+        }
+        return false
+    }
+}
 
 private struct SidebarDroppableRootRow: View {
     let title: String
@@ -2941,8 +3120,32 @@ private struct SidebarOrganizeSectionView: View {
                     row(TroveL10n.t("scope.unfiled", fallback: "未分类"), icon: "tray", count: appState.unfiledCount, iconTint: .teal, tag: .unfiled)
                         .help(TroveL10n.t("sidebar.unfiled.help", fallback: "全部尚未归入任何文件夹的素材"))
                     row(TroveL10n.t("scope.untagged", fallback: "无标签"), icon: "tag.slash", count: appState.untaggedCount, iconTint: .orange, tag: .untagged)
-                    row(TroveL10n.t("scope.pick", fallback: "精选"), icon: "checkmark.circle", count: appState.extendedMeta.triagePickIds.count, iconTint: .green, tag: .triagePick)
-                    row(TroveL10n.t("scope.reject", fallback: "淘汰"), icon: "xmark.circle", count: appState.extendedMeta.triageRejectIds.count, iconTint: .red, tag: .triageReject)
+                    SidebarItemDropTargetRow(
+                        title: TroveL10n.t("scope.pick", fallback: "精选"),
+                        icon: "checkmark.circle",
+                        count: appState.extendedMeta.triagePickIds.count,
+                        iconTint: .green,
+                        scope: .triagePick,
+                        appState: appState,
+                        animationsEnabled: animationsEnabled,
+                        onSelect: { onSelectScope(.triagePick) },
+                        onDropItemIds: { ids in
+                            appState.setTriage(.pick, forItemIds: ids)
+                        }
+                    )
+                    SidebarItemDropTargetRow(
+                        title: TroveL10n.t("scope.reject", fallback: "淘汰"),
+                        icon: "xmark.circle",
+                        count: appState.extendedMeta.triageRejectIds.count,
+                        iconTint: .red,
+                        scope: .triageReject,
+                        appState: appState,
+                        animationsEnabled: animationsEnabled,
+                        onSelect: { onSelectScope(.triageReject) },
+                        onDropItemIds: { ids in
+                            appState.setTriage(.reject, forItemIds: ids)
+                        }
+                    )
                     row(TroveL10n.t("scope.stacks", fallback: "叠放组"), icon: "square.stack.3d.up", count: appState.extendedMeta.doc.stacks.count, iconTint: .purple, tag: .stacks)
 
                     if appState.cloudOnlyCount > 0 || appState.scope == .cloudOnly {

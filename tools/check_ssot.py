@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import plistlib
 import re
 import shutil
 import subprocess
@@ -27,6 +28,13 @@ import sync_version  # noqa: E402
 
 C_ABI_BUDGET_MIN, C_ABI_BUDGET_MAX = 67, 78
 APP_WARN_MIB = 25.0
+EXPECTED_MIN_SITE_ADAPTERS = 21
+EXPECTED_NS_SERVICES = (
+    "collectToTrove",
+    "collectFilesToTrove",
+    "collectURLToTrove",
+    "clipTextToTrove",
+)
 
 FFI_HEADER = ROOT / "trove-rs" / "crates" / "trove-ffi" / "include" / "trove_ffi.h"
 SWIFT_FFI_HEADER = ROOT / "native" / "TroveMac" / "Sources" / "CTroveFFI" / "include" / "trove_ffi.h"
@@ -42,6 +50,8 @@ SWIFT_VERIFY_DIR = ROOT / "native" / "TroveMac" / "Verify"
 SWIFT_RES_DIRS = (ROOT / "native" / "TroveMac" / "Resources", SWIFT_PROD_DIR / "Resources")
 EXT_DIR = ROOT / "extension"
 EXT_MANIFEST = EXT_DIR / "manifest.json"
+RAYCAST_DIR = ROOT / "integrations" / "raycast"
+RAYCAST_PKG = RAYCAST_DIR / "package.json"
 DEFAULT_APP = ROOT / "dist" / "TroveNative.app"
 
 VERIFY_FORBIDDEN_SYMBOLS = (
@@ -308,6 +318,13 @@ def inspect_extension() -> dict[str, Any]:
     if bg and not (EXT_DIR / bg).is_file():
         missing.append(bg)
     site_files = sorted((EXT_DIR / "sites").glob("*.js")) if (EXT_DIR / "sites").is_dir() else []
+    registered_sites = {
+        js
+        for cs in m.get("content_scripts", [])
+        for js in cs.get("js", [])
+        if isinstance(js, str) and js.startswith("sites/") and js.endswith(".js")
+    }
+    unregistered_sites = sorted(f"sites/{p.name}" for p in site_files if f"sites/{p.name}" not in registered_sites)
     locale_counts: dict[str, int] = {}
     locale_sets: dict[str, set[str]] = {}
     locale_errors: list[str] = []
@@ -335,12 +352,92 @@ def inspect_extension() -> dict[str, Any]:
         "defaultLocale": m.get("default_locale"),
         "commandsCount": len(m.get("commands") or {}),
         "siteAdapterCount": len(site_files),
+        "expectedMinSiteAdapters": EXPECTED_MIN_SITE_ADAPTERS,
         "siteAdapters": [p.stem for p in site_files],
+        "unregisteredSiteAdapters": unregistered_sites,
         "missingFiles": missing,
         "locales": locale_counts,
         "localeErrors": locale_errors,
         "localeMissingKeys": locale_missing,
     }
+
+
+def inspect_raycast_extension() -> dict[str, Any]:
+    if not RAYCAST_PKG.is_file():
+        return {"present": False}
+    try:
+        pkg = json.loads(RAYCAST_PKG.read_text(encoding="utf-8"))
+        if not isinstance(pkg, dict):
+            return {"present": True, "valid": False, "error": "package.json is not a JSON object"}
+    except Exception as exc:
+        return {"present": True, "valid": False, "error": str(exc)}
+
+    commands = pkg.get("commands") if isinstance(pkg.get("commands"), list) else []
+    missing_entries: list[str] = []
+    cmd_names: list[str] = []
+    for cmd in commands:
+        if not isinstance(cmd, dict) or not isinstance(cmd.get("name"), str) or not cmd["name"].strip():
+            missing_entries.append("<invalid-command-entry>")
+            continue
+        cname = cmd["name"].strip()
+        cmd_names.append(cname)
+        if not any((RAYCAST_DIR / "src" / f"{cname}{ext}").is_file() for ext in (".tsx", ".ts", ".jsx", ".js")):
+            missing_entries.append(f"src/{cname}.tsx")
+
+    icon = pkg.get("icon")
+    if isinstance(icon, str) and icon.strip() and not (RAYCAST_DIR / "assets" / icon.strip()).is_file():
+        missing_entries.append(f"assets/{icon.strip()}")
+
+    deps = pkg.get("dependencies") if isinstance(pkg.get("dependencies"), dict) else {}
+    unexpected_deps = sorted(k for k in deps if k != "@raycast/api")
+    return {
+        "present": True,
+        "valid": True,
+        "name": pkg.get("name"),
+        "commandsCount": len(cmd_names),
+        "commands": cmd_names,
+        "missingFiles": missing_entries,
+        "unexpectedRuntimeDeps": unexpected_deps,
+    }
+
+
+def _inspect_macho_archs(bin_path: Path) -> list[str]:
+    if bin_path.is_file() and shutil.which("lipo"):
+        p = subprocess.run(["lipo", "-archs", str(bin_path)], capture_output=True, text=True)
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.strip().split()
+    return []
+
+
+def _inspect_macho_binary(bin_path: Path) -> tuple[list[str], list[str]]:
+    verify_hits: list[str] = []
+    if bin_path.is_file() and shutil.which("nm"):
+        # Inspect all Mach-O slices (-arch all covers thin arm64, thin x86_64, and fat binaries).
+        p_nm = subprocess.run(["nm", "-arch", "all", str(bin_path)], capture_output=True, text=True)
+        sym_dump = (
+            p_nm.stdout
+            if p_nm.returncode == 0
+            else (subprocess.run(["nm", str(bin_path)], capture_output=True, text=True).stdout or "")
+        )
+        verify_hits = [tok for tok in VERIFY_FORBIDDEN_SYMBOLS if tok in sym_dump]
+
+    non_sys: list[str] = []
+    if bin_path.is_file() and shutil.which("otool"):
+        p = subprocess.run(["otool", "-arch", "all", "-L", str(bin_path)], capture_output=True, text=True)
+        if p.returncode != 0:
+            p = subprocess.run(["otool", "-L", str(bin_path)], capture_output=True, text=True)
+        if p.returncode == 0:
+            seen_non_sys: set[str] = set()
+            for ln in p.stdout.splitlines():
+                stripped = ln.strip()
+                if not stripped or stripped.endswith(":"):
+                    continue
+                lib = stripped.split(" (")[0].strip()
+                if lib and not lib.startswith(("/System/Library/Frameworks/", "/usr/lib/", "@rpath/libswift")):
+                    if lib not in seen_non_sys:
+                        seen_non_sys.add(lib)
+                        non_sys.append(lib)
+    return verify_hits, non_sys
 
 
 def inspect_app_bundle(app_path: Path, max_mib: float | None = None) -> dict[str, Any]:
@@ -358,33 +455,79 @@ def inspect_app_bundle(app_path: Path, max_mib: float | None = None) -> dict[str
         else round(sum(p.stat().st_size for p in app_path.rglob("*") if p.is_file() and not p.is_symlink()) / (1024.0 * 1024.0), 2)
     )
 
-    exe = app_path / "Contents" / "MacOS" / "TroveNative"
-    verify_hits: list[str] = []
-    if exe.is_file() and shutil.which("nm"):
-        # Single `nm` invocation covers both defined and undefined (U) symbols.
-        sym_dump = subprocess.run(["nm", str(exe)], capture_output=True, text=True).stdout or ""
-        verify_hits = [tok for tok in VERIFY_FORBIDDEN_SYMBOLS if tok in sym_dump]
+    macos_dir = app_path / "Contents" / "MacOS"
+    exe = macos_dir / "TroveNative"
+    cli = macos_dir / "trove"
+    exe_archs = _inspect_macho_archs(exe)
+    verify_hits, non_sys = _inspect_macho_binary(exe)
 
-    non_sys: list[str] = []
-    if exe.is_file() and shutil.which("otool"):
-        p = subprocess.run(["otool", "-L", str(exe)], capture_output=True, text=True)
-        if p.returncode == 0:
-            for ln in p.stdout.splitlines()[1:]:
-                lib = ln.strip().split(" (")[0].strip()
-                if lib and not lib.startswith(("/System/Library/Frameworks/", "/usr/lib/", "@rpath/libswift")):
-                    non_sys.append(lib)
+    cli_present = cli.is_file()
+    cli_archs = _inspect_macho_archs(cli) if cli_present else []
+    cli_size_mib = round(cli.stat().st_size / (1024.0 * 1024.0), 2) if cli_present else 0.0
+    cli_verify_hits, cli_non_sys = _inspect_macho_binary(cli) if cli_present else ([], [])
+
+    # Also guard any other executable in Contents/MacOS/ so no extra companion leaks symbols or non-system dylibs.
+    extra_verify_hits: dict[str, list[str]] = {}
+    extra_non_sys: dict[str, list[str]] = {}
+    macos_bins: list[str] = []
+    if macos_dir.is_dir():
+        for cand in sorted(macos_dir.iterdir()):
+            if not cand.is_file():
+                continue
+            macos_bins.append(cand.name)
+            if cand.name in ("TroveNative", "trove"):
+                continue
+            ev, en = _inspect_macho_binary(cand)
+            if ev:
+                extra_verify_hits[cand.name] = ev
+            if en:
+                extra_non_sys[cand.name] = en
+
+    plist_path = app_path / "Contents" / "Info.plist"
+    ns_services_msgs: list[str] = []
+    min_os_ver: str | None = None
+    plist_error: str | None = None
+    if plist_path.is_file():
+        try:
+            with plist_path.open("rb") as pf:
+                plist_doc = plistlib.load(pf)
+            if isinstance(plist_doc, dict):
+                raw_min_os = plist_doc.get("LSMinimumSystemVersion")
+                if isinstance(raw_min_os, str) and raw_min_os.strip():
+                    min_os_ver = raw_min_os.strip()
+            raw_services = plist_doc.get("NSServices") if isinstance(plist_doc, dict) else None
+            if isinstance(raw_services, list):
+                for entry in raw_services:
+                    if isinstance(entry, dict) and isinstance(entry.get("NSMessage"), str):
+                        ns_services_msgs.append(entry["NSMessage"])
+        except Exception as exc:
+            plist_error = str(exc)
+    missing_ns_services = [s for s in EXPECTED_NS_SERVICES if s not in ns_services_msgs]
 
     res_dir = app_path / "Contents" / "Resources"
     return {
         "present": True,
         "path": str(app_path),
+        "archs": exe_archs,
+        "minimumSystemVersion": min_os_ver,
         "sizeMiB": size_mib,
         "warnMiB": APP_WARN_MIB,
         "maxMiB": max_mib,
         "exceedsWarn": size_mib > APP_WARN_MIB,
         "exceedsMax": bool(max_mib is not None and size_mib > max_mib),
+        "macosBinaries": macos_bins,
         "verifySymbolsLeaked": verify_hits,
         "nonSystemDylibs": non_sys,
+        "bundledCliPresent": cli_present,
+        "bundledCliArchs": cli_archs,
+        "bundledCliSizeMiB": cli_size_mib,
+        "bundledCliVerifySymbolsLeaked": cli_verify_hits,
+        "bundledCliNonSystemDylibs": cli_non_sys,
+        "extraBinVerifySymbolsLeaked": extra_verify_hits,
+        "extraBinNonSystemDylibs": extra_non_sys,
+        "infoPlistError": plist_error,
+        "nsServicesMessages": ns_services_msgs,
+        "missingNsServices": missing_ns_services,
         "hasPrecompiledMetallib": any((res_dir / n).is_file() for n in ("TroveWall.metallib", "default.metallib")),
         "bundledLproj": sorted(p.name for p in res_dir.glob("*.lproj") if p.is_dir()) if res_dir.is_dir() else [],
     }
@@ -404,7 +547,7 @@ def main(argv: list[str]) -> int:
         ap.error("--skip-app 与 --require-app 不能同时使用")
 
     c_abi, actions, taxonomy = inspect_c_abi(), inspect_rust_actions(), inspect_taxonomy_ssot()
-    swift, ext = inspect_swift(), inspect_extension()
+    swift, ext, raycast = inspect_swift(), inspect_extension(), inspect_raycast_extension()
     ver, ver_src, ver_diffs, ver_targets = sync_version.check_or_sync(source="auto", check=True)
     app_path = Path(args.app)
     app: dict[str, Any] = (
@@ -437,10 +580,21 @@ def main(argv: list[str]) -> int:
         errors.append(f"extension/manifest.json 无效: {ext.get('error')}")
     if ext.get("missingFiles"):
         errors.append(f"extension/manifest.json 引用了缺失文件: {ext['missingFiles']}")
+    if ext.get("unregisteredSiteAdapters"):
+        errors.append(f"extension/sites/ 存在未在 manifest.json 注册的站点适配器: {ext['unregisteredSiteAdapters']}")
+    if ext.get("manifestValid") and ext.get("siteAdapterCount", 0) < EXPECTED_MIN_SITE_ADAPTERS:
+        errors.append(f"extension/sites/ 站点适配器数量 {ext.get('siteAdapterCount', 0)} < 预期基线 {EXPECTED_MIN_SITE_ADAPTERS}")
     if ext.get("localeErrors"):
         errors.append(f"extension/_locales 无效: {ext['localeErrors']}")
     if ext.get("localeMissingKeys"):
         errors.append(f"extension/_locales 存在缺失键: {list(ext['localeMissingKeys'].keys())}")
+    if raycast.get("present"):
+        if not raycast.get("valid"):
+            errors.append(f"integrations/raycast/package.json 无效: {raycast.get('error')}")
+        if raycast.get("missingFiles"):
+            errors.append(f"integrations/raycast 缺失声明文件: {raycast['missingFiles']}")
+        if raycast.get("unexpectedRuntimeDeps"):
+            errors.append(f"integrations/raycast 引入了非轻量运行时依赖（仅允许 @raycast/api）: {raycast['unexpectedRuntimeDeps']}")
     if ver_diffs:
         errors.append("版本不一致: " + "; ".join(ver_diffs))
 
@@ -453,6 +607,18 @@ def main(argv: list[str]) -> int:
             errors.append(f"生产二进制泄漏验证符号: {app['verifySymbolsLeaked']}")
         if app["nonSystemDylibs"]:
             errors.append(f"生产二进制链接了非系统库: {app['nonSystemDylibs']}")
+        if app["bundledCliVerifySymbolsLeaked"]:
+            errors.append(f"内置伴生 CLI (Contents/MacOS/trove) 泄漏验证符号: {app['bundledCliVerifySymbolsLeaked']}")
+        if app["bundledCliNonSystemDylibs"]:
+            errors.append(f"内置伴生 CLI (Contents/MacOS/trove) 链接了非系统库: {app['bundledCliNonSystemDylibs']}")
+        if app["extraBinVerifySymbolsLeaked"]:
+            errors.append(f"Contents/MacOS 附加二进制泄漏验证符号: {app['extraBinVerifySymbolsLeaked']}")
+        if app["extraBinNonSystemDylibs"]:
+            errors.append(f"Contents/MacOS 附加二进制链接了非系统库: {app['extraBinNonSystemDylibs']}")
+        if app["infoPlistError"]:
+            errors.append(f"Contents/Info.plist 解析失败: {app['infoPlistError']}")
+        elif app["missingNsServices"]:
+            errors.append(f"Contents/Info.plist 缺少 NSServices 声明: {app['missingNsServices']}")
     elif args.require_app:
         errors.append(f"未找到待验证的 App 包体: {app['path']}")
 
@@ -463,6 +629,7 @@ def main(argv: list[str]) -> int:
         "taxonomy": taxonomy,
         "swift": swift,
         "extension": ext,
+        "raycast": raycast,
         "app": app,
         "warnings": warnings,
         "errors": errors,
@@ -481,9 +648,16 @@ def main(argv: list[str]) -> int:
         if swift["lprojLocalizations"]:
             print(f"本地化资源   : {swift['lprojLocalizations']}")
         print(f"浏览器扩展   : v{ext.get('version', '?')} / {ext.get('siteAdapterCount', 0)} 个站点适配器 / {ext.get('commandsCount', 0)} 个快捷键命令")
+        if raycast.get("present"):
+            print(f"Raycast 扩展 : {raycast.get('commandsCount', 0)} 个命令（{', '.join(raycast.get('commands', []))}）/ 轻量依赖={'OK' if not raycast.get('unexpectedRuntimeDeps') else 'DIFF'}")
         if app["present"]:
             budget = f"软预算 <= {APP_WARN_MIB} MiB / 显式上限 <= {args.max_app_mib} MiB" if args.max_app_mib is not None else f"软预算预警线 <= {APP_WARN_MIB} MiB，无硬阻断"
-            print(f"生产包体     : {app['sizeMiB']:.2f} MiB（{budget}） / 验证符号={len(app['verifySymbolsLeaked'])} / 非系统库={len(app['nonSystemDylibs'])} / metallib={'YES' if app['hasPrecompiledMetallib'] else 'NO(CLT fallback)'}")
+            cli_tag = f"YES({app['bundledCliSizeMiB']:.2f} MiB)" if app["bundledCliPresent"] else "NO"
+            total_verify = len(app["verifySymbolsLeaked"]) + len(app["bundledCliVerifySymbolsLeaked"]) + sum(len(v) for v in app["extraBinVerifySymbolsLeaked"].values())
+            total_nonsys = len(app["nonSystemDylibs"]) + len(app["bundledCliNonSystemDylibs"]) + sum(len(v) for v in app["extraBinNonSystemDylibs"].values())
+            arch_tag = "+".join(app["archs"]) if app.get("archs") else "?"
+            min_os_tag = app.get("minimumSystemVersion") or "?"
+            print(f"生产包体     : {app['sizeMiB']:.2f} MiB（{budget}） / arch={arch_tag} / minOS={min_os_tag} / CLI={cli_tag} / NSServices={len(app['nsServicesMessages'])} / 验证符号={total_verify} / 非系统库={total_nonsys} / metallib={'YES' if app['hasPrecompiledMetallib'] else 'NO(CLT fallback)'}")
         elif app.get("skipped"):
             print(f"生产包体     : 已跳过（--skip-app，{app['path']}）")
         else:

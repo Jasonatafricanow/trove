@@ -413,7 +413,7 @@ struct ApplePhotosImportSheet: View {
             loadAlbumsIfAuthorized()
             importedLedgerCount = appState.applePhotosImportedLedgerCount()
         }
-        .onChange(of: isImporting) { _, importing in
+        .troveOnChange(of: isImporting) { _, importing in
             if !importing {
                 importedLedgerCount = appState.applePhotosImportedLedgerCount()
             }

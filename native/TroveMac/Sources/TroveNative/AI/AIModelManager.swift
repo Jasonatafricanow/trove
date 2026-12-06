@@ -107,6 +107,9 @@ struct AIModelPackSpec: Identifiable, Sendable {
     let recommended: Bool
     let isLocalPrivacyOnly: Bool
     let isExperimentalHidden: Bool
+    let minMacOSMajor: Int
+    let requiresAppleSilicon: Bool
+    let prefersAppleSiliconANE: Bool
 
     init(
         id: String,
@@ -128,7 +131,10 @@ struct AIModelPackSpec: Identifiable, Sendable {
         inputNorm: AIModelInputNorm,
         recommended: Bool,
         isLocalPrivacyOnly: Bool = true,
-        isExperimentalHidden: Bool = false
+        isExperimentalHidden: Bool = false,
+        minMacOSMajor: Int = 13,
+        requiresAppleSilicon: Bool = false,
+        prefersAppleSiliconANE: Bool = false
     ) {
         self.id = id
         self.domain = domain
@@ -150,16 +156,92 @@ struct AIModelPackSpec: Identifiable, Sendable {
         self.recommended = recommended
         self.isLocalPrivacyOnly = isLocalPrivacyOnly
         self.isExperimentalHidden = isExperimentalHidden
+        self.minMacOSMajor = minMacOSMajor
+        self.requiresAppleSilicon = requiresAppleSilicon
+        self.prefersAppleSiliconANE = prefersAppleSiliconANE
+    }
+
+    /// True when the current Mac architecture and macOS major version can compile and run this pack.
+    var isSupportedOnCurrentHost: Bool {
+        let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        guard osMajor >= minMacOSMajor else { return false }
+        #if arch(x86_64)
+        if requiresAppleSilicon { return false }
+        #endif
+        return true
+    }
+
+    /// True when this pack is both supported and hardware-optimal for the current CPU architecture
+    /// (e.g., prefers classic `auraface-v1` over ANE INT8 `arcface-r100-int8` on Intel Macs).
+    var isOptimalForCurrentHost: Bool {
+        guard isSupportedOnCurrentHost else { return false }
+        #if arch(x86_64)
+        return !prefersAppleSiliconANE
+        #else
+        return true
+        #endif
+    }
+
+    /// Optional architecture/OS compatibility advisory shown on unsupported or non-optimal hosts (`nil` on `arm64` macOS 15+).
+    var compatibilityNote: String? {
+        if !isSupportedOnCurrentHost {
+            #if arch(x86_64)
+            if requiresAppleSilicon {
+                return TroveL10n.t(
+                    "aimodel.s2.compat.requires_apple_silicon",
+                    fallback: TroveL10n.isEnglish
+                        ? "Requires Apple Silicon Mac"
+                        : "仅支持 Apple 芯片（Apple Silicon）Mac"
+                )
+            }
+            #endif
+            return TroveL10n.f(
+                "aimodel.s2.compat.requires_macos",
+                fallback: TroveL10n.isEnglish
+                    ? "Requires macOS %lld or later"
+                    : "需要 macOS %lld 或更高版本",
+                minMacOSMajor
+            )
+        }
+        #if arch(x86_64)
+        if prefersAppleSiliconANE {
+            return TroveL10n.t(
+                "aimodel.s2.compat.ane_intel_advisory",
+                fallback: TroveL10n.isEnglish
+                    ? "Optimized for Apple Silicon ANE INT8; AuraFace-v1 is recommended on Intel Macs"
+                    : "针对 Apple 芯片 ANE INT8 优化，Intel Mac 推荐使用 AuraFace-v1"
+            )
+        }
+        #endif
+        return nil
     }
 
     var subtitle: String {
         switch id {
         case AIModelManager.semanticSigLIP2Id:
+            #if arch(x86_64)
+            return TroveL10n.t(
+                "aimodel.s2.pack.siglip2.subtitle_intel",
+                fallback: TroveL10n.isEnglish
+                    ? "Google multilingual vision-text encoder · 109 languages · CoreML local acceleration"
+                    : "Google 多语言图文双塔 · 109 种语言（含简繁中文/英文）· CoreML 本地加速"
+            )
+            #else
             return TroveL10n.t("aimodel.s2.pack.siglip2.subtitle", fallback: "Google 多语言图文双塔 · 109 种语言（含简繁中文/英文）· ANE 硬件加速")
+            #endif
         case AIModelManager.faceAuraFaceId:
             return TroveL10n.t("aimodel.s2.pack.auraface.subtitle", fallback: "fal.ai 商用合规 ResNet-100 · ArcFace 5 点对齐 · 512 维向量")
         case AIModelManager.faceArcFaceInt8Id:
+            #if arch(x86_64)
+            return TroveL10n.t(
+                "aimodel.s2.pack.arcface.subtitle_intel",
+                fallback: TroveL10n.isEnglish
+                    ? "Apple Silicon ANE INT8 optimized · AuraFace-v1 is recommended on Intel Macs"
+                    : "针对 Apple 芯片 ANE INT8 优化 · Intel Mac 推荐使用 AuraFace-v1"
+            )
+            #else
             return TroveL10n.t("aimodel.s2.pack.arcface.subtitle", fallback: "ONNX Model Zoo 轻量高精版 · 48 MB 极小体积 · 跨年龄/侧脸更稳")
+            #endif
         case AIModelManager.faceAdaFaceIr18Id:
             return TroveL10n.t("aimodel.s2.pack.adaface.subtitle", fallback: "CVPR 2022 质量自适应边缘损失 · 擅长模糊/抓拍/低分辨率人像")
         default:
@@ -170,7 +252,16 @@ struct AIModelPackSpec: Identifiable, Sendable {
     var metricsSummary: String {
         switch id {
         case AIModelManager.semanticSigLIP2Id:
+            #if arch(x86_64)
+            return TroveL10n.t(
+                "aimodel.s2.pack.siglip2.metrics_intel",
+                fallback: TroveL10n.isEnglish
+                    ? "ImageNet-1k 76.76% · CoreML CPU/GPU local inference · 262 MB peak RAM"
+                    : "ImageNet-1k 76.76% · CoreML CPU/GPU 本地推理 · 峰值内存 262 MB"
+            )
+            #else
             return TroveL10n.t("aimodel.s2.pack.siglip2.metrics", fallback: "ImageNet-1k 76.76% · M5 ANE 202 张/秒 (4.95 ms) · 峰值内存 262 MB")
+            #endif
         case AIModelManager.faceAuraFaceId:
             return TroveL10n.t("aimodel.s2.pack.auraface.metrics", fallback: "LFW 99.65% · AgeDB-30 96.10% · CFP-FP 95.19% · CoreML/ONNX 余弦 0.99996")
         case AIModelManager.faceAdaFaceIr18Id:
@@ -194,7 +285,16 @@ struct AIModelPackSpec: Identifiable, Sendable {
         case AIModelManager.faceAuraFaceId:
             return TroveL10n.t("aimodel.s2.pack.auraface.name", fallback: "AuraFace 人像识别")
         case AIModelManager.faceArcFaceInt8Id:
+            #if arch(x86_64)
+            return TroveL10n.t(
+                "aimodel.s2.pack.arcface.name_intel",
+                fallback: TroveL10n.isEnglish
+                    ? "ArcFace Compact (ANE INT8 · Apple Silicon Optimized)"
+                    : "ArcFace 轻量版（ANE INT8 · 适合 Apple 芯片）"
+            )
+            #else
             return TroveL10n.t("aimodel.s2.pack.arcface.name", fallback: "ArcFace 轻量版")
+            #endif
         case AIModelManager.faceAdaFaceIr18Id:
             return TroveL10n.t("aimodel.s2.pack.adaface.name", fallback: "AdaFace 低画质增强")
         default:
@@ -209,7 +309,16 @@ struct AIModelPackSpec: Identifiable, Sendable {
         case AIModelManager.faceAuraFaceId:
             return TroveL10n.t("aimodel.s2.pack.auraface.desc", fallback: "精度与速度均衡，适合绝大多数人物相册与图库")
         case AIModelManager.faceArcFaceInt8Id:
+            #if arch(x86_64)
+            return TroveL10n.t(
+                "aimodel.s2.pack.arcface.desc_intel",
+                fallback: TroveL10n.isEnglish
+                    ? "Optimized for Apple Silicon ANE INT8; AuraFace-v1 is recommended on Intel Macs"
+                    : "针对 Apple 芯片 ANE INT8 优化；Intel Mac 推荐使用 AuraFace-v1 以获得更佳性能"
+            )
+            #else
             return TroveL10n.t("aimodel.s2.pack.arcface.desc", fallback: "体积更小，对侧脸与跨年龄人像识别更稳定")
+            #endif
         case AIModelManager.faceAdaFaceIr18Id:
             return TroveL10n.t("aimodel.s2.pack.adaface.desc", fallback: "针对模糊、抓拍或低分辨率人像优化，占用空间小")
         default:
@@ -291,9 +400,22 @@ struct AIModelDownloadProgress: Equatable, Sendable {
         let packName = packId.flatMap { AIModelManager.spec(for: $0)?.displayName }
         switch stage {
         case .compiling:
+            #if arch(x86_64)
+            return packName.map {
+                TroveL10n.f(
+                    "aimodel.s2.phase.optimizing_pack_mac",
+                    fallback: TroveL10n.isEnglish ? "Optimizing %@ for this Mac…" : "正在为本机优化 %@…",
+                    $0
+                )
+            } ?? TroveL10n.t(
+                "aimodel.s2.phase.optimizing_mac",
+                fallback: TroveL10n.isEnglish ? "Optimizing model for this Mac…" : "正在为本机优化模型…"
+            )
+            #else
             return packName.map {
                 TroveL10n.f("aimodel.s2.phase.optimizing_pack", fallback: "正在为 Apple 芯片优化 %@…", $0)
             } ?? TroveL10n.t("aimodel.s2.phase.optimizing", fallback: "正在为 Apple 芯片优化模型…")
+            #endif
         case .cleaning:
             return TroveL10n.t("aimodel.s2.phase.cleaning", fallback: "正在清理临时权重缓存…")
         case .importing:
@@ -409,7 +531,8 @@ final class AIModelManager: ObservableObject {
             ],
             colorOrder: .rgb,
             inputNorm: .minusOneToOne,
-            recommended: true
+            recommended: true,
+            minMacOSMajor: 13
         ),
         AIModelPackSpec(
             id: faceAuraFaceId,
@@ -434,7 +557,8 @@ final class AIModelManager: ObservableObject {
             compiledTargets: ["face": "FaceEmbedding.mlmodel"],
             colorOrder: .rgb,
             inputNorm: .uint8ZeroTo255,
-            recommended: true
+            recommended: true,
+            minMacOSMajor: 13
         ),
         AIModelPackSpec(
             id: faceArcFaceInt8Id,
@@ -459,7 +583,9 @@ final class AIModelManager: ObservableObject {
             compiledTargets: ["face": "FaceEmbeddingANEInt8.mlpackage"],
             colorOrder: .rgb,
             inputNorm: .uint8ZeroTo255,
-            recommended: false
+            recommended: false,
+            minMacOSMajor: 13,
+            prefersAppleSiliconANE: true
         ),
         AIModelPackSpec(
             id: faceAdaFaceIr18Id,
@@ -484,7 +610,8 @@ final class AIModelManager: ObservableObject {
             compiledTargets: ["face": "AdaFace_IR18.mlpackage"],
             colorOrder: .bgr,
             inputNorm: .minusOneToOne,
-            recommended: false
+            recommended: false,
+            minMacOSMajor: 13
         ),
     ]
 
@@ -521,7 +648,20 @@ final class AIModelManager: ObservableObject {
         self.mirror = AIModelMirror(rawValue: ud.string(forKey: "trove.ai.mirror") ?? "") ?? .auto
         self.customMirrorBase = ud.string(forKey: "trove.ai.customMirror") ?? "https://hf-mirror.com"
         self.activeSemanticPackId = ud.string(forKey: "trove.ai.semanticPack") ?? Self.semanticSigLIP2Id
-        self.activeFacePackId = ud.string(forKey: "trove.ai.facePack") ?? Self.faceAuraFaceId
+        let savedFace = ud.string(forKey: "trove.ai.facePack") ?? Self.faceAuraFaceId
+        #if arch(x86_64)
+        // On Intel Macs, prefer classic NeuralNetwork `auraface-v1` over ANE INT8 `arcface-r100-int8`
+        // unless the user already has that pack compiled locally (and it is host-supported).
+        if let savedSpec = Self.spec(for: savedFace),
+           !savedSpec.isSupportedOnCurrentHost || (!savedSpec.isOptimalForCurrentHost && !Self.isPackReady(savedFace))
+        {
+            self.activeFacePackId = Self.faceAuraFaceId
+        } else {
+            self.activeFacePackId = savedFace
+        }
+        #else
+        self.activeFacePackId = savedFace
+        #endif
         self.activeVLMPackId = ud.string(forKey: "trove.ai.vlmPack") ?? Self.vlmFastVLM05BId
         refreshStatus()
     }
@@ -555,8 +695,15 @@ final class AIModelManager: ObservableObject {
         allPacks.first { $0.id == packId }
     }
 
+    nonisolated static var supportedPacks: [AIModelPackSpec] {
+        allPacks.filter(\.isSupportedOnCurrentHost)
+    }
+
     var activeFaceSpec: AIModelPackSpec {
-        Self.spec(for: activeFacePackId) ?? Self.allPacks[1]
+        if let spec = Self.spec(for: activeFacePackId), spec.isSupportedOnCurrentHost {
+            return spec
+        }
+        return Self.spec(for: Self.faceAuraFaceId) ?? Self.allPacks[1]
     }
 
     /// Reads cached `@Published readyPackIds` instead of hitting disk on every SwiftUI body render.
@@ -612,11 +759,11 @@ final class AIModelManager: ObservableObject {
     var isVLMReady: Bool { false }
 
     var recommendedPackIds: [String] {
-        Self.recommendedPackIds
+        Self.recommendedPackIds.filter { Self.spec(for: $0)?.isSupportedOnCurrentHost ?? false }
     }
 
     var missingRecommendedPackIds: [String] {
-        Self.recommendedPackIds.filter { !readyPackIds.contains($0) }
+        recommendedPackIds.filter { !readyPackIds.contains($0) }
     }
 
     var missingRecommendedEstimatedMB: Int {
@@ -765,6 +912,16 @@ final class AIModelManager: ObservableObject {
 
     func startInstall(packId: String) {
         guard !downloadProgress.isActive, let spec = Self.spec(for: packId) else { return }
+        guard spec.isSupportedOnCurrentHost else {
+            downloadProgress = AIModelDownloadProgress(
+                isActive: false,
+                packId: spec.id,
+                stage: .failed,
+                phase: TroveL10n.t("aimodel.s2.phase.failed", fallback: "失败"),
+                error: spec.compatibilityNote ?? TroveL10n.t("aimodel.s2.err.host_unsupported", fallback: TroveL10n.isEnglish ? "This model is not supported on this Mac." : "当前 Mac 不支持此模型包。")
+            )
+            return
+        }
         runInstallSequence([spec])
     }
 
@@ -775,7 +932,8 @@ final class AIModelManager: ObservableObject {
         for pid in packIds {
             guard seen.insert(pid).inserted,
                   !Self.isPackReady(pid),
-                  let spec = Self.spec(for: pid)
+                  let spec = Self.spec(for: pid),
+                  spec.isSupportedOnCurrentHost
             else { continue }
             specs.append(spec)
         }
@@ -1093,7 +1251,13 @@ final class AIModelManager: ObservableObject {
             if activeFacePackId == packId {
                 if Self.faceAuraFaceId != packId && readyPackIds.contains(Self.faceAuraFaceId) {
                     activeFacePackId = Self.faceAuraFaceId
-                } else if let fallback = Self.allPacks.first(where: { $0.capability == .face && $0.id != packId && readyPackIds.contains($0.id) }) {
+                } else if let optimal = Self.allPacks.first(where: {
+                    $0.capability == .face && $0.id != packId && $0.isOptimalForCurrentHost && readyPackIds.contains($0.id)
+                }) {
+                    activeFacePackId = optimal.id
+                } else if let fallback = Self.allPacks.first(where: {
+                    $0.capability == .face && $0.id != packId && $0.isSupportedOnCurrentHost && readyPackIds.contains($0.id)
+                }) {
                     activeFacePackId = fallback.id
                 } else {
                     activeFacePackId = Self.faceAuraFaceId
@@ -1127,6 +1291,16 @@ final class AIModelManager: ObservableObject {
         customBase: String,
         onProgress: @escaping @Sendable (AIModelDownloadProgress) async -> Void
     ) async throws {
+        guard spec.isSupportedOnCurrentHost else {
+            throw NSError(
+                domain: "AIModelManager",
+                code: 11,
+                userInfo: [
+                    NSLocalizedDescriptionKey: spec.compatibilityNote
+                        ?? TroveL10n.t("aimodel.s2.err.host_unsupported", fallback: TroveL10n.isEnglish ? "This model is not supported on this Mac." : "当前 Mac 不支持此模型包。")
+                ]
+            )
+        }
         let fm = FileManager.default
         let raw = rawDir(spec.id)
         try fm.createDirectory(at: raw, withIntermediateDirectories: true)
@@ -1274,13 +1448,23 @@ final class AIModelManager: ObservableObject {
         }
 
         try Task.checkCancellation()
+        let compilingCoreMLPhase: String = {
+            #if arch(x86_64)
+            return TroveL10n.t(
+                "aimodel.s2.phase.compiling_coreml_mac",
+                fallback: TroveL10n.isEnglish ? "Compiling CoreML model for this Mac…" : "正在为本机编译 CoreML 模型…"
+            )
+            #else
+            return TroveL10n.t("aimodel.s2.phase.compiling_coreml", fallback: "正在为 Apple Neural Engine 编译 CoreML 模型…")
+            #endif
+        }()
         await onProgress(AIModelDownloadProgress(
             isActive: true,
             packId: spec.id,
             stage: .compiling,
             phase: spec.capability == .runtime
                 ? TroveL10n.t("aimodel.s2.phase.deploying_runtime", fallback: "正在校验并部署沙箱运行时…")
-                : TroveL10n.t("aimodel.s2.phase.compiling_coreml", fallback: "正在为 Apple Neural Engine 编译 CoreML 模型…"),
+                : compilingCoreMLPhase,
             currentFile: spec.name,
             downloadedBytes: totalExpected,
             totalBytes: totalExpected,
