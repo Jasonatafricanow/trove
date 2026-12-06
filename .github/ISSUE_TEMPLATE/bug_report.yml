@@ -1,0 +1,55 @@
+name: Bug Report / 缺陷反馈
+description: Report a crash, regression, or unexpected behavior in Trove
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file a bug report! Please fill out the details below so we can reproduce and fix it quickly.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component / 所属模块
+      options:
+        - TroveMac Native App (Swift / Metal)
+        - Rust Engine / CLI (`trove-rs`)
+        - MCP Server (`--mcp` / `trove-mcp`)
+        - HTTP Server (`trove-server`)
+        - Browser Extension (`extension/`)
+        - Build / Packaging / CI (`tools/`)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Trove Version & macOS Version / 版本与系统环境
+      placeholder: "e.g. Trove v0.9.0, macOS 15.4 (M3 Pro)"
+    validations:
+      required: true
+  - type: dropdown
+    id: library-mode
+    attributes:
+      label: Library Mode / 素材库模式
+      options:
+        - Managed `.trovelib`
+        - Managed `.trovelib` (iCloud Drive Sync)
+        - In-Place folder
+        - Legacy `.library`
+        - N/A
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述与复现步骤
+      description: Clear steps to reproduce the issue, plus expected vs. actual behavior.
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Expected ..., but got ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Screenshots / Crash Report (Optional)
+      description: Attach relevant logs or screenshots (please redact any private paths or tokens).

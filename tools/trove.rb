@@ -1,22 +1,17 @@
 cask "trove" do
   arch arm: "arm64"
 
-  # Synced by tools/sync_version.py; stamped with release SHA-256 & URLs by tools/release_mac_dmg.sh
-  # (do NOT use `sha256 :no_check` in published taps).
+  # Stamped by tools/release_mac_dmg.sh
   version "0.9.0"
-  sha256 "REPLACE_WITH_RELEASE_DMG_SHA256"
+  sha256 "8c7205e5ce30ec915e49ce50b36bbae06f99efbeea3f66f1aeea515bbf8a39d9"
 
-  # Parameterized via TROVE_RELEASE_BASE_URL (or stamped statically into dist/release/trove.rb by release_mac_dmg.sh)
-  release_base = ENV.fetch("TROVE_RELEASE_BASE_URL", "https://github.com/OWNER/trove/releases").chomp("/")
-  homepage_url = release_base.sub(%r{/releases\z}, "")
-
-  url "#{release_base}/download/v#{version}/Trove-#{version}-#{arch}.dmg"
+  url "https://github.com/RAINAZE/trove/releases/download/v#{version}/Trove-#{version}-#{arch}.dmg"
   name "Trove"
   desc "Native Apple Silicon visual asset manager with Metal 120Hz canvas and local AI"
-  homepage homepage_url
+  homepage "https://github.com/RAINAZE/trove"
 
   livecheck do
-    url "#{release_base}/latest/download/appcast.json"
+    url "https://github.com/RAINAZE/trove/releases/latest/download/appcast.json"
     strategy :json do |json|
       json.dig("latest", "version")
     end

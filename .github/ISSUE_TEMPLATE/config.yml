@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report / 安全漏洞私密反馈
+    url: https://github.com/RAINAZE/trove/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories instead of public issues.

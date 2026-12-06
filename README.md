@@ -1,8 +1,37 @@
 # Trove
 
+[![Release](https://img.shields.io/github/v/release/RAINAZE/trove?include_prereleases&style=flat-square)](https://github.com/RAINAZE/trove/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/RAINAZE/trove/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/RAINAZE/trove/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-black?style=flat-square&logo=apple)](https://github.com/RAINAZE/trove/releases/latest)
+[![Stack](https://img.shields.io/badge/Swift%20%2B%20Metal%20%2B%20Rust-0%20Electron-orange?style=flat-square)](#核心特性v090)
+
+> **Native macOS 15+ Apple Silicon Digital Asset Manager (DAM) & Full-Stack Engine.**  
+> Zero Electron, zero Python runtime (~21 MiB app bundle), built with **Swift + Metal** (zero third-party dependencies) and an **11-crate Rust engine**. Engineered for **500,000+ assets** at 120Hz with tri-mode storage (`.trovelib` / zero-pollution In-Place / Eagle `.library`), native iCloud Drive sync, 14 multimodal inspector stages, Touch ID Privacy Vault, on-device CoreML AI, unified MCP 2.0, CLI, HTTP v2, and a Chromium MV3 web clipper.
+
 **Trove `v0.9.0`** 是面向创作者、摄影师、设计师、剪辑师与 AI 工程师的 **macOS 15+ Apple Silicon 原生数字资产管理（DAM）与应用套件**（版本号以 [`trove-rs/Cargo.toml`](trove-rs/Cargo.toml) 为唯一主源，经 [`tools/sync_version.py`](tools/sync_version.py) 同步全仓 7 处目标）。
 
 Trove 彻底摆脱 Electron / Chromium 与 Python 运行时依赖，构建于 **Swift + Metal 原生客户端（154 生产源码文件 · 0 第三方依赖 · 0 `AnyView`）+ Rust 11-Crate 全栈引擎（119 文件 · 78 C-ABI · 混合 `opt-level="z"/"s"` Fat LTO）** 之上：覆盖 **8 大资产域（`AssetDomain` 9 变体）× 4 载体形态 × 64 位能力特征（184 项扩展名真源）**、**14 路多模态检视舞台与 8 种工作区透镜**、**原生双层 iCloud Drive 同步**、**独立视频模式** 与 **Touch ID 私密空间 + `⌘⇧H` 隐私遮罩**，在 **500,000+ 素材规模** 下保持 120Hz 丝滑画布、毫秒级增量同步与亚毫秒查询。
+
+---
+
+## 下载与安装 / Download & Install
+
+### 1. 直接下载 DMG（推荐）
+- 前往 [**GitHub Releases**](https://github.com/RAINAZE/trove/releases/latest) 下载 `Trove-0.9.0-arm64.dmg`（仅支持 macOS 15+ Apple Silicon）。
+- 打开 DMG，将 `Trove.app` 拖入 `Applications` 文件夹即可。
+- **首次打开提示（社区自签名版）**：当前开源版本采用 ad-hoc 签名（暂未接入 Apple Developer ID 公证）。如 macOS Gatekeeper 提示「无法验证开发者」或「已损坏」，在终端执行以下命令清除隔离属性后即可正常打开：
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/Trove.app
+  ```
+
+### 2. 从源码构建（无需完整 Xcode）
+```bash
+git clone https://github.com/RAINAZE/trove.git
+cd trove
+./tools/build_native_mac_app.sh
+open dist/TroveNative.app
+```
 
 ---
 
@@ -98,6 +127,10 @@ Trove 彻底摆脱 Electron / Chromium 与 Python 运行时依赖，构建于 **
 - **[开发规则与 SSoT 索引 (`AGENTS.md`)](AGENTS.md)**：不可违背的工程红线、数据安全三条铁律、SSoT 入口与验证门禁。
 - **[浏览器采集扩展 v3 (`extension/README.md`)](extension/README.md)**：Chromium MV3 扩展 v3 一键安装、`shared.js` + 14 站声明式架构、离线网页归档、页面提色板、文本摘录与安全边界说明。
 
-## 许可
+## 开源社区与许可 / Community & License
 
-MIT，详见 [LICENSE](LICENSE)。
+- **更新日志**：[CHANGELOG.md](CHANGELOG.md)
+- **参与贡献**：[CONTRIBUTING.md](CONTRIBUTING.md)
+- **安全策略**：[SECURITY.md](SECURITY.md)
+- **行为准则**：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- **开源协议**：本项目基于 **MIT License** 开源，详见 [LICENSE](LICENSE)。

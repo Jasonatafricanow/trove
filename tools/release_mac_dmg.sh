@@ -26,6 +26,7 @@ if [ -n "${TROVE_PROVISIONING_PROFILE:-}" ]; then
   USE_ICLOUD_PROFILE=1
 fi
 DRY_RUN=0
+ADHOC=0
 SKIP_BUILD=0
 UPDATE_CASK=0
 VERSION_OVERRIDE=""
@@ -39,6 +40,7 @@ usage() {
   cat <<EOF
 Usage: $0 [OPTIONS]
   --dry-run                 Validate full release pipeline without Developer ID / notary credentials
+  --adhoc                   Build a real ad-hoc signed community DMG (skips Developer ID & Apple notarization)
   --skip-build              Reuse existing TroveNative.app instead of rebuilding
   --app PATH                Path to TroveNative.app (default: dist/TroveNative.app)
   --out DIR                 Output directory for DMG/SHA256/appcast.json/trove.rb (default: dist/release)
@@ -57,6 +59,7 @@ need_val() { [ "$2" -gt 1 ] || { echo "Missing value for $1" >&2; exit 2; }; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
+    --adhoc) ADHOC=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
     --update-cask) UPDATE_CASK=1 ;;
     --app) need_val "$1" "$#"; APP="$2"; shift ;;
@@ -122,7 +125,7 @@ fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
   echo "==> [Release 1/6] 构建生产版 TroveNative.app"
-  if [ "$DRY_RUN" -eq 0 ]; then
+  if [ "$DRY_RUN" -eq 0 ] && [ "$ADHOC" -eq 0 ]; then
     "$HERE/build_native_mac_app.sh" --skip-sign "$(dirname "$APP")"
   else
     "$HERE/build_native_mac_app.sh" "$(dirname "$APP")"
@@ -171,8 +174,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] 已检测到 TROVE_PROVISIONING_PROFILE=${TROVE_PROVISIONING_PROFILE}，已预演渲染无宏 entitlements：${SIGN_ENTITLEMENTS}"
   fi
   echo "[dry-run] 将执行：codesign --force --deep --options runtime --timestamp --entitlements \"$SIGN_ENTITLEMENTS\" --sign \"\${TROVE_CODESIGN_IDENTITY}\" \"$APP\""
+elif [ "$ADHOC" -eq 1 ]; then
+  echo "[adhoc] 校验社区自签名包体：codesign --verify --deep --strict \"$APP\""
+  xattr -cr "$APP" 2>/dev/null || true
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --deep --strict "$APP"
 else
-  [ -n "${TROVE_CODESIGN_IDENTITY:-}" ] || { echo "Error: 正式发布必须设置环境变量 TROVE_CODESIGN_IDENTITY（或使用 --dry-run 本地验证）" >&2; exit 1; }
+  [ -n "${TROVE_CODESIGN_IDENTITY:-}" ] || { echo "Error: 正式发布必须设置环境变量 TROVE_CODESIGN_IDENTITY（或使用 --adhoc / --dry-run）" >&2; exit 1; }
   if [ "$USE_ICLOUD_PROFILE" -eq 1 ]; then
     "$HERE/build_native_mac_app.sh" --apply-icloud-profile "$APP" "$TROVE_PROVISIONING_PROFILE"
   fi
@@ -196,6 +204,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] 已验证暂存结构：Trove.app + Applications -> /Applications"
   echo "[dry-run] 将执行：hdiutil create -volname \"Trove ${VERSION}\" -srcfolder \"$STAGE_DIR\" -ov -format UDZO \"$DMG_PATH\""
   ARTIFACT_FOR_HASH="$APP/Contents/MacOS/TroveNative"
+elif [ "$ADHOC" -eq 1 ]; then
+  rm -f "$DMG_PATH"
+  hdiutil create -volname "Trove ${VERSION}" -srcfolder "$STAGE_DIR" -ov -format UDZO -imagekey zlib-level=9 "$DMG_PATH"
+  hdiutil verify "$DMG_PATH"
+  ARTIFACT_FOR_HASH="$DMG_PATH"
 else
   rm -f "$DMG_PATH"
   hdiutil create -volname "Trove ${VERSION}" -srcfolder "$STAGE_DIR" -ov -format UDZO -imagekey zlib-level=9 "$DMG_PATH"
@@ -211,6 +224,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] 将执行：xcrun notarytool submit \"$DMG_PATH\" --keychain-profile \"\${TROVE_NOTARY_PROFILE}\" --wait"
   echo "[dry-run] 将执行：xcrun stapler staple \"$DMG_PATH\" && xcrun stapler validate \"$DMG_PATH\""
   echo "[dry-run] 将执行：spctl --assess --type open --context context:primary-signature -v \"$DMG_PATH\""
+elif [ "$ADHOC" -eq 1 ]; then
+  echo "[adhoc] 跳过 Apple 公证（notarytool）与 Gatekeeper 校验（社区自签名 DMG）"
 else
   if [ -n "${TROVE_NOTARY_PROFILE:-}" ]; then
     xcrun notarytool submit "$DMG_PATH" --keychain-profile "$TROVE_NOTARY_PROFILE" --wait

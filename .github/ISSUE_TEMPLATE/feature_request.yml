@@ -1,0 +1,24 @@
+name: Feature Request / 功能建议
+description: Propose a new feature, asset format, site adapter, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation / 使用场景与痛点
+      description: What workflow or pain point does this feature solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / 建议方案
+      description: Describe how you envision this working in Trove.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered / 补充说明 (Optional)
+      description: Any existing workarounds, references, or mockups.

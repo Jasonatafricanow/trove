@@ -3383,8 +3383,8 @@ mod tests {
             "MyAssets_65a90bd25adcb6c0"
         );
         assert_eq!(
-            legacy_fnv64_library_key(Path::new("/Users/rain/Desktop/设计素材库.library")),
-            "设计素材库_aeb7857b70a4452f"
+            legacy_fnv64_library_key(Path::new("/Users/demo/Desktop/设计素材库.library")),
+            "设计素材库_56f3ecae688db69a"
         );
         assert_eq!(
             legacy_fnv64_library_key(Path::new(
