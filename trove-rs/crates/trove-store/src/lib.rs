@@ -3456,7 +3456,7 @@ impl Store {
             let vacuum_ok = Connection::open_with_flags(primary_db, OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .or_else(|_| Connection::open_with_flags(primary_db, OpenFlags::SQLITE_OPEN_READ_ONLY))
                 .and_then(|bconn| {
-                    let _ = bconn.busy_timeout(std::time::Duration::from_millis(5000));
+                    let _ = bconn.execute_batch("PRAGMA busy_timeout = 5000;");
                     bconn.execute("VACUUM INTO ?1", params![backup_dst_s])?;
                     Ok(())
                 })
