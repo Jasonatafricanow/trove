@@ -2,17 +2,27 @@ name: Fork macOS arm64 App Build
 
 on:
   push:
-    branches: [main, feat/phase1-p0-foundation]
+    branches: [feat/phase1-p0-foundation]
   workflow_dispatch:
+
+concurrency:
+  group: fork-arm64-build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-arm64:
-    name: Build TroveNative.app (macOS 15 arm64)
-    runs-on: macos-15
+    name: Build TroveNative.app (macOS 26 / Xcode 26 arm64)
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Show Xcode & Swift version
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          xcode-select -p
+          swiftc --version
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
