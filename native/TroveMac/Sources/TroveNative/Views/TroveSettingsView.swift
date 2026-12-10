@@ -2368,7 +2368,7 @@ private struct IntelligenceSettingsPane: View {
             searchAndDownloadSection
             schedulerSection
             vlmSection
-            RemoteGPUWorkerSettingsSection()
+            RemoteGPUWorkerSettingsSection(appState: appState)
             modelsAndStudioSection
         }
         .onAppear {
