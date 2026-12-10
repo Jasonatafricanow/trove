@@ -298,6 +298,7 @@ class WorkerRuntime:
                 else:
                     # vlm_schema_tag or video_keyframe_tag
                     keyframes = list(src.get("keyframes") or [])
+                    is_b64 = src.get("kind") == "keyframe_base64"
                     if job_type == "video_keyframe_tag" and not keyframes and src.get("uri"):
                         kf_dir = self.config.data_dir / "keyframes" / asset_id
                         extracted = extract_video_keyframes(
@@ -305,9 +306,19 @@ class WorkerRuntime:
                         )
                         keyframes = [k.frame_path for k in extracted]
                     prompt = compile_schema_vlm_prompt(schema, few_shot_corrections=few_shots)
+                    if is_b64 and keyframes:
+                        user_msg = build_vision_user_content(
+                            f"Analyze asset {asset_id} from {src.get('uri', '')}",
+                            images_base64=keyframes,
+                        )
+                    else:
+                        user_msg = json.dumps(
+                            {"assetId": asset_id, "uri": src.get("uri", ""), "keyframes": keyframes},
+                            ensure_ascii=False,
+                        )
                     vlm_out, provider_used = self.backend.infer_vlm_json(
                         prompt,
-                        json.dumps({"assetId": asset_id, "uri": src.get("uri", ""), "keyframes": keyframes}, ensure_ascii=False),
+                        user_msg,
                         allow_cloud_fallback=allow_fallback,
                     )
                     conf = float(vlm_out.get("confidence", 0.85))
