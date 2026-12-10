@@ -67,7 +67,7 @@ jobs:
       - name: Rust workspace tests & targeted release build (trove-ffi + trove CLI)
         run: |
           cd trove-rs
-          cargo test --workspace
+          cargo test --workspace --no-fail-fast
           cargo build --release -p trove-ffi
           cargo build --release -p trove-migrate --bin trove
 
@@ -93,6 +93,12 @@ jobs:
 
   x86_64-legacy-intel:
     name: Legacy Intel Cross-Build, Rosetta 2 E2E & Non-Apple GPU Gate (macOS 13+ x86_64)
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      startsWith(github.ref, 'refs/heads/v')
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -129,7 +135,7 @@ jobs:
           RUSTFLAGS: '-C target-feature=+sse4.2,+popcnt'
         run: |
           cd trove-rs
-          cargo test --workspace --target x86_64-apple-darwin
+          cargo test --workspace --target x86_64-apple-darwin --no-fail-fast
           cargo build --release --target x86_64-apple-darwin -p trove-ffi
           cargo build --release --target x86_64-apple-darwin -p trove-migrate --bin trove
 

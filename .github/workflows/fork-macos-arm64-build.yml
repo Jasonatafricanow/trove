@@ -1,8 +1,6 @@
 name: Fork macOS arm64 App Build
 
 on:
-  push:
-    branches: [feat/phase1-p0-foundation]
   workflow_dispatch:
 
 concurrency:
