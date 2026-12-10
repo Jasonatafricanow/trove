@@ -1,0 +1,58 @@
+name: Fork macOS arm64 App Build
+
+on:
+  push:
+    branches: [main, feat/phase1-p0-foundation]
+  workflow_dispatch:
+
+jobs:
+  build-arm64:
+    name: Build TroveNative.app (macOS 15 arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            trove-rs/target/
+          key: ${{ runner.os }}-cargo-arm64-${{ hashFiles('trove-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-arm64-
+
+      - name: Build native arm64 app + bundled trove CLI
+        run: ./tools/build_native_mac_app.sh
+
+      - name: Run strict SSoT check with built app
+        run: python3 -X utf8 tools/check_ssot.py --strict --require-app --app dist/TroveNative.app
+
+      - name: Package ad-hoc signed community DMG (arm64)
+        run: |
+          ./tools/release_mac_dmg.sh \
+            --adhoc \
+            --skip-build \
+            --dmg-style headless \
+            --arch arm64 \
+            --app dist/TroveNative.app \
+            --release-base-url "https://github.com/${{ github.repository }}/releases" \
+            --out dist/fork-release
+          ls -lh dist/fork-release/
+
+      - name: Upload fork arm64 DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trove-fork-arm64-dmg
+          path: dist/fork-release/*.dmg*
+          if-no-files-found: error
