@@ -399,10 +399,12 @@ struct RemoteStorageMountSettingsSection: View {
 // MARK: - Remote GPU Worker (Colab L4 / LAN Worker) Settings Section
 
 struct RemoteGPUWorkerSettingsSection: View {
+    @ObservedObject var appState: AppState
     @ViewState private var settings: RemoteWorkerSettings = RemoteWorkerSettings.load()
     @ViewState private var probeStatus: String? = nil
     @ViewState private var probeIsError: Bool = false
     @ViewState private var isProbing: Bool = false
+    @ViewState private var showWorkbench: Bool = false
 
     var body: some View {
         TroveSettingsSection(
@@ -474,6 +476,16 @@ struct RemoteGPUWorkerSettingsSection: View {
                     }
                     .disabled(isProbing)
                 }
+
+                TroveGlassPillButton(
+                    title: TroveL10n.t("remote.worker.action.open_workbench", fallback: "打开分类与打标工作台…"),
+                    style: .subtle,
+                    compact: true
+                ) {
+                    _ = settings.save()
+                    showWorkbench = true
+                }
+                .disabled(appState.libHandle == nil)
                 Spacer()
             }
 
@@ -487,6 +499,9 @@ struct RemoteGPUWorkerSettingsSection: View {
                 }
                 .padding(.top, 2)
             }
+        }
+        .sheet(isPresented: $showWorkbench) {
+            RemoteTaxonomyWorkbenchSheet(appState: appState)
         }
     }
 
