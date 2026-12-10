@@ -12,8 +12,12 @@ pub mod aux_db;
 pub mod compound;
 pub mod compound_reconcile;
 mod conflict_merge;
+pub mod dynamic_schema;
 pub mod inplace;
 pub mod read;
+pub mod remote_cache;
+pub mod remote_inference;
+pub mod remote_providers;
 pub mod revisions;
 pub mod schema;
 pub mod storage_provider;
@@ -82,6 +86,23 @@ pub use schema::{
     FTS5_CREATE_DDL, FTS_AUTO_THRESHOLD, INIT_PRAGMAS_WAL, MIN_SUPPORTED_SCHEMA_VERSION,
     READONLY_CONFLICT_PRAGMAS, SCHEMA_V1_DDL, SCHEMA_V2_TABLES_DDL, SCHEMA_V3_TABLES_DDL,
     SCHEMA_VERSION, SYNC_SAFE_PRAGMAS,
+};
+pub use dynamic_schema::{
+    apply_human_schema_correction, ensure_dynamic_schema_tables, eval_formula,
+    list_metadata_schemas, load_metadata_schema, preset_jewelry_taxonomy_schema,
+    preset_media_rating_schema, preset_portrait_style_schema, query_asset_schema_values,
+    upsert_asset_schema_values, upsert_metadata_schema, validate_and_score, AssetSchemaValueRow,
+    MetadataSchemaDef, SchemaFieldDef, SchemaFieldKind, SchemaQueryFilter, DYNAMIC_SCHEMA_DDL,
+};
+pub use remote_cache::{LocalMediaCacheManager, RemoteCacheConfig, RemoteCacheStats};
+pub use remote_inference::{
+    FallbackPolicy, InferenceJobRequest, InferenceJobResponse, InferenceJobType, JobItemInput,
+    JobItemResult, JobSourceRef, RemoteInferenceClient, RemoteInferenceConfig, SemanticHit,
+    SemanticSearchRequest, SemanticSearchResponse, WorkerHealthResponse, WorkerMode,
+};
+pub use remote_providers::{
+    GoogleDriveConfig, GoogleDriveProvider, RemoteHttpRequest, RemoteHttpResponse,
+    RemoteHttpTransport, SmbNasConfig, SmbNasProvider, WebDavConfig, WebDavProvider,
 };
 pub use storage_provider::{
     AssetLocator, ByteRange, EnumerationBatch, ICloudDriveProvider, LocalFsProvider,
