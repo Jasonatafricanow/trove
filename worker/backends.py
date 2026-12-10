@@ -50,6 +50,23 @@ def _extract_json_block(text: str) -> Dict[str, Any]:
     return parsed
 
 
+def build_vision_user_content(
+    text: str,
+    images_base64: Sequence[str] = (),
+) -> Any:
+    """Build OpenAI Vision multimodal content payload from text + base64 JPEG/PNG keyframes."""
+    if not images_base64:
+        return text
+    parts: List[Dict[str, Any]] = [{"type": "text", "text": text}]
+    for raw in images_base64:
+        s = raw.strip()
+        if not s:
+            continue
+        url = s if s.startswith("data:") or s.startswith("http://") or s.startswith("https://") else f"data:image/jpeg;base64,{s}"
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+    return parts
+
+
 class InferenceBackend:
     """OpenAI-compatible local GPU inference backend with optional Cloud API fallback."""
 
@@ -63,9 +80,10 @@ class InferenceBackend:
         api_key: str,
         system_prompt: str,
         user_content: Any,
+        json_schema: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         url = f"{base_url.rstrip('/')}/chat/completions"
-        body = {
+        body: Dict[str, Any] = {
             "model": model,
             "temperature": 0.0,
             "response_format": {"type": "json_object"},
@@ -74,6 +92,9 @@ class InferenceBackend:
                 {"role": "user", "content": user_content},
             ],
         }
+        if json_schema:
+            # vLLM native guided_json constraint eliminates open-vocab drift and malformed JSON.
+            body["guided_json"] = json_schema
         resp = _http_post_json(url, body, api_key=api_key, timeout=self.config.request_timeout_sec)
         choices = resp.get("choices") or []
         if not choices:
@@ -86,6 +107,7 @@ class InferenceBackend:
         system_prompt: str,
         user_content: Any,
         allow_cloud_fallback: bool = True,
+        json_schema: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], str]:
         """Run VLM structured JSON inference on local GPU first, falling back to Cloud API."""
         last_err: Optional[Exception] = None
@@ -97,6 +119,7 @@ class InferenceBackend:
                     "",
                     system_prompt,
                     user_content,
+                    json_schema=json_schema,
                 )
                 return out, "local_vlm"
             except Exception as exc:
@@ -109,6 +132,7 @@ class InferenceBackend:
                 self.config.cloud_api_key,
                 system_prompt,
                 user_content,
+                json_schema=None,
             )
             return out, "cloud_fallback"
 
