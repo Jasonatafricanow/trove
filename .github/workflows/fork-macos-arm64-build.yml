@@ -11,8 +11,8 @@ concurrency:
 
 jobs:
   build-arm64:
-    name: Build TroveNative.app (macOS 26 / Xcode 26 arm64)
-    runs-on: macos-26
+    name: Build TroveNative.app (macOS 15 / Xcode 16.4 arm64)
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Checkout repository
