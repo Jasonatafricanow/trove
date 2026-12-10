@@ -460,8 +460,9 @@ enum AtlasTileRasterizer {
         guard let out = CFDataCreateMutable(nil, 0),
               let dest = CGImageDestinationCreateWithData(out, astcUTType, 1, nil)
         else { return nil }
+        let astcBlockSizeKey = "kCGImagePropertyASTCBlockSize" as CFString
         let encOpts: [CFString: Any]? = effBlock == 8
-            ? [kCGImagePropertyASTCBlockSize: NSNumber(value: 0x88)]
+            ? [astcBlockSizeKey: NSNumber(value: 0x88)]
             : nil
         CGImageDestinationAddImage(dest, cgImg, encOpts as CFDictionary?)
         guard CGImageDestinationFinalize(dest) else { return nil }
@@ -718,14 +719,15 @@ enum AtlasTileRasterizer {
             UInt64(0), UInt64(0), UInt64(0), UInt64(0)
         )
 
-        withUnsafeMutablePointer(to: &indices) { tupPtr in
-            tupPtr.withMemoryRebound(to: UInt64.self, capacity: 16) { idxPtr in
+        withUnsafeMutablePointer(to: &indices) { tupPtr -> Void in
+            tupPtr.withMemoryRebound(to: UInt64.self, capacity: 16) { (idxPtr: UnsafeMutablePointer<UInt64>) -> Void in
                 for i in 0..<16 {
-                    let p = rgba16[i]
+                    let p: SIMD4<Float> = rgba16[i]
                     let approx: Int
                     if invRLenSq > 0 {
-                        let d = p - r0f
-                        let t = max(0.0, min(1.0, (d.x * rDir.x + d.y * rDir.y + d.z * rDir.z + d.w * rDir.w) * invRLenSq))
+                        let d: SIMD4<Float> = p - r0f
+                        let dot: Float = d.x * rDir.x + d.y * rDir.y + d.z * rDir.z + d.w * rDir.w
+                        let t: Float = max(0.0, min(1.0, dot * invRLenSq))
                         approx = max(0, min(15, Int((t * 15.0).rounded())))
                     } else {
                         approx = 0
@@ -741,7 +743,7 @@ enum AtlasTileRasterizer {
                         let cg = Float((omw * q0.recon.y + w * q1.recon.y + 32) >> 6) - p.y
                         let cb = Float((omw * q0.recon.z + w * q1.recon.z + 32) >> 6) - p.z
                         let ca = Float((omw * q0.recon.w + w * q1.recon.w + 32) >> 6) - p.w
-                        let err = cr * cr + cg * cg + cb * cb + ca * ca
+                        let err: Float = cr * cr + cg * cg + cb * cb + ca * ca
                         if err < bestErr {
                             bestErr = err
                             bestIdx = c
