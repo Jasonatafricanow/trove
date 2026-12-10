@@ -16,8 +16,10 @@ pub mod inplace;
 pub mod read;
 pub mod revisions;
 pub mod schema;
+pub mod storage_provider;
 pub mod tx;
 pub mod undo;
+pub mod volume_guard;
 pub mod xmp;
 
 use rand::RngCore;
@@ -80,6 +82,15 @@ pub use schema::{
     FTS5_CREATE_DDL, FTS_AUTO_THRESHOLD, INIT_PRAGMAS_WAL, MIN_SUPPORTED_SCHEMA_VERSION,
     READONLY_CONFLICT_PRAGMAS, SCHEMA_V1_DDL, SCHEMA_V2_TABLES_DDL, SCHEMA_V3_TABLES_DDL,
     SCHEMA_VERSION, SYNC_SAFE_PRAGMAS,
+};
+pub use storage_provider::{
+    AssetLocator, ByteRange, EnumerationBatch, ICloudDriveProvider, LocalFsProvider,
+    ProviderEntry, ProviderReadResult, ReconcileDelta, StorageCapabilities, StorageKind,
+    StorageProvider, StorageProviderRegistry,
+};
+pub use volume_guard::{
+    classify_volume_locality, ensure_local_state_dir, is_network_volume,
+    network_fs_type_for_path, VolumeLocality, NETWORK_FS_TYPES,
 };
 pub use tx::{
     topo_sort_folders, AssetPatch, AssetUpsert, FolderCreate, FolderPatch, FolderPrivacyUpdate,
