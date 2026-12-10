@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 
 @dataclass
@@ -33,17 +34,22 @@ class WorkerConfig:
     max_retries: int = 2
     request_timeout_sec: float = 60.0
 
+    # Colab 24h-recycle safe persistence (optional Google Drive FUSE backup target)
+    drive_backup_dir: Optional[Path] = None
+    backup_interval_sec: int = 180
+
     @classmethod
     def from_env(cls) -> "WorkerConfig":
+        raw_backup = os.environ.get("TROVE_DRIVE_BACKUP_DIR", "").strip()
         return cls(
             host=os.environ.get("TROVE_WORKER_HOST", "0.0.0.0"),
             port=int(os.environ.get("TROVE_WORKER_PORT", "8790")),
             auth_token=os.environ.get("TROVE_WORKER_TOKEN", ""),
             data_dir=Path(os.environ.get("TROVE_WORKER_DATA_DIR", "./worker_data")),
             local_vlm_url=os.environ.get("TROVE_LOCAL_VLM_URL", "http://127.0.0.1:11434/v1"),
-            local_vlm_model=os.environ.get("TROVE_LOCAL_VLM_MODEL", "qwen2.5vl:7b"),
+            local_vlm_model=os.environ.get("TROVE_LOCAL_VLM_MODEL", "qwen3-vl:8b"),
             local_embed_url=os.environ.get("TROVE_LOCAL_EMBED_URL", "http://127.0.0.1:11434/v1"),
-            local_embed_model=os.environ.get("TROVE_LOCAL_EMBED_MODEL", "bge-m3"),
+            local_embed_model=os.environ.get("TROVE_LOCAL_EMBED_MODEL", "qwen3-vl-embedding:2b"),
             local_rerank_url=os.environ.get("TROVE_LOCAL_RERANK_URL", ""),
             local_rerank_model=os.environ.get("TROVE_LOCAL_RERANK_MODEL", "bge-reranker-v2-m3"),
             cloud_api_url=os.environ.get("TROVE_CLOUD_API_URL", ""),
@@ -53,4 +59,6 @@ class WorkerConfig:
             taxonomy_confidence_threshold=float(
                 os.environ.get("TROVE_TAXONOMY_THRESHOLD", "0.80")
             ),
+            drive_backup_dir=Path(raw_backup) if raw_backup else None,
+            backup_interval_sec=int(os.environ.get("TROVE_BACKUP_INTERVAL_SEC", "180")),
         )

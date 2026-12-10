@@ -12,7 +12,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
-from worker.backends import InferenceBackend, two_stage_semantic_rank
+from worker.backends import InferenceBackend, build_vision_user_content, two_stage_semantic_rank
+from worker.colab_sync import ColabDriveBackupManager
 from worker.config import WorkerConfig
 from worker.correction_loop import CorrectionFeedbackStore, compile_schema_vlm_prompt
 from worker.server import WorkerRuntime, make_http_server
@@ -32,8 +33,11 @@ class StubBackend(InferenceBackend):
         system_prompt: str,
         user_content: Any,
         allow_cloud_fallback: bool = True,
+        json_schema: Dict[str, Any] | None = None,
     ) -> Tuple[Dict[str, Any], str]:
         self.vlm_calls.append(system_prompt)
+        if json_schema is not None:
+            self.last_json_schema = json_schema
         text = str(user_content)
         if "DRIFT" in text:
             return {"category": "RandomOpenTag", "confidence": 0.99}, "local_vlm"
@@ -241,6 +245,60 @@ class TestWorkerHttpE2E(unittest.TestCase):
         )
         self.assertEqual(st, 200)
         self.assertEqual(sresp["hits"][0]["assetId"], "GOLD_1")
+
+
+class TestColabDriveHotBackup(unittest.TestCase):
+    def test_24h_recycle_hot_backup_and_restore_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_v1 = root / "colab_ssd_day1"
+            drive_backup = root / "drive_fuse_backup"
+            local_v2 = root / "colab_ssd_day2_after_recycle"
+
+            # Day 1: run on local SSD, write human correction, flush atomic hot-backup to Drive
+            cfg1 = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=local_v1,
+                drive_backup_dir=drive_backup,
+                backup_interval_sec=60,
+            )
+            rt1 = WorkerRuntime(cfg1, backend=StubBackend(cfg1))
+            rt1.feedback.record_correction(
+                library_id="lib_main",
+                schema_id="jewelry_v1",
+                asset_id="A_RING_1",
+                corrected_values={"category": "Anel/Luxo"},
+                asset_hint="18K luxury ring",
+                embedding=[0.8, 0.2, 0.0],
+            )
+            rt1.shutdown()  # flushes atomic sqlite3.backup() to drive_backup
+
+            self.assertTrue((drive_backup / "worker_feedback.sqlite").is_file())
+            self.assertTrue((drive_backup / "worker_jobs.sqlite").is_file())
+
+            # Day 2 (fresh recycled Colab SSD): runtime auto-restores from Drive backup
+            cfg2 = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=local_v2,
+                drive_backup_dir=drive_backup,
+                backup_interval_sec=60,
+            )
+            rt2 = WorkerRuntime(cfg2, backend=StubBackend(cfg2))
+            try:
+                shots = rt2.feedback.recent_few_shots("lib_main", "jewelry_v1")
+                self.assertEqual(len(shots), 1)
+                self.assertEqual(shots[0]["corrected"]["category"], "Anel/Luxo")
+                anchors = rt2.feedback.load_category_anchors("lib_main", "jewelry_v1")
+                self.assertIn("Anel/Luxo", anchors)
+            finally:
+                rt2.shutdown()
+
+            # Verify Vision base64 payload builder
+            msg = build_vision_user_content("Classify", images_base64=["QUJD"])
+            self.assertIsInstance(msg, list)
+            self.assertEqual(msg[1]["image_url"]["url"], "data:image/jpeg;base64,QUJD")
 
 
 if __name__ == "__main__":

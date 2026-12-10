@@ -22,7 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .backends import InferenceBackend, two_stage_semantic_rank
+from .backends import InferenceBackend, build_vision_user_content, two_stage_semantic_rank
+from .colab_sync import ColabDriveBackupManager
 from .config import WorkerConfig
 from .correction_loop import CorrectionFeedbackStore, compile_schema_vlm_prompt
 from .taxonomy import ClosedSetTaxonomyClassifier
@@ -162,6 +163,14 @@ class WorkerRuntime:
     ) -> None:
         self.config = config
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
+        self.backup_manager: Optional[ColabDriveBackupManager] = None
+        if self.config.drive_backup_dir is not None:
+            self.backup_manager = ColabDriveBackupManager(
+                local_data_dir=self.config.data_dir,
+                drive_backup_dir=self.config.drive_backup_dir,
+                interval_sec=self.config.backup_interval_sec,
+            )
+            self.backup_manager.restore_from_backup()
         self.jobs = JobStore(self.config.data_dir / "worker_jobs.sqlite")
         self.feedback = CorrectionFeedbackStore(self.config.data_dir / "worker_feedback.sqlite")
         self.backend = backend or InferenceBackend(config)
@@ -171,11 +180,15 @@ class WorkerRuntime:
         for pending in self.jobs.pending_job_ids():
             self._queue.put(pending)
         self._thread.start()
+        if self.backup_manager is not None:
+            self.backup_manager.start()
 
     def shutdown(self) -> None:
         self._stop.set()
         self._queue.put("")
         self._thread.join(timeout=3.0)
+        if self.backup_manager is not None:
+            self.backup_manager.stop_and_flush()
 
     def enqueue_job(self, req: Dict[str, Any]) -> Dict[str, Any]:
         job_id = f"job_{uuid.uuid4().hex[:12]}"
@@ -226,10 +239,25 @@ class WorkerRuntime:
                     prompt = clf.build_vlm_system_prompt(
                         few_shot_examples=[{"hint": f["hint"], "corrected": f["corrected"]} for f in few_shots]
                     )
+                    guided_schema = {
+                        "type": "object",
+                        "properties": {
+                            "category": {"type": "string", "enum": categories} if categories else {"type": "string"},
+                            "confidence": {"type": "number"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["category", "confidence"],
+                    }
+                    b64_frames = list(src.get("keyframes") or []) if src.get("kind") == "keyframe_base64" else []
+                    user_msg = build_vision_user_content(
+                        f"Classify asset {asset_id} from {src.get('uri', '')}",
+                        images_base64=b64_frames,
+                    )
                     vlm_out, provider_used = self.backend.infer_vlm_json(
                         prompt,
-                        f"Classify asset {asset_id} from {src.get('uri', '')}",
+                        user_msg,
                         allow_cloud_fallback=allow_fallback,
+                        json_schema=guided_schema,
                     )
                     pred = clf.verify_and_decide(
                         vlm_category=vlm_out.get("category"),
