@@ -22,6 +22,12 @@ enum LightboxMediaKind: String, Equatable, Hashable, Sendable {
         "gif", "apng", "webp", "png", "avif", "heics",
     ]
 
+    /// Raster extensions that frequently carry disguised/mismatched-extension animated WebP/GIF/APNG bytes
+    /// (e.g. animated WebP downloaded with `.jpg` / `.jpeg` / `.jfif` extension).
+    static let disguisedAnimatedCandidateExts: Set<String> = animatedCandidateExts.union([
+        "jpg", "jpeg", "jfif", "bmp", "tif", "tiff",
+    ])
+
     static let videoExts: Set<String> = TroveFormat.videoExts.union(["ts", "mts", "ogv"])
 
     static let audioExts: Set<String> = [
@@ -68,6 +74,10 @@ enum LightboxMediaKind: String, Equatable, Hashable, Sendable {
         animatedCandidateExts.contains(normalizedExt(ext))
     }
 
+    static func isDisguisedAnimatedCandidateExt(_ ext: String) -> Bool {
+        disguisedAnimatedCandidateExts.contains(normalizedExt(ext))
+    }
+
     static func isNativeModel3DExt(_ ext: String) -> Bool {
         model3dNativeExts.contains(normalizedExt(ext))
     }
@@ -102,8 +112,10 @@ enum LightboxMediaKind: String, Equatable, Hashable, Sendable {
         if fast != .staticImage {
             return fast
         }
-        if animatedCandidateExts.contains(norm),
-           let filePath, !filePath.isEmpty,
+        if let filePath, !filePath.isEmpty,
+           (animatedCandidateExts.contains(norm)
+               || (disguisedAnimatedCandidateExts.contains(norm)
+                   && MediaImageDecoder.sniffAnimatedContainerUTI(atPath: filePath) != nil)),
            MediaImageDecoder.imageFrameCount(atPath: filePath) > 1
         {
             return .animatedImage
@@ -275,8 +287,7 @@ final class StreamingAnimatedImageDecoder: @unchecked Sendable {
         maxRingMemoryBytes: Int = 12 * 1024 * 1024,
         ringCapacity: Int = 4
     ) {
-        let url = URL(fileURLWithPath: path) as CFURL
-        guard let src = CGImageSourceCreateWithURL(url, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+        guard let src = MediaImageDecoder.createImageSource(atPath: path) else {
             return nil
         }
         let count = CGImageSourceGetCount(src)
@@ -499,13 +510,115 @@ enum MediaImageDecoder {
         return rawExts.contains(norm)
     }
 
+    /// Ultra-fast (< 0.05 ms) 64-byte magic-header check for animated containers regardless of filename extension.
+    /// Returns the true UTI hint (`org.webmproject.webp`, `com.compuserve.gif`, `public.png`, `public.avif`, `public.heics`)
+    /// when file bytes indicate an animated container (including fake `.jpg` / `.jpeg` / `.jfif` animated WebP),
+    /// or `nil` immediately for static JPEG/PNG/static WebP.
+    static func sniffAnimatedContainerUTI(atPath path: String) -> String? {
+        guard !path.isEmpty,
+              !ApplePhotosURI.isApplePhotosPath(path),
+              !ICloudPlatformService.isDataless(path: path)
+        else { return nil }
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var buf = [UInt8](repeating: 0, count: 64)
+        let n = read(fd, &buf, buf.count)
+        guard n >= 12 else { return nil }
+
+        // 1. RIFF....WEBP (animated WebP: VP8X animation flag 0x02 or ANIM/ANMF chunk)
+        if buf[0] == 0x52, buf[1] == 0x49, buf[2] == 0x46, buf[3] == 0x46,
+           buf[8] == 0x57, buf[9] == 0x45, buf[10] == 0x42, buf[11] == 0x50
+        {
+            if n >= 21, buf[12] == 0x56, buf[13] == 0x50, buf[14] == 0x38, buf[15] == 0x58,
+               (buf[20] & 0x02) != 0
+            {
+                return "org.webmproject.webp"
+            }
+            if containsFourCC(buf, count: n, a: 0x41, b: 0x4E, c: 0x49, d: 0x4D)
+                || containsFourCC(buf, count: n, a: 0x41, b: 0x4E, c: 0x4D, d: 0x46)
+            {
+                return "org.webmproject.webp"
+            }
+            return nil
+        }
+
+        // 2. GIF87a / GIF89a
+        if buf[0] == 0x47, buf[1] == 0x49, buf[2] == 0x46, buf[3] == 0x38,
+           (buf[4] == 0x37 || buf[4] == 0x39), buf[5] == 0x61
+        {
+            return "com.compuserve.gif"
+        }
+
+        // 3. PNG with `acTL` animation control chunk (APNG)
+        if buf[0] == 0x89, buf[1] == 0x50, buf[2] == 0x4E, buf[3] == 0x47,
+           buf[4] == 0x0D, buf[5] == 0x0A, buf[6] == 0x1A, buf[7] == 0x0A
+        {
+            if containsFourCC(buf, count: n, a: 0x61, b: 0x63, c: 0x54, d: 0x4C) {
+                return "public.png"
+            }
+            return nil
+        }
+
+        // 4. ISO-BMFF animated AVIF (`avis`) / HEICS (`hevc` / `msf1` / `hevx`)
+        if buf[4] == 0x66, buf[5] == 0x74, buf[6] == 0x79, buf[7] == 0x70 {
+            if containsFourCC(buf, count: n, a: 0x61, b: 0x76, c: 0x69, d: 0x73) {
+                return "public.avif"
+            }
+            if containsFourCC(buf, count: n, a: 0x6D, b: 0x73, c: 0x66, d: 0x31)
+                || containsFourCC(buf, count: n, a: 0x68, b: 0x65, c: 0x76, d: 0x63)
+                || containsFourCC(buf, count: n, a: 0x68, b: 0x65, c: 0x76, d: 0x78)
+            {
+                return "public.heics"
+            }
+        }
+        return nil
+    }
+
+    static func sniffActualContainerBadge(atPath path: String) -> String? {
+        guard let uti = sniffAnimatedContainerUTI(atPath: path) else { return nil }
+        switch uti {
+        case "org.webmproject.webp": return "WEBP"
+        case "com.compuserve.gif": return "GIF"
+        case "public.png": return "APNG"
+        case "public.avif": return "AVIF"
+        case "public.heics": return "HEICS"
+        default: return nil
+        }
+    }
+
+    private static func containsFourCC(_ buf: [UInt8], count: Int, a: UInt8, b: UInt8, c: UInt8, d: UInt8) -> Bool {
+        guard count >= 4 else { return false }
+        for i in 0...(count - 4) {
+            if buf[i] == a && buf[i + 1] == b && buf[i + 2] == c && buf[i + 3] == d {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Creates a `CGImageSource` with an explicit UTI hint when magic bytes indicate a mismatched-extension
+    /// animated container (e.g. animated WebP saved as `.jpg`), ensuring macOS ImageIO never trusts a bogus suffix.
+    static func createImageSource(atPath path: String) -> CGImageSource? {
+        guard !path.isEmpty,
+              !ApplePhotosURI.isApplePhotosPath(path),
+              !ICloudPlatformService.isDataless(path: path)
+        else { return nil }
+        let url = URL(fileURLWithPath: path) as CFURL
+        var opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let utiHint = sniffAnimatedContainerUTI(atPath: path) {
+            opts[kCGImageSourceTypeIdentifierHint] = utiHint
+        }
+        return CGImageSourceCreateWithURL(url, opts as CFDictionary)
+            ?? CGImageSourceCreateWithURL(url, [kCGImageSourceShouldCache: false] as CFDictionary)
+    }
+
     static func imageFrameCount(atPath path: String) -> Int {
         if ApplePhotosURI.isApplePhotosPath(path) {
             return 1
         }
         guard !ICloudPlatformService.isDataless(path: path) else { return 0 }
-        let url = URL(fileURLWithPath: path) as CFURL
-        guard let src = CGImageSourceCreateWithURL(url, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+        guard let src = createImageSource(atPath: path) else {
             return 0
         }
         return CGImageSourceGetCount(src)
@@ -965,8 +1078,7 @@ enum MediaImageDecoder {
         maxPixelSize: Int = 2048,
         maxFrames: Int = 360
     ) -> AnimatedImageSequence? {
-        let url = URL(fileURLWithPath: path) as CFURL
-        guard let src = CGImageSourceCreateWithURL(url, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+        guard let src = createImageSource(atPath: path) else {
             return nil
         }
         let totalCount = CGImageSourceGetCount(src)

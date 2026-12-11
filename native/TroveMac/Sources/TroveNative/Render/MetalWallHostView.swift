@@ -431,6 +431,7 @@ final class MetalWallHostView: NSView, NSDraggingSource {
     var captionCache = BoundedWallTextCache(maxEntries: 4096)
     var cardMetaCache = BoundedWallCardMetaCache(maxEntries: 4096)
     var animatedProbeCache: [UInt32: Bool] = [:]
+    var animatedBadgeCache: [UInt32: String] = [:]
     var animatedProbeInFlight: Set<UInt32> = []
     var lastRenderedRev: UInt64 = UInt64.max
     var lastLayoutIdentity: ObjectIdentifier?
@@ -1376,6 +1377,7 @@ final class MetalWallHostView: NSView, NSDraggingSource {
             captionCache.removeAll(keepingCapacity: true)
             cardMetaCache.resetIfNeeded(rev: rev)
             animatedProbeCache.removeAll(keepingCapacity: true)
+            animatedBadgeCache.removeAll(keepingCapacity: true)
             animatedProbeInFlight.removeAll(keepingCapacity: true)
             if let lib = appState?.libHandle {
                 mediaPipeline?.rebindDelta(lib: lib)
@@ -1416,6 +1418,7 @@ final class MetalWallHostView: NSView, NSDraggingSource {
         captionCache.removeAll(keepingCapacity: true)
         cardMetaCache.clear()
         animatedProbeCache.removeAll(keepingCapacity: true)
+        animatedBadgeCache.removeAll(keepingCapacity: true)
         animatedProbeInFlight.removeAll(keepingCapacity: true)
         lastRenderedRev = UInt64.max
         suspendWallHoverStreams(fadeOutAudio: false)

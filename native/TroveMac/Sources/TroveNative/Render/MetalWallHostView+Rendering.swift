@@ -425,7 +425,11 @@ extension MetalWallHostView {
         return nil
     }
 
-    private func probeAnimatedAsyncIfNeeded(itemIdx: UInt32, lib: TroveLibraryHandle) {
+    func probeAnimatedAsyncIfNeeded(
+        itemIdx: UInt32,
+        lib: TroveLibraryHandle,
+        triggerHoverItemId: String? = nil
+    ) {
         guard animatedProbeCache[itemIdx] == nil, animatedProbeInFlight.insert(itemIdx).inserted else { return }
         guard let path = lib.originalPath(itemIdx: itemIdx),
               !path.isEmpty,
@@ -437,14 +441,28 @@ extension MetalWallHostView {
         }
         let revSnapshot = lastRenderedRev
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let isAnim = MediaImageDecoder.imageFrameCount(atPath: path) > 1
+            // Ultra-fast 64-byte header sniff first: static JPEGs return nil in ~0.02 ms without opening CGImageSource.
+            let sniffBadge = MediaImageDecoder.sniffActualContainerBadge(atPath: path)
+            let isAnim = (sniffBadge != nil) && (MediaImageDecoder.imageFrameCount(atPath: path) > 1)
             DispatchQueue.main.async {
                 guard let self, self.lastRenderedRev == revSnapshot else { return }
                 self.animatedProbeInFlight.remove(itemIdx)
                 if self.animatedProbeCache.count > 8192 {
                     self.animatedProbeCache.removeAll(keepingCapacity: true)
+                    self.animatedBadgeCache.removeAll(keepingCapacity: true)
                 }
                 self.animatedProbeCache[itemIdx] = isAnim
+                if isAnim, let badge = sniffBadge {
+                    self.animatedBadgeCache[itemIdx] = badge
+                }
+                if isAnim,
+                   let iid = triggerHoverItemId,
+                   self.hoveredIdx == itemIdx,
+                   self.hoveredAnimItemIdx != itemIdx
+                {
+                    self.hoveredAnimItemIdx = itemIdx
+                    self.skimCache?.noteAnimatedImageHover(itemId: iid, originalPathProvider: { lib.originalPath(itemIdx: itemIdx) })
+                }
                 self.requestRender()
             }
         }
@@ -462,22 +480,27 @@ extension MetalWallHostView {
 
         // True multi-frame animation detection from Rust `MEDIA_FLAG_ANIMATED` (static WebP never gets false "GIF"!)
         if (r.media_flags & TroveMediaFlags.animated) != 0 {
+            if let realBadge = animatedBadgeCache[r.item_idx] { return realBadge }
             if ext == "PNG" || ext == "APNG" { return "APNG" }
             if ext == "WEBP" { return "WEBP" }
             if ext == "AVIF" { return "AVIF" }
-            return ext ?? "GIF"
+            if ext == "GIF" || ext == "HEICS" { return ext }
+            // Disguised extension (e.g. animated WebP saved as `.jpg`/`.jpeg`/`.jfif`): sniff true container badge once.
+            probeAnimatedAsyncIfNeeded(itemIdx: r.item_idx, lib: lib)
+            return "WEBP"
+        }
+        if let confirmedAnim = animatedProbeCache[r.item_idx] {
+            if confirmedAnim {
+                if let realBadge = animatedBadgeCache[r.item_idx] { return realBadge }
+                return ext == "PNG" ? "APNG" : (ext ?? "ANIM")
+            }
+            if (r.flags & 2) != 0 {
+                return isHDR ? "HDR" : nil
+            }
         }
         if (r.flags & 2) != 0 {
             if ext == "GIF" {
                 return "GIF"
-            }
-            // For V4 layouts, `ext_code != 0` means Rust probed `media_flags`: static WebP stays unbadged
-            // unless an async fallback probe explicitly confirms multi-frame animation (e.g. legacy Eagle cache).
-            if let confirmedAnim = animatedProbeCache[r.item_idx] {
-                if confirmedAnim {
-                    return ext == "PNG" ? "APNG" : (ext ?? "ANIM")
-                }
-                return isHDR ? "HDR" : nil
             }
             if r.ext_code == 0 {
                 probeAnimatedAsyncIfNeeded(itemIdx: r.item_idx, lib: lib)

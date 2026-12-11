@@ -152,7 +152,7 @@ fn item_media_kind_and_flags(
     let anim_bit = if (eff_traits & trait_bits::ANIMATED) != 0 { 1u8 << 1 } else { 0 };
     let alpha_trait_bit = if (eff_traits & trait_bits::HAS_ALPHA) != 0 { 1u8 << 2 } else { 0 };
     match ext_lower.as_bytes() {
-        b"jpg" | b"jpeg" | b"bmp" => (0, missing_bit | anim_bit | alpha_trait_bit),
+        b"jpg" | b"jpeg" | b"jfif" | b"bmp" => (0, missing_bit | anim_bit | alpha_trait_bit),
         b"png" | b"heic" | b"heif" | b"avif" | b"ico" | b"tif" | b"tiff" | b"tga" | b"webp"
         | b"gif" => (0, missing_bit | anim_bit | (1 << 2)),
         b"mp4" | b"mov" | b"webm" | b"mkv" => (1, missing_bit | alpha_trait_bit),
