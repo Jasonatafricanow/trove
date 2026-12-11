@@ -192,35 +192,49 @@ enum RemoteTaxonomyDispatchService {
                 return frames
             }
         }
-        if let b64 = encodeImageFileBase64(path: path, maxSide: maxSide, quality: quality) {
-            return [b64]
+        if let frames = encodeImageFramesBase64(path: path, maxSide: maxSide, quality: quality), !frames.isEmpty {
+            return frames
         }
         if let thumb = thumbPath, !thumb.isEmpty,
-           let b64 = encodeImageFileBase64(path: thumb, maxSide: maxSide, quality: quality) {
-            return [b64]
+           let frames = encodeImageFramesBase64(path: thumb, maxSide: maxSide, quality: quality), !frames.isEmpty {
+            return frames
         }
         return []
     }
 
-    private static func encodeImageFileBase64(path: String, maxSide: Int, quality: CGFloat) -> String? {
-        let url = URL(fileURLWithPath: path)
+    private static func encodeImageFramesBase64(path: String, maxSide: Int, quality: CGFloat) -> [String]? {
         guard FileManager.default.fileExists(atPath: path),
-              let src = CGImageSourceCreateWithURL(url as CFURL, nil)
+              let src = MediaImageDecoder.createImageSource(atPath: path)
         else {
             return nil
         }
+        let count = CGImageSourceGetCount(src)
+        guard count > 0 else { return nil }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxSide,
         ]
-        guard let cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
-            ?? CGImageSourceCreateImageAtIndex(src, 0, nil)
-        else {
-            return nil
+        // For animated WebP/GIF/APNG (including fake `.jpg` extension), sample up to 3 representative frames.
+        let indices: [Int]
+        if count <= 1 {
+            indices = [0]
+        } else if count == 2 {
+            indices = [0, 1]
+        } else {
+            indices = [0, count / 2, max(1, Int(Double(count - 1) * 0.85))]
         }
-        return encodeCGImageToJPEGBase64(cgImg, quality: quality)
+        var out: [String] = []
+        for idx in indices {
+            if let cgImg = CGImageSourceCreateThumbnailAtIndex(src, idx, opts as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(src, idx, nil),
+               let b64 = encodeCGImageToJPEGBase64(cgImg, quality: quality)
+            {
+                out.append(b64)
+            }
+        }
+        return out.isEmpty ? nil : out
     }
 
     private static func extractVideoKeyframesBase64(

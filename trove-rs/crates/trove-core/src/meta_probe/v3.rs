@@ -309,6 +309,14 @@ fn finalize_v3_probe(
         out.traits &= !trait_bits::ANIMATED;
         out.domain = AssetDomain::Visual2d;
         out.subtype = AssetSubtype::RasterImage;
+    } else if out.domain == AssetDomain::Visual2d
+        && out.subtype == AssetSubtype::RasterImage
+        && (out.base.frame_count > 1 || (out.base.media_flags & MEDIA_FLAG_ANIMATED) != 0)
+    {
+        // Upgrade disguised/mismatched-extension animated WebP/GIF/APNG/AVIF (e.g. animated WebP saved as `.jpg`/`.jfif`/`.png`)
+        out.traits |= trait_bits::ANIMATED;
+        out.domain = AssetDomain::MotionVideo;
+        out.subtype = AssetSubtype::AnimatedImage;
     }
 
     if out.embedded_preview.is_none() {

@@ -282,6 +282,12 @@ struct LightboxOverlayView: View {
             if traits.contains(.animated) {
                 return false
             }
+            if LightboxMediaKind.isDisguisedAnimatedCandidateExt(normExt),
+               let op = appState.libHandle?.originalPath(itemIdx: itemIdx),
+               MediaImageDecoder.sniffAnimatedContainerUTI(atPath: op) != nil
+            {
+                return false
+            }
             let domain = TroveLibraryHandle.parseDomain(from: detail, fallbackExt: ext)
             if domain != .visual2d && domain != .unknown {
                 return false
@@ -2929,7 +2935,7 @@ struct LightboxOverlayView: View {
         if (fastKind == .video || resolvedStage == .videoMotionStage), AmbientAudioEngine.shared.isPlaying {
             AmbientAudioEngine.shared.pause()
         }
-        if fastKind != .staticImage || !LightboxMediaKind.isAnimatedCandidateExt(ext) {
+        if fastKind != .staticImage || !LightboxMediaKind.isDisguisedAnimatedCandidateExt(ext) {
             animatedController.teardown()
         }
 
@@ -2946,12 +2952,17 @@ struct LightboxOverlayView: View {
         }
 
         // Early animated image detection: route directly to `.animatedRaster` without spinning up & tearing down Metal stage.
+        // Fast 64-byte magic sniff catches both real `.webp` and fake-extension animated WebP/GIF/APNG (e.g. `.jpg` / `.jfif`).
         let detailFrameCount = (detail?["frameCount"] as? Int) ?? 0
         let isKnownAnimated: Bool = {
             if resolvedStage == .animatedRaster || ctx.traits.contains(.animated) || detailFrameCount > 1 {
                 return true
             }
-            if normExt == "gif" || normExt == "apng", let op = safeOrigPath {
+            if let op = safeOrigPath,
+               (normExt == "gif" || normExt == "apng" || normExt == "webp"
+                   || (LightboxMediaKind.isDisguisedAnimatedCandidateExt(normExt)
+                       && MediaImageDecoder.sniffAnimatedContainerUTI(atPath: op) != nil))
+            {
                 return MediaImageDecoder.imageFrameCount(atPath: op) > 1
             }
             return false
@@ -3064,10 +3075,11 @@ struct LightboxOverlayView: View {
             isPrimaryPresented = true
         }
 
-        // Only check unindexed WebP / PNG / AVIF / HEICS for multi-frame animation off-main (no 4096px CPU decode).
+        // Only check unindexed WebP / PNG / AVIF / HEICS (or fake-extension animated containers) off-main.
         if normExt != "gif" && normExt != "apng",
-           LightboxMediaKind.isAnimatedCandidateExt(ext),
-           let op = safeOrigPath
+           LightboxMediaKind.isDisguisedAnimatedCandidateExt(ext),
+           let op = safeOrigPath,
+           (LightboxMediaKind.isAnimatedCandidateExt(ext) || MediaImageDecoder.sniffAnimatedContainerUTI(atPath: op) != nil)
         {
             let expectedIdx = itemIdx
             loadTask = Task.detached(priority: .utility) {
@@ -3163,6 +3175,7 @@ struct LightboxOverlayView: View {
             if normExt == "gif" || normExt == "apng" { return nil }
             guard let path = orig ?? lib.thumbPath(itemIdx: nIdx), !path.isEmpty else { return nil }
             if ICloudPlatformService.isDataless(path: path) { return nil }
+            if MediaImageDecoder.sniffAnimatedContainerUTI(atPath: path) != nil { return nil }
             return path
         }
         guard !paths.isEmpty else { return }

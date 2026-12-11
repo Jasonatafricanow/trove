@@ -2026,6 +2026,28 @@ use trove_types::taxonomy::{trait_bits, AssetDomain, AssetSubtype, CardGrammar};
         assert!(ai.prompt.contains("cyberpunk samurai"));
         assert_eq!(ai.seed.as_deref(), Some("987654321"));
 
+        // 2b. Disguised/fake-extension animated WebP saved as `.jpg` must upgrade to MotionVideo / AnimatedImage
+        let mut anim_webp_as_jpg = b"RIFF\x00\x00\x00\x00WEBP".to_vec();
+        anim_webp_as_jpg.extend_from_slice(b"VP8X");
+        anim_webp_as_jpg.extend_from_slice(&10u32.to_le_bytes());
+        anim_webp_as_jpg.extend_from_slice(&[0x12, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+        anim_webp_as_jpg.extend_from_slice(b"ANIM");
+        anim_webp_as_jpg.extend_from_slice(&6u32.to_le_bytes());
+        anim_webp_as_jpg.extend_from_slice(&[0; 6]);
+        for _ in 0..3 {
+            anim_webp_as_jpg.extend_from_slice(b"ANMF");
+            anim_webp_as_jpg.extend_from_slice(&4u32.to_le_bytes());
+            anim_webp_as_jpg.extend_from_slice(&[0; 4]);
+        }
+        let body_len = (anim_webp_as_jpg.len() - 8) as u32;
+        anim_webp_as_jpg[4..8].copy_from_slice(&body_len.to_le_bytes());
+        let p_fake_jpg = probe_bytes_v3(&anim_webp_as_jpg, "jpg");
+        assert_eq!(p_fake_jpg.base.frame_count, 3);
+        assert_ne!(p_fake_jpg.base.media_flags & MEDIA_FLAG_ANIMATED, 0);
+        assert_ne!(p_fake_jpg.traits & trait_bits::ANIMATED, 0, "disguised .jpg animated WebP must set ANIMATED trait");
+        assert_eq!(p_fake_jpg.domain, AssetDomain::MotionVideo, "disguised .jpg animated WebP must upgrade to MotionVideo");
+        assert_eq!(p_fake_jpg.subtype, AssetSubtype::AnimatedImage, "disguised .jpg animated WebP must upgrade to AnimatedImage");
+
         // 3. Standalone GLB PBR slots mask
         let gltf_json = br#"{"asset":{"version":"2.0"},"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}},"normalTexture":{"index":2},"emissiveTexture":{"index":3}}]}"#;
         let mut json_padded = gltf_json.to_vec();

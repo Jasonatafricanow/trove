@@ -195,15 +195,29 @@ extension MetalWallHostView {
                     needRender = true
                 }
                 let isConfirmedAnimated = ((rect.media_flags & TroveMediaFlags.animated) != 0)
-                    || ((rect.flags & 2) != 0 && (rect.ext_code == 0 || animatedProbeCache[hit] == true))
+                    || animatedProbeCache[hit] == true
+                    || ((rect.flags & 2) != 0 && rect.ext_code == 0)
                 if enableHoverLivePlayback,
-                   isConfirmedAnimated,
                    rect.w >= 56.0,
                    let iid = fastItemId(for: hit, lib: lib)
                 {
-                    if hoveredAnimItemIdx != hit {
-                        hoveredAnimItemIdx = hit
-                        skimCache?.noteAnimatedImageHover(itemId: iid, originalPathProvider: { lib.originalPath(itemIdx: hit) })
+                    if isConfirmedAnimated {
+                        if hoveredAnimItemIdx != hit {
+                            hoveredAnimItemIdx = hit
+                            skimCache?.noteAnimatedImageHover(itemId: iid, originalPathProvider: { lib.originalPath(itemIdx: hit) })
+                            needRender = true
+                        }
+                    } else if rect.media_kind == MediaKind.image.rawValue && animatedProbeCache[hit] == nil {
+                        // One-time 64-byte magic sniff for legacy/unindexed fake-extension animated WebP (e.g. `.jpg` / `.jfif`).
+                        if hoveredAnimItemIdx != nil {
+                            hoveredAnimItemIdx = nil
+                            skimCache?.stopAnimatedImageHover()
+                            needRender = true
+                        }
+                        probeAnimatedAsyncIfNeeded(itemIdx: hit, lib: lib, triggerHoverItemId: iid)
+                    } else if hoveredAnimItemIdx != nil {
+                        hoveredAnimItemIdx = nil
+                        skimCache?.stopAnimatedImageHover()
                         needRender = true
                     }
                 } else if hoveredAnimItemIdx != nil {
