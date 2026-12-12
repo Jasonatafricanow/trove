@@ -328,7 +328,7 @@ mod tests {
     impl RemoteHttpTransport for FallbackMockTransport {
         fn execute(&self, req: RemoteHttpRequest) -> StoreResult<RemoteHttpResponse> {
             // Simulate LAN worker offline (503) -> cloud fallback succeeds (200)
-            if req.url.starts_with("http://192.168.1.99:8790") {
+            if req.url.starts_with("http://198.51.100.99:8790") {
                 return Ok(RemoteHttpResponse {
                     status: 503,
                     headers: HashMap::new(),
@@ -361,7 +361,7 @@ mod tests {
     fn lan_worker_falls_back_to_cloud_and_sorts_semantic_hits() {
         let cfg = RemoteInferenceConfig {
             mode: WorkerMode::LanWorker,
-            lan_worker_url: "http://192.168.1.99:8790".to_string(),
+            lan_worker_url: "http://198.51.100.99:8790".to_string(),
             lan_worker_token: "lan-tok".to_string(),
             cloud_api_url: Some("https://cloud.example.com".to_string()),
             cloud_api_token: Some("cloud-tok".to_string()),
