@@ -67,7 +67,20 @@ jobs:
       - name: Rust workspace tests & targeted release build (trove-ffi + trove CLI)
         run: |
           cd trove-rs
-          cargo test --workspace --no-fail-fast
+          set +e
+          cargo test --workspace --no-fail-fast 2>&1 | tee /tmp/cargo_test_arm64.log
+          test_rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$test_rc" -ne 0 ]; then
+            {
+              echo "### Rust Workspace Test Failures (macOS 15 arm64)"
+              echo ""
+              echo '```text'
+              grep -E '(^test .* FAILED$|panicked at|assertion|failures:|^error(\[|:))' /tmp/cargo_test_arm64.log | tail -n 80 || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$test_rc"
+          fi
           cargo build --release -p trove-ffi
           cargo build --release -p trove-migrate --bin trove
 
@@ -93,6 +106,7 @@ jobs:
 
   x86_64-legacy-intel:
     name: Legacy Intel Cross-Build, Rosetta 2 E2E & Non-Apple GPU Gate (macOS 13+ x86_64)
+    needs: [rust-and-native-mac]
     if: >-
       github.event_name == 'pull_request' ||
       github.event_name == 'schedule' ||
@@ -135,7 +149,20 @@ jobs:
           RUSTFLAGS: '-C target-feature=+sse4.2,+popcnt'
         run: |
           cd trove-rs
-          cargo test --workspace --target x86_64-apple-darwin --no-fail-fast
+          set +e
+          cargo test --workspace --target x86_64-apple-darwin --no-fail-fast 2>&1 | tee /tmp/cargo_test_x86_64.log
+          test_rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$test_rc" -ne 0 ]; then
+            {
+              echo "### Rust Workspace Test Failures (macOS 13+ x86_64)"
+              echo ""
+              echo '```text'
+              grep -E '(^test .* FAILED$|panicked at|assertion|failures:|^error(\[|:))' /tmp/cargo_test_x86_64.log | tail -n 80 || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$test_rc"
+          fi
           cargo build --release --target x86_64-apple-darwin -p trove-ffi
           cargo build --release --target x86_64-apple-darwin -p trove-migrate --bin trove
 
@@ -174,6 +201,7 @@ jobs:
 
   nightly-scale-500k:
     name: Nightly 500k Scale & Stress Gate (macOS 15 arm64)
+    needs: [x86_64-legacy-intel]
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_500k_stress == 'true')
     runs-on: macos-15
     timeout-minutes: 45
