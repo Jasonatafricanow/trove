@@ -1018,7 +1018,7 @@ mod tests {
         let dav = WebDavProvider::new(
             WebDavConfig {
                 provider_id: "nas-dav".to_string(),
-                base_url: "http://192.168.1.10:5005".to_string(),
+                base_url: "http://198.51.100.10:5005".to_string(),
                 root_prefix: "dav/media".to_string(),
                 auth_header: Some("Basic dGVzdDp0ZXN0".to_string()),
                 read_only: true,

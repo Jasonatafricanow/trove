@@ -211,7 +211,7 @@ struct RemoteStorageMountSettingsSection: View {
                 TroveL10n.t("remote.storage.webdav.row", fallback: "WebDAV 端点")
             ) {
                 HStack(spacing: 8) {
-                    TextField("http://192.168.1.10:5005/dav", text: $webDavURL)
+                    TextField("http://nas.local:5005/dav", text: $webDavURL)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 185)
                     SecureField("Basic ...", text: $webDavAuth)
@@ -431,7 +431,7 @@ struct RemoteGPUWorkerSettingsSection: View {
                 TroveSettingsRow(
                     TroveL10n.t("remote.worker.url_row", fallback: "Worker 地址")
                 ) {
-                    TextField("https://worker.example.com 或 http://192.168.x.x:8790", text: $settings.lanWorkerURL)
+                    TextField("https://worker.example.com 或 http://worker.local:8790", text: $settings.lanWorkerURL)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 280)
                 }
