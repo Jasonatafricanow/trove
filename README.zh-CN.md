@@ -28,6 +28,12 @@
 
 </div>
 
+> [!NOTE]
+> **本 Fork 增强说明（`Jasonatafricanow/trove`，较上游 `RAINAZE/trove` 领先 18 个提交）** — 已向上游提交 PR：[`RAINAZE/trove#1`](https://github.com/RAINAZE/trove/pull/1)（CI/XMP/SDK 修复）与 [`RAINAZE/trove#2`](https://github.com/RAINAZE/trove/pull/2)（远程冷源存储与 GPU 分类工作台）。
+> - **统一远程冷源存储（`StorageProvider`）**：新增 SMB NAS、WebDAV（`PROPFIND` + HTTP Range）与 Google Drive（OAuth PKCE + Drive v3 `changes.list` 增量同步 + Byte-Range 流式读取），配套跨平台本地盘 `STATE_DIR` 安全护栏（拒绝在 SMB/iCloud 挂载盘落库）与有界本地 LRU 缓存。
+> - **外置 GPU 分类打标工作台**：新增远端 GPU 推理协议、动态 SQLite 元数据 Schema 引擎、独立 Docker GPU Worker（视频关键帧、闭集分类与纠错闭环）、Colab L4 24 小时断连安全 SQLite Drive 热备 + vLLM `guided_json`，以及原生 macOS 设置与分类工作台 UI。
+> - **媒体与工具链修复**：1:1 严格边界内人像裁切防边缘拉伸、跨 Rust `meta_probe` 与 Swift 64 字节魔数嗅探的伪装后缀动图 WebP/GIF/APNG/AVIF 全链路兼容、同秒 XMP sidecar 对账修复、Xcode 16.4 / macOS 15.5 SDK 与 Swift 6.1 BC7 编译超时修复。详见 [`CHANGELOG.md`](CHANGELOG.md)。
+
 ---
 
 ## 实时运行效果

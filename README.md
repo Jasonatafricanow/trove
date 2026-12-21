@@ -29,6 +29,12 @@ No Electron. No Python runtime. Fast past 500,000 assets at 120 Hz.
 
 </div>
 
+> [!NOTE]
+> **Fork Enhancements (`Jasonatafricanow/trove`, +18 commits vs. `RAINAZE/trove`)** — Upstream PRs: [`RAINAZE/trove#1`](https://github.com/RAINAZE/trove/pull/1) (CI/XMP/SDK fixes) & [`RAINAZE/trove#2`](https://github.com/RAINAZE/trove/pull/2) (remote cold storage & GPU taxonomy).
+> - **Remote Cold-Source Storage (`StorageProvider`)**: Added SMB NAS, WebDAV (`PROPFIND` + HTTP Range), and Google Drive (OAuth PKCE + Drive v3 `changes.list` incremental sync + Byte-Range) providers with a local-only `STATE_DIR` volume guard (`statfs`/`MNT_LOCAL`) and bounded local LRU streaming cache.
+> - **External GPU Taxonomy & Tagging Workbench**: Added remote GPU inference client protocol, dynamic SQLite metadata schema engine, standalone Docker GPU worker (video keyframes, closed-set taxonomy, correction loop), Colab L4 24h-safe SQLite Drive hot-backup + vLLM `guided_json`, and native macOS Settings & Taxonomy Workbench UI.
+> - **Media & Toolchain Fixes**: Strict 1:1 in-bounds face portrait cropping (`kvImageBackgroundColorFill`), disguised/fake-extension animated WebP/GIF/APNG/AVIF detection across Rust `meta_probe` & Swift 64-byte magic-header sniffing, same-tick XMP sidecar reconcile fix, Xcode 16.4 / macOS 15.5 SDK & Swift 6.1 BC7 type-checker fixes, and fork arm64 DMG workflow. See full details in [`CHANGELOG.md`](CHANGELOG.md).
+
 ---
 
 ## In Motion
