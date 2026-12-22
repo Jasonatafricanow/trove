@@ -431,18 +431,30 @@ struct RemoteGPUWorkerSettingsSection: View {
                 TroveSettingsRow(
                     TroveL10n.t("remote.worker.url_row", fallback: "Worker 地址")
                 ) {
-                    TextField("https://worker.example.com 或 http://worker.local:8790", text: $settings.lanWorkerURL)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 280)
+                    if settings.mode == .cloudApi {
+                        TextField("https://api.example.com/v1", text: $settings.cloudAPIURL)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 280)
+                    } else {
+                        TextField("https://worker.example.com 或 http://worker.local:8790", text: $settings.lanWorkerURL)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 280)
+                    }
                 }
 
                 TroveSettingsRowDivider()
                 TroveSettingsRow(
                     TroveL10n.t("remote.worker.token_row", fallback: "Bearer Token")
                 ) {
-                    SecureField("TROVE_WORKER_TOKEN", text: $settings.lanWorkerToken)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 280)
+                    if settings.mode == .cloudApi {
+                        SecureField("CLOUD_API_TOKEN", text: $settings.cloudAPIToken)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 280)
+                    } else {
+                        SecureField("TROVE_WORKER_TOKEN", text: $settings.lanWorkerToken)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 280)
+                    }
                 }
 
                 TroveSettingsRowDivider()
@@ -461,9 +473,11 @@ struct RemoteGPUWorkerSettingsSection: View {
                     style: .accent,
                     compact: true
                 ) {
-                    _ = settings.save()
-                    probeIsError = false
-                    probeStatus = TroveL10n.t("remote.worker.status.saved", fallback: "已保存至本机 STATE_DIR/remote-worker-config.json")
+                    let saved = settings.save()
+                    probeIsError = !saved
+                    probeStatus = saved
+                        ? TroveL10n.t("remote.worker.status.saved", fallback: "配置已保存（Token 已安全存入 macOS 钥匙串）")
+                        : TroveL10n.t("remote.worker.status.save_failed", fallback: "配置或 macOS 钥匙串保存失败")
                 }
 
                 if settings.mode != .disabled {

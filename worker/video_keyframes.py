@@ -7,11 +7,57 @@ long videos stay within bounded VLM token/latency budgets.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, Sequence
+from typing import Any, List, Sequence
+
+ASSET_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
+
+
+def validate_asset_id(asset_id: Any) -> str:
+    """Validate `asset_id` against `^[A-Za-z0-9_-]{1,128}$` to prevent path traversal."""
+    if not isinstance(asset_id, str) or not ASSET_ID_RE.fullmatch(asset_id):
+        raise ValueError("Invalid asset_id: must match ^[A-Za-z0-9_-]{1,128}$")
+    return asset_id
+
+
+def resolve_keyframe_dir(data_dir: Path, asset_id: str) -> Path:
+    """Validate `asset_id` and confine its keyframe output directory inside `data_dir / 'keyframes'`."""
+    valid_id = validate_asset_id(asset_id)
+    keyframes_root = (Path(data_dir) / "keyframes").resolve()
+    kf_dir = (keyframes_root / valid_id).resolve()
+    if not kf_dir.is_relative_to(keyframes_root) or kf_dir == keyframes_root:
+        raise ValueError("Keyframe directory escapes allowed keyframes root")
+    return kf_dir
+
+
+def resolve_allowed_media_path(
+    raw_uri: Any,
+    allowed_media_roots: Sequence[Path],
+) -> Path:
+    """Resolve a local media path and verify it lies inside an explicitly configured media root."""
+    if not isinstance(raw_uri, str):
+        raise ValueError("Media URI must be a string")
+    cleaned = raw_uri.strip()
+    if not cleaned or "\x00" in cleaned:
+        raise ValueError("Media URI is empty or contains invalid characters")
+    lower = cleaned.lower()
+    if "://" in cleaned or lower.startswith("file:"):
+        raise PermissionError(
+            "Remote or scheme-prefixed media URIs are not permitted for local file access"
+        )
+    if not allowed_media_roots:
+        raise PermissionError(
+            "Local media file access is disabled; configure TROVE_ALLOWED_MEDIA_ROOTS or provide keyframe_base64"
+        )
+    resolved_roots = [Path(root).resolve() for root in allowed_media_roots]
+    candidate = Path(cleaned).resolve()
+    if not any(candidate.is_relative_to(root) for root in resolved_roots):
+        raise PermissionError("Media path is outside configured allowed_media_roots")
+    return candidate
 
 
 @dataclass(frozen=True)
@@ -75,21 +121,26 @@ def extract_video_keyframes(
     out_dir: Path,
     max_frames: int = 8,
     scene_threshold: float = 0.30,
+    allowed_media_roots: Sequence[Path] = (),
 ) -> List[KeyframeCandidate]:
     """Extract scene-change keyframes via ffmpeg, deduplicate, and cap to `max_frames`."""
+    resolved_video = resolve_allowed_media_path(str(video_path), allowed_media_roots)
     ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg or not video_path.is_file():
+    if not ffmpeg or not resolved_video.is_file():
         return []
 
     out_dir.mkdir(parents=True, exist_ok=True)
     pattern = str(out_dir / "kf_%04d.jpg")
     cmd = [
         ffmpeg,
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
+        "-protocol_whitelist",
+        "file",
         "-i",
-        str(video_path),
+        str(resolved_video),
         "-vf",
         f"select='gt(scene,{scene_threshold})',scale='min(768,iw)':-2",
         "-vsync",
@@ -107,11 +158,14 @@ def extract_video_keyframes(
     if not files:
         fallback_cmd = [
             ffmpeg,
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
+            "-protocol_whitelist",
+            "file",
             "-i",
-            str(video_path),
+            str(resolved_video),
             "-vf",
             "fps=0.25,scale='min(768,iw)':-2",
             "-frames:v",

@@ -6621,7 +6621,7 @@
 "remote.worker.token_row" = "Bearer Token";
 "remote.worker.fallback_row" = "Fallback to Cloud API when Worker is offline";
 "remote.worker.action.save" = "Save Settings";
-"remote.worker.status.saved" = "Saved to local STATE_DIR/remote-worker-config.json";
+"remote.worker.status.saved" = "Settings saved (tokens stored securely in macOS Keychain)";
 "remote.worker.action.probe" = "Test Worker Health";
 
 /* Remote GPU Worker Taxonomy & Tagging Workbench */

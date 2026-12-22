@@ -6621,7 +6621,7 @@
 "remote.worker.token_row" = "Bearer Token";
 "remote.worker.fallback_row" = "算力机离线时允许回退云端 API";
 "remote.worker.action.save" = "保存配置";
-"remote.worker.status.saved" = "已保存至本机 STATE_DIR/remote-worker-config.json";
+"remote.worker.status.saved" = "配置已保存（Token 已安全存入 macOS 钥匙串）";
 "remote.worker.action.probe" = "探测算力机健康状态";
 
 /* Remote GPU Worker Taxonomy & Tagging Workbench */

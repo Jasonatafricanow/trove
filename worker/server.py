@@ -11,25 +11,41 @@ Exposes:
 
 from __future__ import annotations
 
+import hmac
 import json
 import queue
 import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
-from .backends import InferenceBackend, build_vision_user_content, two_stage_semantic_rank
+from .backends import (
+    InferenceBackend,
+    build_vision_user_content,
+    two_stage_semantic_rank,
+    validate_and_normalize_keyframe,
+)
 from .colab_sync import ColabDriveBackupManager
-from .config import WorkerConfig
+from .config import WorkerConfig, is_loopback_host
 from .correction_loop import CorrectionFeedbackStore, compile_schema_vlm_prompt
 from .taxonomy import ClosedSetTaxonomyClassifier
-from .video_keyframes import extract_video_keyframes
+from .video_keyframes import (
+    extract_video_keyframes,
+    resolve_allowed_media_path,
+    resolve_keyframe_dir,
+    validate_asset_id,
+)
 
 WORKER_VERSION = "0.9.5-worker.1"
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request has an invalid, negative, or oversized Content-Length."""
 
 
 class JobStore:
@@ -62,11 +78,16 @@ class JobStore:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def create_job(self, job_id: str, request: Dict[str, Any]) -> None:
         now = int(time.time() * 1000)
@@ -161,6 +182,7 @@ class WorkerRuntime:
         config: WorkerConfig,
         backend: Optional[InferenceBackend] = None,
     ) -> None:
+        config.validate_security()
         self.config = config
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
         self.backup_manager: Optional[ColabDriveBackupManager] = None
@@ -225,10 +247,13 @@ class WorkerRuntime:
         few_shots = self.feedback.recent_few_shots(library_id, schema_id, limit=6)
         anchors = self.feedback.load_category_anchors(library_id, schema_id)
 
+        keyframes_root = self.config.data_dir / "keyframes"
         for item in items:
-            asset_id = item.get("assetId", "")
+            raw_asset_id = item.get("assetId", "")
+            asset_id = raw_asset_id if isinstance(raw_asset_id, str) else str(raw_asset_id)
             src = item.get("sourceRef") or {}
             try:
+                asset_id = validate_asset_id(raw_asset_id)
                 if job_type == "taxonomy_classify":
                     categories = schema.get("taxonomy") or []
                     clf = ClosedSetTaxonomyClassifier(
@@ -252,6 +277,7 @@ class WorkerRuntime:
                     user_msg = build_vision_user_content(
                         f"Classify asset {asset_id} from {src.get('uri', '')}",
                         images_base64=b64_frames,
+                        allowed_keyframes_dir=keyframes_root,
                     )
                     vlm_out, provider_used = self.backend.infer_vlm_json(
                         prompt,
@@ -299,21 +325,34 @@ class WorkerRuntime:
                     # vlm_schema_tag or video_keyframe_tag
                     keyframes = list(src.get("keyframes") or [])
                     is_b64 = src.get("kind") == "keyframe_base64"
+                    extracted_local = False
                     if job_type == "video_keyframe_tag" and not keyframes and src.get("uri"):
-                        kf_dir = self.config.data_dir / "keyframes" / asset_id
+                        kf_dir = resolve_keyframe_dir(self.config.data_dir, asset_id)
+                        video_path = resolve_allowed_media_path(
+                            src["uri"], self.config.allowed_media_roots
+                        )
                         extracted = extract_video_keyframes(
-                            Path(src["uri"]), kf_dir, max_frames=self.config.max_video_keyframes
+                            video_path,
+                            kf_dir,
+                            max_frames=self.config.max_video_keyframes,
+                            allowed_media_roots=self.config.allowed_media_roots,
                         )
                         keyframes = [k.frame_path for k in extracted]
+                        extracted_local = bool(keyframes)
                     prompt = compile_schema_vlm_prompt(schema, few_shot_corrections=few_shots)
-                    if is_b64 and keyframes:
+                    if (is_b64 or extracted_local) and keyframes:
                         user_msg = build_vision_user_content(
                             f"Analyze asset {asset_id} from {src.get('uri', '')}",
                             images_base64=keyframes,
+                            allowed_keyframes_dir=keyframes_root,
                         )
                     else:
+                        validated_kfs = [
+                            validate_and_normalize_keyframe(k, allowed_keyframes_dir=keyframes_root)
+                            for k in keyframes
+                        ]
                         user_msg = json.dumps(
-                            {"assetId": asset_id, "uri": src.get("uri", ""), "keyframes": keyframes},
+                            {"assetId": asset_id, "uri": src.get("uri", ""), "keyframes": validated_kfs},
                             ensure_ascii=False,
                         )
                     vlm_out, provider_used = self.backend.infer_vlm_json(
@@ -382,29 +421,65 @@ class WorkerRuntime:
 
 
 def make_http_server(runtime: WorkerRuntime) -> ThreadingHTTPServer:
+    runtime.config.validate_security()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+        def _send_json(self, status: int, payload: Dict[str, Any], close: bool = False) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(raw)
 
         def _authorized(self) -> bool:
-            tok = runtime.config.auth_token
-            if not tok:
-                return True
+            expected = runtime.config.auth_token.strip()
+            if not expected:
+                return bool(
+                    runtime.config.allow_insecure_local_dev
+                    and is_loopback_host(runtime.config.host)
+                )
             hdr = self.headers.get("Authorization", "")
-            return hdr == f"Bearer {tok}"
+            prefix = "Bearer "
+            if not hdr.startswith(prefix):
+                return False
+            provided = hdr[len(prefix) :]
+            return hmac.compare_digest(
+                provided.encode("utf-8"),
+                expected.encode("utf-8"),
+            )
 
         def _read_json(self) -> Dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get("Transfer-Encoding"):
+                raise PayloadTooLargeError("Transfer-Encoding is not supported")
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) > 1:
+                raise PayloadTooLargeError("Duplicate Content-Length header")
+            if not cl_headers:
+                length = 0
+            else:
+                raw_len = cl_headers[0].strip()
+                try:
+                    length = int(raw_len)
+                except ValueError as exc:
+                    raise PayloadTooLargeError("Invalid Content-Length header") from exc
+                if length < 0:
+                    raise PayloadTooLargeError("Negative Content-Length header")
+                if length > runtime.config.max_request_bytes:
+                    raise PayloadTooLargeError(
+                        f"Request body exceeds limit of {runtime.config.max_request_bytes} bytes"
+                    )
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON request body must be an object")
+            return parsed
 
         def do_GET(self) -> None:  # noqa: N802
             if not self._authorized():
@@ -442,6 +517,13 @@ def make_http_server(runtime: WorkerRuntime) -> ThreadingHTTPServer:
                 return
             try:
                 body = self._read_json()
+            except PayloadTooLargeError as exc:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"error": str(exc)},
+                    close=True,
+                )
+                return
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid_json: {exc}"})
                 return
@@ -476,6 +558,7 @@ def make_http_server(runtime: WorkerRuntime) -> ThreadingHTTPServer:
 
 def main() -> None:
     cfg = WorkerConfig.from_env()
+    cfg.validate_security()
     runtime = WorkerRuntime(cfg)
     srv = make_http_server(runtime)
     print(f"[trove-worker] listening on http://{cfg.host}:{cfg.port} (v{WORKER_VERSION})", flush=True)

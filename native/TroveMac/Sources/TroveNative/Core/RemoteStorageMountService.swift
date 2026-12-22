@@ -303,6 +303,42 @@ enum RemoteStorageConnectivity {
         }
     }
 
+    private static let allowedOAuthErrorCodes: Set<String> = [
+        "access_denied",
+        "invalid_request",
+        "unauthorized_client",
+        "unsupported_response_type",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+        "interaction_required",
+        "login_required",
+        "account_selection_required",
+        "consent_required",
+        "admin_policy_enforced",
+        "org_internal",
+    ]
+
+    private static func htmlEscape(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let aBytes = Array(a.utf8)
+        let bBytes = Array(b.utf8)
+        guard aBytes.count == bBytes.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<aBytes.count {
+            diff |= aBytes[i] ^ bBytes[i]
+        }
+        return diff == 0
+    }
+
     private static func startLoopbackOAuthReceiver(
         expectedState: String
     ) throws -> (port: UInt16, task: Task<String, Error>) {
@@ -340,26 +376,53 @@ enum RemoteStorageConnectivity {
             conn.start(queue: DispatchQueue.global(qos: .userInitiated))
             conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
                 let raw = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                let firstLine = raw.split(separator: "\r\n").first.map(String.init) ?? ""
-                let pathPart = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? ""
-                let comps = URLComponents(string: "http://127.0.0.1\(pathPart)")
+                let firstLine = raw.components(separatedBy: "\r\n").first ?? ""
+                let requestParts = firstLine.split(separator: " ", omittingEmptySubsequences: true)
+                let method = requestParts.first.map(String.init) ?? ""
+                let pathPart = requestParts.dropFirst().first.map(String.init) ?? ""
+                let comps = pathPart.hasPrefix("/") ? URLComponents(string: "http://127.0.0.1\(pathPart)") : nil
+
+                // Ignore unrelated requests (e.g. /favicon.ico or browser preconnects) without terminating OAuth.
+                guard method == "GET", comps?.path == "/oauth/callback" else {
+                    let bodyData = Data("Not Found".utf8)
+                    let httpResp = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+                    var respData = Data(httpResp.utf8)
+                    respData.append(bodyData)
+                    conn.send(content: respData, completion: .contentProcessed { _ in
+                        conn.cancel()
+                    })
+                    return
+                }
+
                 let queryItems = comps?.queryItems ?? []
                 let code = queryItems.first(where: { $0.name == "code" })?.value
                 let state = queryItems.first(where: { $0.name == "state" })?.value
                 let errParam = queryItems.first(where: { $0.name == "error" })?.value
 
-                if let code, !code.isEmpty, state == expectedState {
+                if let code, !code.isEmpty, let state, Self.constantTimeEquals(state, expectedState) {
                     let html = "<html><body style='font-family:-apple-system;padding:32px'><h2>Trove Google Drive 授权成功</h2><p>可以关闭此页面并返回 Trove。</p></body></html>"
-                    let httpResp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\(html)"
-                    conn.send(content: Data(httpResp.utf8), completion: .contentProcessed { _ in
+                    let bodyData = Data(html.utf8)
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n"
+                    var respData = Data(header.utf8)
+                    respData.append(bodyData)
+                    conn.send(content: respData, completion: .contentProcessed { _ in
                         conn.cancel()
                         box.resolve(.success(code), listener: listener)
                     })
                 } else {
-                    let reason = errParam ?? "state_mismatch"
-                    let html = "<html><body style='font-family:-apple-system;padding:32px'><h2>授权未完成</h2><p>\(reason)</p></body></html>"
-                    let httpResp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\(html)"
-                    conn.send(content: Data(httpResp.utf8), completion: .contentProcessed { _ in
+                    let rawReason: String
+                    if let errParam {
+                        rawReason = Self.allowedOAuthErrorCodes.contains(errParam) ? errParam : "oauth_error"
+                    } else {
+                        rawReason = "state_mismatch"
+                    }
+                    let safeReason = Self.htmlEscape(rawReason)
+                    let html = "<html><body style='font-family:-apple-system;padding:32px'><h2>授权未完成</h2><p>\(safeReason)</p></body></html>"
+                    let bodyData = Data(html.utf8)
+                    let header = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n"
+                    var respData = Data(header.utf8)
+                    respData.append(bodyData)
+                    conn.send(content: respData, completion: .contentProcessed { _ in
                         conn.cancel()
                         box.resolve(.failure(AuthError.stateMismatch), listener: listener)
                     })

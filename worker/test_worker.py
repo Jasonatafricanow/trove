@@ -259,6 +259,7 @@ class TestColabDriveHotBackup(unittest.TestCase):
             cfg1 = WorkerConfig(
                 host="127.0.0.1",
                 port=0,
+                auth_token="test-colab-backup-secret",
                 data_dir=local_v1,
                 drive_backup_dir=drive_backup,
                 backup_interval_sec=60,
@@ -281,6 +282,7 @@ class TestColabDriveHotBackup(unittest.TestCase):
             cfg2 = WorkerConfig(
                 host="127.0.0.1",
                 port=0,
+                auth_token="test-colab-backup-secret",
                 data_dir=local_v2,
                 drive_backup_dir=drive_backup,
                 backup_interval_sec=60,

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
+import re
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .config import WorkerConfig
@@ -50,19 +54,105 @@ def _extract_json_block(text: str) -> Dict[str, Any]:
     return parsed
 
 
+_DATA_IMAGE_URI_RE = re.compile(
+    r"\Adata:image/(?:jpeg|jpg|png|webp|gif);base64,([A-Za-z0-9+/=\r\n]+)\Z",
+    re.IGNORECASE,
+)
+_RAW_BASE64_RE = re.compile(r"\A[A-Za-z0-9+/=\r\n]+\Z")
+_URL_SCHEME_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9+.-]*://")
+_KEYFRAME_EXT_TO_MIME: Dict[str, str] = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def validate_and_normalize_keyframe(
+    raw: Any,
+    allowed_keyframes_dir: Optional[Path] = None,
+) -> str:
+    """Validate a keyframe entry and convert it into a safe `data:image/...;base64,...` URI.
+
+    Blocks SSRF via `http://` / `https://` / other URL schemes and restricts any local
+    file reference strictly to existing image files inside `allowed_keyframes_dir`.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("Keyframe entry must be a string")
+    s = raw.strip()
+    if not s:
+        raise ValueError("Keyframe entry must not be empty")
+
+    lower = s.lower()
+    if lower.startswith(("http://", "https://", "file:")) or _URL_SCHEME_RE.match(s):
+        raise ValueError("Remote or file URLs are not permitted in keyframes")
+
+    if lower.startswith("data:"):
+        m = _DATA_IMAGE_URI_RE.fullmatch(s)
+        if not m:
+            raise ValueError(
+                "Only data:image/(jpeg|jpg|png|webp|gif);base64,... URIs are permitted"
+            )
+        b64_payload = re.sub(r"\s+", "", m.group(1))
+        if not b64_payload:
+            raise ValueError("Empty base64 payload in data URI")
+        try:
+            base64.b64decode(b64_payload, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Invalid base64 payload in data URI") from exc
+        prefix = s.split(",", 1)[0]
+        return f"{prefix},{b64_payload}"
+
+    # Reject any existing host file outside `allowed_keyframes_dir`; allow validated local keyframes inside it.
+    if "\x00" not in s:
+        try:
+            cand = Path(s).resolve()
+            if cand.exists():
+                if allowed_keyframes_dir is not None:
+                    kf_root = Path(allowed_keyframes_dir).resolve()
+                    if cand.is_relative_to(kf_root) and cand != kf_root and cand.is_file():
+                        mime = _KEYFRAME_EXT_TO_MIME.get(cand.suffix.lower())
+                        if not mime:
+                            raise ValueError(
+                                f"Unsupported local keyframe image format: {cand.suffix}"
+                            )
+                        encoded = base64.b64encode(cand.read_bytes()).decode("ascii")
+                        return f"data:{mime};base64,{encoded}"
+                raise ValueError(
+                    "Local keyframe file must reside inside allowed keyframes directory"
+                )
+        except OSError:
+            # Long base64 strings may exceed OS path length limits; fall through to base64 validation.
+            pass
+
+    if not _RAW_BASE64_RE.fullmatch(s):
+        raise ValueError(
+            "Invalid keyframe: expected base64 image, data:image/...;base64,... URI, or validated local keyframe path"
+        )
+    compact = re.sub(r"\s+", "", s)
+    if not compact:
+        raise ValueError("Keyframe base64 payload must not be empty")
+    try:
+        base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 keyframe payload") from exc
+    return f"data:image/jpeg;base64,{compact}"
+
+
 def build_vision_user_content(
     text: str,
     images_base64: Sequence[str] = (),
+    allowed_keyframes_dir: Optional[Path] = None,
 ) -> Any:
-    """Build OpenAI Vision multimodal content payload from text + base64 JPEG/PNG keyframes."""
+    """Build OpenAI Vision multimodal content payload from text + validated base64/local keyframes."""
     if not images_base64:
         return text
     parts: List[Dict[str, Any]] = [{"type": "text", "text": text}]
     for raw in images_base64:
-        s = raw.strip()
-        if not s:
+        if isinstance(raw, str) and not raw.strip():
             continue
-        url = s if s.startswith("data:") or s.startswith("http://") or s.startswith("https://") else f"data:image/jpeg;base64,{s}"
+        url = validate_and_normalize_keyframe(raw, allowed_keyframes_dir=allowed_keyframes_dir)
         parts.append({"type": "image_url", "image_url": {"url": url}})
     return parts
 

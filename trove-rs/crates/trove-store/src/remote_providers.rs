@@ -614,6 +614,34 @@ pub struct GoogleDriveProvider {
     transport: Arc<dyn RemoteHttpTransport>,
 }
 
+fn validate_drive_id<'a>(id: &'a str, label: &str) -> StoreResult<&'a str> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(StoreError::InvalidArgument(format!(
+            "invalid Google Drive {label}: must match ^[A-Za-z0-9_-]{{1,128}}$"
+        )));
+    }
+    Ok(id)
+}
+
+/// RFC 3986 percent-encoding for URL query parameter values.
+fn percent_encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 impl GoogleDriveProvider {
     pub fn new(
         config: GoogleDriveConfig,
@@ -624,6 +652,7 @@ impl GoogleDriveProvider {
                 "GoogleDriveConfig requires non-empty provider_id and bearer_token".to_string(),
             ));
         }
+        validate_drive_id(&config.root_folder_id, "root_folder_id")?;
         Ok(Self { config, transport })
     }
 
@@ -636,7 +665,9 @@ impl GoogleDriveProvider {
 
     fn extract_file_id(rel_path: &str) -> StoreResult<String> {
         let clean = sanitize_remote_rel_path(rel_path)?;
-        Ok(clean.split('/').next().unwrap_or(&clean).to_string())
+        let fid = clean.split('/').next().unwrap_or(&clean);
+        validate_drive_id(fid, "file_id")?;
+        Ok(fid.to_string())
     }
 
     fn entry_from_drive(f: DriveFileObj) -> ProviderEntry {
@@ -711,15 +742,17 @@ impl StorageProvider for GoogleDriveProvider {
         cursor: Option<&str>,
         limit: usize,
     ) -> StoreResult<EnumerationBatch> {
+        let root_id = validate_drive_id(&self.config.root_folder_id, "root_folder_id")?;
         let page_size = if limit == 0 { 100 } else { limit.min(1000) };
+        let query = format!("'{root_id}' in parents and trashed=false");
+        let encoded_query = percent_encode_query_value(&query);
         let mut url = format!(
-            "{}/files?pageSize={page_size}&fields=nextPageToken,files(id,name,size,md5Checksum,trashed)&q='{}'+in+parents+and+trashed=false",
+            "{}/files?pageSize={page_size}&fields=nextPageToken,files(id,name,size,md5Checksum,trashed)&q={encoded_query}",
             self.config.api_base_url.trim_end_matches('/'),
-            self.config.root_folder_id
         );
-        if let Some(tok) = cursor {
+        if let Some(tok) = cursor.filter(|t| !t.is_empty()) {
             url.push_str("&pageToken=");
-            url.push_str(tok);
+            url.push_str(&percent_encode_query_value(tok));
         }
         let resp = self.transport.execute(RemoteHttpRequest {
             method: "GET".to_string(),
@@ -841,8 +874,9 @@ impl StorageProvider for GoogleDriveProvider {
             let batch = self.list_entries(None, None, 0)?;
             return Ok(diff_entries(batch.entries, known, None));
         };
+        let encoded_token = percent_encode_query_value(token);
         let url = format!(
-            "{}/changes?pageToken={token}&fields=nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,size,md5Checksum,trashed))",
+            "{}/changes?pageToken={encoded_token}&fields=nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,size,md5Checksum,trashed))",
             self.config.api_base_url.trim_end_matches('/')
         );
         let resp = self.transport.execute(RemoteHttpRequest {
@@ -1092,5 +1126,79 @@ mod tests {
             .unwrap();
         assert_eq!(hdr.bytes, b"ftyp");
         assert_eq!(hdr.total_size, 2048);
+    }
+
+    #[test]
+    fn google_drive_provider_rejects_invalid_ids_and_encodes_query_params() {
+        let transport = MockTransport::new(|req| {
+            let body = if req.url.contains("/changes?") {
+                br#"{"newStartPageToken":"next_1","changes":[]}"#.to_vec()
+            } else {
+                br#"{"files":[]}"#.to_vec()
+            };
+            Ok(RemoteHttpResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body,
+            })
+        });
+
+        let too_long = "a".repeat(129);
+        let bad_ids = [
+            "",
+            "root' or '1'='1",
+            "root&fields=*",
+            "root?alt=media",
+            "root#frag",
+            "root/sub",
+            "root space",
+            too_long.as_str(),
+        ];
+        for bad in bad_ids {
+            let cfg = GoogleDriveConfig::with_default_api("gdrive-1", bad, "ya29.test");
+            assert!(
+                GoogleDriveProvider::new(cfg, transport.clone()).is_err(),
+                "expected invalid root_folder_id to be rejected: {bad:?}"
+            );
+        }
+
+        let gd = GoogleDriveProvider::new(
+            GoogleDriveConfig::with_default_api("gdrive-1", "folder_ABC-123", "ya29.test"),
+            transport.clone(),
+        )
+        .unwrap();
+
+        for bad_path in [
+            "fid'bad/clip.mp4",
+            "fid?alt=media/clip.mp4",
+            "fid&fields=*/clip.mp4",
+            "fid#frag/clip.mp4",
+            "fid space/clip.mp4",
+        ] {
+            assert!(
+                gd.stat_entry(bad_path).is_err(),
+                "expected invalid Drive file_id in stat_entry to fail: {bad_path:?}"
+            );
+            assert!(
+                gd.read_range(bad_path, ByteRange { offset: 0, length: 4 })
+                    .is_err(),
+                "expected invalid Drive file_id in read_range to fail: {bad_path:?}"
+            );
+            assert!(
+                gd.locator_for(bad_path).is_err(),
+                "expected invalid Drive file_id in locator_for to fail: {bad_path:?}"
+            );
+        }
+
+        gd.list_entries(None, Some("tok&q=evil#frag?x=1"), 10)
+            .unwrap();
+        gd.diff_since(Some("chg&fields=*#frag"), &HashMap::new())
+            .unwrap();
+
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("q=%27folder_ABC-123%27%20in%20parents%20and%20trashed%3Dfalse"));
+        assert!(calls[0].contains("&pageToken=tok%26q%3Devil%23frag%3Fx%3D1"));
+        assert!(calls[1].contains("/changes?pageToken=chg%26fields%3D%2A%23frag&fields="));
     }
 }
