@@ -961,7 +961,7 @@ mod tests {
     fn smb_nas_provider_capabilities_and_offline_handling() {
         let missing = std::env::temp_dir().join("trove_nonexistent_smb_mount_xyz");
         let nas = SmbNasProvider::new(SmbNasConfig {
-            provider_id: "nas.local".to_string(),
+            provider_id: "MediaShare".to_string(),
             mount_root: missing,
             server_label: "nas.local".to_string(),
             read_only: true,
@@ -976,7 +976,7 @@ mod tests {
         assert!(nas.list_entries(None, None, 10).is_err());
 
         let loc = nas.locator_for("Colar/1001.jpg").unwrap();
-        assert_eq!(loc.canonical_uri, "smb://nas.local/nas.local/Colar/1001.jpg");
+        assert_eq!(loc.canonical_uri, "smb://nas.local/MediaShare/Colar/1001.jpg");
     }
 
     #[test]
