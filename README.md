@@ -13,7 +13,7 @@
 Native macOS digital asset management written in Swift, Metal, and Rust.  
 No Electron. No Python runtime. Fast past 500,000 assets at 120 Hz.
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [llms.txt](llms.txt)
 
 [![Release](https://img.shields.io/github/v/release/RAINAZE/trove?include_prereleases&style=flat-square&color=10B981)](https://github.com/RAINAZE/trove/releases/latest)
 [![macOS 15+ Apple Silicon](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple)](https://github.com/RAINAZE/trove/releases/download/v0.9.5/Trove-0.9.5-arm64.dmg)

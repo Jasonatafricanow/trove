@@ -1,0 +1,63 @@
+# trove (Fork: `Jasonatafricanow/trove`)
+
+> **FORK-DIFF READING GUIDE:** Native macOS Swift/Metal/Rust DAM **fork of upstream [`RAINAZE/trove`](https://github.com/RAINAZE/trove) (`v0.9.5` base + 21 commits on `main`, 59 files, +10,956 / -214 LOC; upstream PRs [`RAINAZE/trove#1`](https://github.com/RAINAZE/trove/pull/1) & [`#2`](https://github.com/RAINAZE/trove/pull/2))**. Focus here on the 5-phase remote cold-storage, external GPU taxonomy workbench, disguised animated WebP, toolchain, and security fork extensions rather than re-auditing the entire upstream Swift/Metal/Rust codebase.
+
+Part of the `Jasonatafricanow` **Retained Native Systems Forks** track. Extends upstream Trove's 500k-asset local Metal/Rust engine with NAS/WebDAV/Google Drive cold sources, dynamic SQLite metadata schemas, and offloaded LAN/Docker/Colab L4 GPU tagging.
+**Explicit Non-Goals:** Never puts SQLite catalogs, `mmap` vector indexes, or caches onto SMB/NFS/iCloud network volumes; never adds third-party Swift packages, `@Observable`, `.xcstrings`, or new features into the frozen legacy `src/` directory.
+
+## Core Invariants & Surfaces (Fork Extensions vs Upstream Base)
+
+- **Phase 1–2 — Local `STATE_DIR` Guard, Unified `StorageProvider` & Bounded LRU Cache**:
+  - [`volume_guard.rs`](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/volume_guard.rs) & [`TrovePaths.swift`](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Core/TrovePaths.swift): Cross-platform locality guard (`statfs`/`MNT_LOCAL`, UNC, cloud sync checks) refusing non-local `STATE_DIR` mounts.
+  - [`storage_provider.rs`](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/storage_provider.rs), [`remote_providers.rs`](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/remote_providers.rs), & [`remote_cache.rs`](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/remote_cache.rs): Transport-independent `StorageProvider` trait implementing SMB NAS (offline-safe polling reconcile), WebDAV (`PROPFIND` + HTTP Range), Google Drive (OAuth PKCE + Drive v3 `changes.list` + Byte-Range), and local-only `LocalMediaCacheManager` (thumbnails, sprites, aligned-chunk LRU streaming).
+- **Phase 3–4 — Remote Inference Protocol & Dynamic SQLite Schema Engine**:
+  - [`remote_inference.rs`](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/remote_inference.rs) & [`dynamic_schema.rs`](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/dynamic_schema.rs): Async GPU inference client (Colab L4 / LAN Worker / Cloud fallback + two-stage Chinese Embedding + Rerank search) and `STRICT` SQLite tables (`metadata_schemas`, `asset_schema_values`) with zero-`eval` weighted score formulas, closed-set enums, and manual-correction locking (`source = "manual"`, `confidence = 1.0`).
+- **Phase 5 — External GPU Taxonomy & Tagging Workbench (`worker/` + Native macOS UI)**:
+  - Standalone GPU Worker ([`worker/README.md`](https://github.com/Jasonatafricanow/trove/blob/main/worker/README.md)): Zero-dependency Python stdlib Docker worker ([`server.py`](https://github.com/Jasonatafricanow/trove/blob/main/worker/server.py), [`backends.py`](https://github.com/Jasonatafricanow/trove/blob/main/worker/backends.py), [`video_keyframes.py`](https://github.com/Jasonatafricanow/trove/blob/main/worker/video_keyframes.py) ffmpeg + dHash dedup, [`taxonomy.py`](https://github.com/Jasonatafricanow/trove/blob/main/worker/taxonomy.py) closed-set + cosine anchor dual-path, [`correction_loop.py`](https://github.com/Jasonatafricanow/trove/blob/main/worker/correction_loop.py) `/v1/feedback/correct`, plus [`colab_sync.py`](https://github.com/Jasonatafricanow/trove/blob/main/worker/colab_sync.py) & [`colab_l4_worker.ipynb`](https://github.com/Jasonatafricanow/trove/blob/main/worker/colab_l4_worker.ipynb) with 24h-safe SQLite Drive hot-backup and vLLM `guided_json`).
+  - Native macOS UI: [`RemoteStorageMountService.swift`](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Core/RemoteStorageMountService.swift), [`RemoteTaxonomyDispatchService.swift`](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Core/RemoteTaxonomyDispatchService.swift) (sends `<= 768px` JPEG keyframes only, never raw originals), [`RemoteWorkerSettings.swift`](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Core/RemoteWorkerSettings.swift), [`RemoteStorageAndWorkerSettingsSections.swift`](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Views/RemoteStorageAndWorkerSettingsSections.swift), and [`RemoteTaxonomyWorkbenchSheet.swift`](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Views/RemoteTaxonomyWorkbenchSheet.swift).
+- **Media, Toolchain & Security Hardening**:
+  - Strict 1:1 in-bounds face crop ([`FaceDetectionAligner.swift`](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/AI/FaceDetectionAligner.swift), `kvImageBackgroundColorFill`); disguised/fake-extension animated WebP/GIF/APNG/AVIF across Rust [`meta_probe/v3.rs`](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-core/src/meta_probe/v3.rs) + Swift 64-byte magic-header sniffer ([`MediaImageDecoder.swift`](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Render/MediaImageDecoder.swift)); same-tick XMP reconcile ([`inplace.rs`](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/inplace.rs)).
+  - Xcode 16.4 / macOS 15.5 SDK, macOS 27.2 SDK & Swift 6.1 BC7 type-checker fixes ([`AtlasTileRasterizer.swift`](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Render/AtlasTileRasterizer.swift)); fork arm64 DMG workflow ([`fork-macos-arm64-build.yml`](https://github.com/Jasonatafricanow/trove/blob/main/.github/workflows/fork-macos-arm64-build.yml)); security hardening (`1938494`: worker, OAuth loopback, Keychain tokens, Drive query escaping + [`worker/test_worker_security.py`](https://github.com/Jasonatafricanow/trove/blob/main/worker/test_worker_security.py)).
+
+## Reading Guide (Start Here by Question)
+
+- Want the complete 5-phase fork summary and commit-level feature list? → Read [CHANGELOG.md](https://github.com/Jasonatafricanow/trove/blob/main/CHANGELOG.md) (`[Unreleased]`) and [docs/handoff/HANDOFF_WINDOWS.md](https://github.com/Jasonatafricanow/trove/blob/main/docs/handoff/HANDOFF_WINDOWS.md).
+- Want the exact Rust/Worker HTTP/JSON & SQLite v4 contracts? → Read [docs/handoff/PROTOCOL_CONTRACTS.md](https://github.com/Jasonatafricanow/trove/blob/main/docs/handoff/PROTOCOL_CONTRACTS.md).
+- Want to inspect remote cold storage, volume guards, or dynamic SQLite schemas? → Read [storage_provider.rs](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/storage_provider.rs), [remote_providers.rs](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/remote_providers.rs), [volume_guard.rs](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/volume_guard.rs), and [dynamic_schema.rs](https://github.com/Jasonatafricanow/trove/blob/main/trove-rs/crates/trove-store/src/dynamic_schema.rs).
+- Want to run or audit the standalone GPU Worker / Colab L4 pack? → Read [worker/README.md](https://github.com/Jasonatafricanow/trove/blob/main/worker/README.md), [worker/server.py](https://github.com/Jasonatafricanow/trove/blob/main/worker/server.py), [worker/taxonomy.py](https://github.com/Jasonatafricanow/trove/blob/main/worker/taxonomy.py), and [worker/test_worker_security.py](https://github.com/Jasonatafricanow/trove/blob/main/worker/test_worker_security.py).
+- Want to inspect the macOS OAuth/mount UI, taxonomy workbench, or disguised-WebP media fixes? → Read [RemoteTaxonomyDispatchService.swift](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Core/RemoteTaxonomyDispatchService.swift), [RemoteStorageMountService.swift](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Core/RemoteStorageMountService.swift), and [MediaImageDecoder.swift](https://github.com/Jasonatafricanow/trove/blob/main/native/TroveMac/Sources/TroveNative/Render/MediaImageDecoder.swift).
+- **Authority Order**: `git diff v0.9.5..main` & tests (`cargo test`, `worker/test_worker*.py`, `tools/gate.sh`) > `AGENTS.md` & `docs/handoff/PROTOCOL_CONTRACTS.md` > `CHANGELOG.md` > upstream `docs/{architecture,reference}.md`.
+- **Do-Not-Confuse**: Fork additions live in `worker/`, `docs/handoff/`, `trove-rs/crates/trove-store/src/{volume_guard,storage_provider,remote_*,dynamic_schema}.rs`, and `native/.../{Remote*,FaceDetectionAligner,MediaImageDecoder}.swift`; `docs/architecture.md` & `docs/reference.md` describe the upstream `v0.9.5` core; `src/` is frozen legacy Python/Electron (never add features); always build macOS via `./tools/build_native_mac_app.sh` (not `swift build`) to preserve CLT-only compatibility and 78/78 C-ABI budget.
+
+## Quickstart & Verification
+
+```bash
+# Inspect exact fork delta vs upstream v0.9.5
+git diff --stat v0.9.5..main
+
+# Cross-platform fork tests (Windows / Linux / macOS): Rust store + Python GPU worker & security suites
+cargo test --manifest-path trove-rs/Cargo.toml --workspace
+python3 -m unittest worker/test_worker.py worker/test_worker_security.py -v
+
+# macOS native gates & builds (Apple Silicon arm64 / Legacy Intel x86_64)
+./tools/gate.sh fast                              # Static lint, SSoT, 1:1 en/zh-Hans lproj parity
+./tools/build_native_mac_app.sh                   # Build dist/TroveNative.app (add --legacy-intel for x86_64)
+./tools/gate.sh swift                             # Targeted Swift/E2E verification gate
+```
+
+## Documentation
+
+- [CHANGELOG.md](https://github.com/Jasonatafricanow/trove/blob/main/CHANGELOG.md): Full 5-phase fork iteration changelog (`[Unreleased]`) plus upstream `v0.9.0`–`v0.9.5`.
+- [AGENTS.md](https://github.com/Jasonatafricanow/trove/blob/main/AGENTS.md): Non-negotiable engineering red lines, data-safety laws, SSoT table, and `gate.sh` usage.
+- [docs/handoff/PROTOCOL_CONTRACTS.md](https://github.com/Jasonatafricanow/trove/blob/main/docs/handoff/PROTOCOL_CONTRACTS.md): StorageProvider, Worker HTTP/JSON v1, SQLite dynamic schema, and closed-set taxonomy contracts.
+- [docs/handoff/HANDOFF_WINDOWS.md](https://github.com/Jasonatafricanow/trove/blob/main/docs/handoff/HANDOFF_WINDOWS.md): 5-phase task-to-file matrix and Windows/Docker GPU worker handoff.
+- [worker/README.md](https://github.com/Jasonatafricanow/trove/blob/main/worker/README.md): Standalone GPU Worker quickstart (Docker Compose & stdlib Python).
+- [README.md](https://github.com/Jasonatafricanow/trove/blob/main/README.md) & [README.zh-CN.md](https://github.com/Jasonatafricanow/trove/blob/main/README.zh-CN.md): Bilingual overview with top Fork Enhancements callout.
+
+## Optional
+
+- [docs/architecture.md](https://github.com/Jasonatafricanow/trove/blob/main/docs/architecture.md): Upstream `v0.9.5` native Swift/Metal/Rust core architecture map.
+- [docs/reference.md](https://github.com/Jasonatafricanow/trove/blob/main/docs/reference.md): Upstream `v0.9.5` C-ABI 78/78, CLI, HTTP v2, and MCP 2.5 reference.
+- [docs/benchmark.md](https://github.com/Jasonatafricanow/trove/blob/main/docs/benchmark.md): Upstream 500k-asset performance baselines.
+- [.github/workflows/fork-macos-arm64-build.yml](https://github.com/Jasonatafricanow/trove/blob/main/.github/workflows/fork-macos-arm64-build.yml): Fork macOS 15 arm64 community DMG build workflow.
+- [Portfolio Master Guide (Jasonatafricanow)](https://github.com/Jasonatafricanow/Jasonatafricanow/blob/main/llms.txt): Cross-repo map of the full `Jasonatafricanow` engineering portfolio.

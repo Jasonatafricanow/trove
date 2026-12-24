@@ -12,7 +12,7 @@
 
 没有 Electron，也没有 Python 运行时。由 Swift、Metal 与 Rust 原生构建，在 50 万级素材规模下依然保持 120 Hz 的画布响应与毫秒级检索。
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文** · [llms.txt](llms.txt)
 
 [![Release](https://img.shields.io/github/v/release/RAINAZE/trove?include_prereleases&style=flat-square&color=10B981)](https://github.com/RAINAZE/trove/releases/latest)
 [![macOS 15+ Apple Silicon](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple)](https://github.com/RAINAZE/trove/releases/download/v0.9.5/Trove-0.9.5-arm64.dmg)
